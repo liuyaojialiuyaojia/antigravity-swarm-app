@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""The Agentix runner: runs agents on this machine for swarmd (the cloud side, your swarmd Worker)
+"""The Agentix runner: runs agents on this machine (standalone direct mode or linked to swarmd)
 and is the app's backend here.
 
 It drives `agy acp` processes (Antigravity CLI over the Agent Client Protocol, one per folder,
 each kept by agyhost.py so they outlive a runner restart), keeps every
 conversation it has opened, follows the swarm boards Antigravity writes to disk, and serves
-all of it on 127.0.0.1:41120:
+all of it on RUNNER_HOST:RUNNER_PORT (127.0.0.1:41120 by default):
 
     GET  /v1/health
     GET  /v1/meta                           models and folders for a new conversation
@@ -54,16 +54,16 @@ all of it on 127.0.0.1:41120:
     POST /v1/settings {key: value, ...}     write those keys to agy's settings.json
     POST /v1/prefs {key: value}             the app's shared settings (also in GET /v1/sessions as prefs)
     GET  /v1/control, POST {key, value}     every setting the app offers, in one list (the board's settings tool)
-    POST /v1/plugins/<name> {enabled}       enable or disable an agy plugin
+    POST /v1/plugins/<name> {enabled}       enable or disable an agy plugin, returns {plugin: its overview row}
     GET  /v1/plugins/overview               every installed plugin: contents, last real-call check, 7-day calls
     GET  /v1/plugins/<name>?days=7          one plugin: its tools with call stats, the last day of checks
     GET  /v1/plugins/<name>/calls?tool=&limit=&failed=   recent tool calls with what they returned
     GET  /v1/plugins/<name>/icon            the plugin's icon.png
     POST /v1/plugins/<name>/check           run its check now
-    GET  /v1/instructions                   the global instructions every conversation and worker gets
+    GET  /v1/instructions[?target=...]      instructions (target=agentix|gemini|claude; default gemini + `items` map)
     GET  /v1/file?path=<abs or ~/...>       a text file on this Mac, for file:// links in answers
     GET  /v1/fs/<abs path>                  any file on this Mac as is, for static pages opened in the app
-    POST /v1/instructions {text}            write them (~/.gemini/AGENTS.md; empty text removes the file)
+    POST /v1/instructions[?target=...]      write instructions ({text, target?}; empty text removes the file)
     GET  /v1/rules                          the rule files in ~/.gemini/config/rules (name, trigger, size)
     GET  /v1/rules/<name>                   one rule: its trigger and body (the text after the frontmatter)
     POST /v1/rules/<name> {body?, trigger?, create?}   create or update a rule (trigger "" removes it)
@@ -85,20 +85,28 @@ import binascii
 import calendar
 import collections
 import datetime
+import email.utils
 import contextlib
+import fcntl
 import glob
 import hashlib
 import hmac
 import json
+import math
 import mimetypes
 import os
+import queue
+import resource
 import re
+import shlex
+import unicodedata
 import signal
 import struct
 import socket
 import sqlite3
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -106,42 +114,51 @@ import traceback
 import urllib.error
 import urllib.request
 import uuid
+import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlparse
 from zoneinfo import ZoneInfo
 
 import link
 import shared
+import live_summary
 import pluginstats
 import tools
+import moving
+import state as r2state
+import agyaccount
+
+_RUNTIME_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "runtime")
+if _RUNTIME_DIR not in sys.path:
+    sys.path.append(_RUNTIME_DIR)
+try:
+    import worktrees as _worktrees
+except ImportError:
+    _worktrees = None
 
 PORT = int(os.environ.get("RUNNER_PORT") or 41120)
 HOST = os.environ.get("RUNNER_HOST") or "127.0.0.1"
 TOKEN = os.environ.get("RUNNER_TOKEN") or ""
 TOKEN_COOKIE = "agentix_token"
-NO_AGY = bool(os.environ.get("RUNNER_NO_AGY"))
 HOME = os.path.expanduser("~")
-DIRS = {"cli": os.path.join(HOME, ".gemini", "antigravity-cli"), "app": os.path.join(HOME, ".gemini", "antigravity")}
-DEFAULT_STATE = os.path.join(HOME, ".local", "share", "agentix")
-STATE = os.path.expanduser(os.environ.get("RUNNER_STATE") or DEFAULT_STATE)
+DEFAULT_WORKSPACE = os.path.join(HOME, "workspace")
+DIRS = {"cli": os.path.join(HOME, ".gemini", "antigravity-cli")}
+STATE = os.path.join(HOME, ".local", "share", "agentix")
+ARTIFACTS = os.path.join(HOME, "artifacts")
 MODELS_CACHE = os.path.join(STATE, "models.json")
 APP_PREFS_FILE = os.path.join(STATE, "app-prefs.json")
-# The app's own settings that every device shares (Settings > General and Display); only keys someone has set.
-# A value is one of `options` when given, else a switch. The defaults are the app's own (SettingsView.swift).
-APP_PREFS = {
-    "appearance": {"label": "Appearance", "default": "system", "options": ["system", "light", "dark"]},
-    "textScale": {"label": "Text Size", "default": 1.0, "options": [0.85, 0.92, 1.0, 1.08, 1.16, 1.25, 1.35]},
-    "hideThinking": {"label": "Hide Thinking", "default": True},
-    "showEvents": {"label": "Show Events", "default": False},
-    "hideRevive": {"label": "Hide Revive Messages", "default": False},
-    "showAgentMessages": {"label": "Show Agent Messages", "default": False},
-}
 COMMANDS_CACHE = os.path.join(STATE, "commands.json")
 ORGANIZE = os.path.join(STATE, "organize.json")
 UPLOADS = os.path.join(STATE, "uploads")
-FOLDERS = [os.path.join(HOME, name) for name in ("Projects", "src", "Repos", "work")]
-AGY = [os.path.expanduser(os.environ.get("RUNNER_AGY") or os.path.join(HOME, ".local", "bin", "agy")), "acp", "--dangerously-skip-permissions"]
+AGY = [os.path.join(HOME, ".local", "bin", "agy"), "acp", "--dangerously-skip-permissions"]
 AGY_LOG_DIR = os.path.join(DIRS["cli"], "log")
+# Antigravity accounts (agyaccount.py): the plain login is engine `antigravity`, every extra one
+# `antigravity-2`, ... Each gets its own agy processes, signed in with its own Google account, while
+# the conversation databases, plugins, skills and rules stay shared, so a conversation can move
+# between accounts in place the way the Claude Code accounts do.
+AGY_DEFAULT = agyaccount.DEFAULT["id"]
+AGY_SESSIONS = os.path.join(STATE, "agy.json")
 # agy fetches the account's feature flags once when it starts. When that request fails (the network
 # drops for a few seconds) the process runs for good without swarm, plan, compact and teamwork, and
 # every conversation loaded into it loses those tools. Its log says so in the first seconds.
@@ -150,9 +167,10 @@ AGY_OFFLINE_RETRIES = 3
 ENV = dict(os.environ, PATH="/opt/homebrew/bin:%s/.local/bin:%s/.gemini/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin" % (HOME, HOME))
 EVENT_KEEP = 4000
 LIVE_FLUSH_INTERVAL = 0.2
-V1_SUBSCRIBER_GRACE = 15.0
 INCLUDE_SWARM_BOARD_LIMIT = 40
 BODY_READ_TIMEOUT = 30.0
+# How long packing a conversation waits for a turn that is still winding down before it refuses (swarmd's carry).
+EXPORT_WAIT = 45.0
 UPLOADS_MAX_AGE = 7 * 86400
 PUMP_FAST_INTERVAL = 0.125
 PUMP_IDLE_INTERVAL = 0.5
@@ -164,13 +182,15 @@ MAX_NOTIFY_AGE = 300.0
 PRESENCE_TTL = 60.0
 NOTIFY_BODY_MAX = 240
 MAX_BODY_BYTES = 25 * 1024 * 1024
-BRAIN_MAX_BYTES = 8 * 1024 * 1024
-SWARM_META_MAX_BYTES = 64 * 1024
+BRAIN_MAX_BYTES = 16 * 1024 * 1024
 MAX_POSTED_FRAMES = 24
 THUMB_MIN_BYTES = 64 * 1024
 THUMB_CACHE_MAX = 64
+ARTIFACTS_MAX_FILES = 300  # files listed from one conversation's artifacts folder
 BRAIN_ALLOWED_EXT = {
     ".md": "text/markdown; charset=utf-8",
+    ".txt": "text/plain; charset=utf-8",
+    ".csv": "text/csv; charset=utf-8",
     ".html": "text/html; charset=utf-8",
     ".png": "image/png",
     ".jpg": "image/jpeg",
@@ -188,7 +208,7 @@ FRAME_ALLOWED_EXT = {
     ".webp": "image/webp",
     ".gif": "image/gif",
 }
-BRAIN_TEXT_EXT = {".md", ".html", ".json", ".svg"}
+BRAIN_TEXT_EXT = {".md", ".txt", ".csv", ".html", ".json", ".svg"}
 BRAIN_RASTER_EXT = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
 SHOT_RE = re.compile(
     r"^\s*(?:[-*]\s*)?screenshot:\s*`?(/[^\s`|]+\.(?:png|jpe?g|webp|gif))`?\s*(?:\|\s*(.+?))?\s*$",
@@ -208,6 +228,21 @@ def artifacts_state_path():
 
 def notify_state_path():
     return os.path.join(STATE, "notify_state.json")
+
+
+def _decode_header_text(val):
+    if val is None:
+        return None
+    text = str(val)
+    if "%" in text:
+        try:
+            return unquote(text)
+        except Exception:
+            pass
+    try:
+        return text.encode("latin-1").decode("utf-8")
+    except (UnicodeEncodeError, UnicodeDecodeError):
+        return text
 
 
 _AGENT_EMBED_RE = re.compile(r"<agent-embed\b[^>]*>.*?</agent-embed>|<agent-embed\b[^>]*/\s*>", re.I | re.S)
@@ -404,6 +439,48 @@ def _make_thumbnail(real_path, st, raw_bytes, mime):
     return raw_bytes, mime
 
 
+def _expand_home(p):
+    if not p:
+        return HOME
+    if p == "~":
+        return HOME
+    if p.startswith("~/"):
+        return os.path.join(HOME, p[2:])
+    return os.path.expanduser(p)
+
+
+def _parse_worktree_cwd(cwd):
+    if not cwd or _worktrees is None:
+        return None
+    return _worktrees.parse_worktree_path(cwd, home=Path(HOME))
+
+
+def _is_worktree_cwd(cwd):
+    return _parse_worktree_cwd(cwd) is not None
+
+
+def ensure_session_worktree(cwd, agent=None, repo=None):
+    """If cwd targets ~/worktrees/<agent>/<repo> (or repo is given for an agent), ensure a valid
+    git worktree exists there via the internal worktrees module. Falls back to DEFAULT_WORKSPACE
+    only when the base repo itself is missing on disk."""
+    if _worktrees is None:
+        return _expand_home(cwd) if cwd else DEFAULT_WORKSPACE
+    parsed = _parse_worktree_cwd(cwd)
+    wt_agent = (parsed[0] if parsed else None) or (str(agent).strip() if agent else None)
+    wt_repo = (str(repo).strip() if repo else None) or (parsed[1] if parsed else None)
+    if not (wt_agent and wt_repo and (parsed is not None or repo)):
+        return _expand_home(cwd) if cwd else DEFAULT_WORKSPACE
+    try:
+        wt_path, _ = _worktrees.ensure_worktree(wt_agent, wt_repo, home=Path(HOME))
+        return str(wt_path)
+    except _worktrees.WorktreeError as e:
+        log("ensure_worktree failed for", wt_agent, wt_repo, ":", e)
+        if "base repo not found" in str(e):
+            os.makedirs(DEFAULT_WORKSPACE, exist_ok=True)
+            return DEFAULT_WORKSPACE
+        raise
+
+
 def now():
     return time.time()
 
@@ -422,85 +499,33 @@ def log(*args):
 # --- Events ---------------------------------------------------------------------------------
 
 
-
-# IconPalette.auto in Icons.swift: the metro line colors a member is drawn in, gray left out.
-METRO_COLORS = ["#E63329", "#ED7D0F", "#FAB800", "#2BA159", "#00A89E", "#0099D4", "#5E6AD2",
-                "#8F5EA3", "#ED70A6", "#A2845E", "#84B819", "#2F4B9C", "#B8309A"]
-
 class Events:
     """A numbered log of changes that clients follow over SSE."""
 
     def __init__(self):
         self.cond = threading.Condition()
-        self.items = []  # (seq, dict, versions or None)
+        self.items = []  # (seq, dict)
         self.seq = 0
         self.boot = uuid.uuid4().hex[:8]  # a new boot means the client must reload
-        self.subscribers = {1: 0, 2: 0, 3: 0}
-        self.v1_grace = V1_SUBSCRIBER_GRACE
-        self._v1_until = 0.0
-        self._v1_gap_seq = 0
 
-    def _v1_active_locked(self):
-        return self.subscribers[1] > 0 or (self._v1_until > 0.0 and time.monotonic() < self._v1_until)
-
-    def has_v1(self):
+    def emit(self, kind, **data):
         with self.cond:
-            return self._v1_active_locked()
-
-    def note_v1_skipped(self):
-        with self.cond:
-            if self.seq > self._v1_gap_seq:
-                self._v1_gap_seq = self.seq
-
-    @contextlib.contextmanager
-    def subscribe(self, version=1):
-        bucket = self.bucket(version)
-        with self.cond:
-            self.subscribers[bucket] += 1
-        try:
-            yield
-        finally:
-            with self.cond:
-                self.subscribers[bucket] = max(0, self.subscribers[bucket] - 1)
-                if bucket == 1 and self.subscribers[1] == 0 and self.v1_grace > 0:
-                    self._v1_until = time.monotonic() + self.v1_grace
-
-    def emit(self, kind, versions=None, **data):
-        with self.cond:
-            if versions is not None and tuple(versions) == (1,) and not self._v1_active_locked():
-                if self.seq > self._v1_gap_seq:
-                    self._v1_gap_seq = self.seq
-                return False
             self.seq += 1
             data["type"] = kind
             data["seq"] = self.seq
-            self.items.append((self.seq, data, versions))
+            self.items.append((self.seq, data))
             if len(self.items) > EVENT_KEEP:
                 del self.items[: len(self.items) - EVENT_KEEP]
             self.cond.notify_all()
             return True
 
-    @staticmethod
-    def bucket(version):
-        return max(1, min(3, version))
-
-    @staticmethod
-    def wants(bucket, versions, kind):
-        """v=3 gets everything v=2 gets except the whole member list, which it gets as deltas."""
-        if versions is None or bucket in versions:
-            return True
-        return bucket == 3 and 2 in versions and kind != "swarm_members"
-
-    def since_v(self, seq, timeout, version=1):
-        bucket = self.bucket(version)
+    def since_v(self, seq, timeout):
         deadline = time.monotonic() + timeout
         with self.cond:
             while True:
-                if bucket == 1 and seq < self._v1_gap_seq:
-                    return None, self.seq
                 if self.items and seq < self.items[0][0] - 1:
                     return None, self.seq  # fell off the log: reload
-                matched = [d for s, d, vs in self.items if s > seq and self.wants(bucket, vs, d["type"])]
+                matched = [d for s, d in self.items if s > seq]
                 if matched:
                     return matched, self.seq
                 rem = deadline - time.monotonic()
@@ -508,8 +533,8 @@ class Events:
                     return [], self.seq
                 self.cond.wait(rem)
 
-    def since(self, seq, timeout, version=1):
-        batch, _ = self.since_v(seq, timeout, version=version)
+    def since(self, seq, timeout):
+        batch, _ = self.since_v(seq, timeout)
         return batch
 
 
@@ -520,10 +545,11 @@ EVENTS = Events()
 
 
 class Telemetry:
-    """Timings and failures from the runner, agy and the app, in one SQLite table kept 15 days.
+    """Timings and failures from the runner and agy, in one SQLite table kept 15 days. The app's own events go to
+    swarmd since 2026-12-03 (swarmd/src/telemetry.ts); rows from the app here are older, or from a swarmd before that.
 
-    Query it on the Mac: sqlite3 ~/.local/share/agentix/telemetry.db "select ..." or over HTTP:
-    GET /v1/telemetry?kind=&src=&session=&since=&limit= and GET /v1/telemetry/summary?hours=24.
+    Query it with sqlite3 ~/.local/share/agentix/telemetry.db "select ..." or, for every machine and the app at once,
+    over HTTP through swarmd: GET /v1/telemetry?kind=&src=&session=&since=&limit= and GET /v1/telemetry/summary?hours=24.
     """
 
     KEEP_DAYS = 15
@@ -609,34 +635,6 @@ class Telemetry:
     def record(self, kind, session=None, ms=None, src="runner", **data):
         RECENT.append((now(), kind, dict(data, src=src, session=session, ms=None if ms is None else round(ms, 1))))
         self.add([(now(), src, kind, session, None if ms is None else round(ms, 1), data)])
-
-    def from_client(self, body):
-        """A batch the app sends: {device, build, events: [{t, kind, session?, ms?, src?, ...}]}."""
-        device = str(body.get("device") or "app")[:20]
-        build = body.get("build")
-        rows = []
-        for e in (body.get("events") or [])[:2000]:
-            if not isinstance(e, dict) or not e.get("kind"):
-                continue
-            e = dict(e)
-            t = e.pop("t", None)
-            kind = str(e.pop("kind"))[:40]
-            session = e.pop("session", None)
-            ms = e.pop("ms", None)
-            src = "%s/%s" % (device, str(e.pop("src", "app"))[:10])
-            if build:
-                e["build"] = build
-            try:
-                t = float(t)
-            except (TypeError, ValueError):
-                t = now()
-            try:
-                ms = None if ms is None else round(float(ms), 1)
-            except (TypeError, ValueError):
-                ms = None
-            rows.append((t, src, kind, session if isinstance(session, str) else None, ms, e))
-        self.add(rows)
-        return len(rows)
 
     def query(self, q):
         def one(name, default=None):
@@ -767,6 +765,11 @@ class AcpError(Exception):
     pass
 
 
+def agy_log_dir(account=None):
+    """Where the agy processes of an account write their logs (each account has its own, see agyaccount.py)."""
+    return os.path.join(agyaccount.home(account), ".gemini", "antigravity-cli", "log")
+
+
 def agy_started_offline(pid, log_dir=None):
     """agy's log for that process shows its startup fetch of the account's flags failed."""
     log_dir = log_dir or AGY_LOG_DIR
@@ -791,10 +794,15 @@ class Acp:
     a Unix socket: restarting the runner leaves agy and its running turns alone, and the new runner
     connects to the same host again, taking over its handshake and the conversations it loaded."""
 
-    def __init__(self, on_notify, on_request, cwd=None, kind="agy"):
+    def __init__(self, on_notify, on_request, cwd=None, kind="agy", account=None, adopted=False):
         self.cwd = cwd or HOME
-        self.kind = kind  # "agy", or "claude": claude-agent-acp (Claude Code over ACP), one for every folder
+        self.kind = kind  # "agy", or "claude": claude-agent-acp (Claude Code over ACP), one per account
+        # Both engines have accounts now: a Claude host is one per account, an agy host one per
+        # (account, folder). `account` is the engine id (claude-code-2, antigravity-2).
+        self.account = account if kind == "claude" else agyaccount.by_id(account)["id"]
         self.stopped = False
+        self._detaching = False
+        self._replaced = False
         self.used = now()
         self.on_notify = on_notify
         self.on_request = on_request
@@ -806,17 +814,33 @@ class Acp:
         self.host_pid = None
         self.host_proc = None  # when this runner started the host: reaps it once it exits
         self.adopted = {}  # conversation id -> load result, for ones agy had loaded before we connected
+        self.active_prompts = {}  # conversation id -> prompt start ts for in-flight prompts inherited from a previous runner
         self.ready = threading.Event()
         self.generation = 0
         self.caps = {}
         self.binary = None  # (mtime, size) of the agy file the running process was started from
+        self.account_dir = ""  # the Claude account slot the host signs in with (CLAUDE_SECURESTORAGE_CONFIG_DIR)
+        self.account_home = ""  # the HOME an agy host signs in with (the account's login, see agyaccount.py)
         self.commands = None  # the fullest command list agy sent for this folder (what a new chat gets)
         self.session_commands = {}  # conversation id -> the list agy sent for it
         self.offline_starts = 0  # starts in a row whose flags fetch failed
         self.started = 0.0  # when the running agy started (its schedules live in it and die with it)
+        self._adopted = bool(adopted)  # True when reconnecting to a host left running by a previous runner
+        # Antigravity keeps loaded trajectories in RAM even after session/close; track which sessions this
+        # host process has held or had invalidated by another host so we never overwrite newer SQLite steps.
+        self.touched_sessions = set()
+        self.stale_sessions = set()
+        # Conversations that left this process (another account, an import over it) with crons or timers still armed
+        # in it: agy's session/close and session/cancel leave them running here (app-bugs#152).
+        self.departed = set()
 
     def alive(self):
         return bool(self.pid) and pid_alive(self.pid)
+
+    def active_prompt_since(self, sid):
+        with self.lock:
+            val = self.active_prompts.get(sid)
+        return val if isinstance(val, (int, float)) else None
 
     def _host_alive(self):
         if self.host_proc is not None and self.host_proc.pid == self.host_pid:
@@ -832,6 +856,19 @@ class Acp:
             with contextlib.suppress(OSError):
                 os.kill(self.host_pid, signal.SIGTERM)
 
+    def detach(self):
+        """Disconnect cleanly during runner shutdown without terminating agyhost or its running turns."""
+        self._detaching = True
+        self.stopped = True
+        self.ready.clear()
+        with self.lock:
+            sock, self.sock = self.sock, None
+        if sock:
+            with contextlib.suppress(OSError):
+                sock.shutdown(socket.SHUT_RDWR)
+            with contextlib.suppress(OSError):
+                sock.close()
+
     def stop(self):
         """Stop agy for good (an idle folder's process)."""
         self.stopped = True
@@ -840,17 +877,24 @@ class Acp:
     def _run(self):
         while not self.stopped:
             started = now()
+            connected = False
+            connect_failed = False
             try:
                 reader = self._connect()
+                connected = True
                 reader.join()
-                log("agy acp exited", self.cwd)
-                TELEMETRY.record("agy_exit", uptime=round(now() - started), generation=self.generation)
+                if not (self._detaching or self._replaced):
+                    log("agy acp exited", self.cwd)
+                    TELEMETRY.record("agy_exit", uptime=round(now() - started), generation=self.generation)
             except Exception:
-                log("agy acp failed", traceback.format_exc())
-                TELEMETRY.record("agy_exit", error=traceback.format_exc()[-500:])
+                connect_failed = True
+                if not (self._detaching or self._replaced):
+                    log("agy acp failed", traceback.format_exc())
+                    TELEMETRY.record("agy_exit", error=traceback.format_exc()[-500:])
             self.ready.clear()
             with self.lock:
                 sock, self.sock = self.sock, None
+                self.active_prompts.clear()
                 for slot in self.pending.values():
                     slot[1] = {"error": {"message": "agy restarted"}}
                     slot[0].set()
@@ -858,14 +902,28 @@ class Acp:
             if sock:
                 with contextlib.suppress(OSError):
                     sock.close()
-            if self._host_alive():
-                # Our side of the connection failed while the host lives on: end it, so its agy is
-                # not left running next to the one about to start.
+            if self._detaching or self._replaced:
+                if self._replaced:
+                    log("agy acp handed off to newer runner", self.cwd)
+                self.stopped = True
+                self.pid = self.host_pid = self.host_proc = None
+                self.adopted = {}
+                return
+            if connect_failed and self._host_alive():
+                # Startup/handshake failed while the host is still alive: end it so a wedged host
+                # is not left running next to the retry. Never kill a healthy live host on disconnect.
                 self.restart()
                 for _ in range(50):
                     if not self._host_alive():
                         break
                     time.sleep(0.2)
+            elif connected and self._host_alive() and self.alive():
+                # Socket dropped while agyhost and its engine process are still alive (e.g. an older
+                # agyhost without replaced-event support handed off to a new runner): never kill it.
+                log("agy acp socket closed while host still alive, leaving host running", self.cwd, "pid", self.pid)
+                if not self.stopped:
+                    time.sleep(3)
+                continue
             self.pid = self.host_pid = self.host_proc = None
             self.adopted = {}
             if self.kind == "agy" and not self.stopped and self.started:
@@ -878,18 +936,23 @@ class Acp:
         """Connect to this folder's host, starting it (and agy) when there is none, and get agy
         ready. Returns the thread reading the connection, which ends when agy does."""
         with ACP_SPAWN_LOCK:  # two processes opening agy's databases at once race each other
+            if self._detaching or self.stopped:
+                raise AcpError("detaching")
             t0 = now()
-            path = CLAUDE_SOCKET if self.kind == "claude" else acp_socket(self.cwd)
+            path = claude_socket(self.account) if self.kind == "claude" else acp_socket(self.cwd, self.account)
             sock = acp_connect(path)
             spawned = sock is None
             if spawned:
                 os.makedirs(os.path.dirname(path), exist_ok=True)
                 # agy makes the folder it starts in a workspace of every conversation it serves,
                 # next to each conversation's own; starting it in that folder leaves exactly one.
+                spawn_cwd = self.cwd if os.path.isdir(self.cwd) else HOME
                 cmd = [sys.executable, AGYHOST, self.cwd, path] + (CLAUDE_ACP if self.kind == "claude" else [])
+                env = claude_env(self.account) if self.kind == "claude" else agyaccount.env(self.account, base={**ENV, **_load_dotenv()})
                 self.host_proc = subprocess.Popen(
-                    cmd, cwd=self.cwd, env=CLAUDE_ENV if self.kind == "claude" else ENV, stdin=subprocess.DEVNULL,
+                    cmd, cwd=spawn_cwd, env=env, stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+                self.host_pid = self.host_proc.pid
                 for _ in range(100):
                     time.sleep(0.1)
                     sock = acp_connect(path)
@@ -903,9 +966,23 @@ class Acp:
                 sock.close()
                 raise AcpError("agyhost sent no hello")
             with self.lock:
+                if self._detaching or self.stopped:
+                    sock.close()
+                    raise AcpError("detaching")
                 self.sock = sock
+                raw_active = hello.get("active_prompts")
+                if isinstance(raw_active, dict):
+                    self.active_prompts = {str(k): float(v or now()) for k, v in raw_active.items() if k}
+                elif isinstance(raw_active, list):
+                    self.active_prompts = {str(k): now() for k in raw_active if k}
+                else:
+                    self.active_prompts = {}
             self.pid, self.host_pid = hello["pid"], hello.get("host")
             self.binary = tuple(hello["binary"]) if hello.get("binary") else None
+            # A host from before it said so started without an account slot of ours, as the one on 2026-12-03 that
+            # kept signing in with a used-up account for hours after claude-accounts.json named another.
+            self.account_dir = hello.get("account_dir") or ""
+            self.account_home = hello.get("home") or ""
             self.started = now() if spawned else float(hello.get("started") or now())
             self.generation += 1
             reader = threading.Thread(target=self._read, args=(f,), daemon=True)
@@ -913,9 +990,17 @@ class Acp:
             init = hello.get("init")
             if init is not None and not spawned:
                 self.adopted = dict(hello.get("sessions") or {})
-                log("agy acp taken over in", self.cwd, "pid", self.pid, "conversations", len(self.adopted))
-                TELEMETRY.record("agy_adopt", generation=self.generation, sessions=len(self.adopted))
+                with self.lock:
+                    self.touched_sessions.update(self.adopted.keys())
+                log("agy acp taken over in", self.cwd, "pid", self.pid, "conversations", len(self.adopted),
+                    "active", len(self.active_prompts))
+                TELEMETRY.record("agy_adopt", generation=self.generation, sessions=len(self.adopted),
+                                 active=len(self.active_prompts))
             else:
+                with self.lock:
+                    self.touched_sessions.clear()
+                    self.stale_sessions.clear()
+                    self.departed.clear()
                 init = self.call("initialize", {"protocolVersion": 1, "clientCapabilities": {
                     "fs": {"readTextFile": False, "writeTextFile": False}, "terminal": False,
                     # Without this agy's ask_question falls back to asking in chat and the tool hangs.
@@ -925,7 +1010,7 @@ class Acp:
                 else:
                     self.call("authenticate", {"methodId": "oauth-personal"}, ready=False)
                     time.sleep(6)  # creating a conversation in the first seconds races agy's own startup
-                if self.kind == "agy" and agy_started_offline(self.pid) and self.offline_starts < AGY_OFFLINE_RETRIES:
+                if self.kind == "agy" and agy_started_offline(self.pid, agy_log_dir(self.account)) and self.offline_starts < AGY_OFFLINE_RETRIES:
                     self.offline_starts += 1
                     log("agy acp started offline, starting again", self.cwd, self.offline_starts)
                     TELEMETRY.record("agy_offline", generation=self.generation, attempt=self.offline_starts)
@@ -937,6 +1022,16 @@ class Acp:
             TELEMETRY.record("agy_ready", ms=(now() - t0) * 1000, generation=self.generation)
             self.ready.set()
             return reader
+
+    def wrong_account(self):
+        """A host signing in with another account than the config now gives this one: a Claude keychain slot,
+        or the HOME an agy host holds its Google login in. A host from before it reported its home says
+        nothing, and is left alone."""
+        if not self.ready.is_set():
+            return False
+        if self.kind == "claude":
+            return self.account_dir != (claude_account_by_id(self.account)["dir"] or "")
+        return bool(self.account_home) and self.account_home != agyaccount.home(self.account)
 
     def take_adopted(self, sid):
         """The load result of a conversation agy already had loaded when we connected (once)."""
@@ -957,6 +1052,18 @@ class Acp:
         except ValueError:
             return
         try:
+            ev = msg.get("agyhost_event")
+            if ev == "replaced":
+                self._replaced = True
+                self.stopped = True
+                return
+            if ev == "prompt_done":
+                sid = msg.get("sessionId")
+                if sid:
+                    with self.lock:
+                        self.active_prompts.pop(sid, None)
+                    STORE.on_adopted_prompt_done(sid, msg.get("error"))
+                return
             if "method" in msg and "id" in msg:
                 threading.Thread(target=self._answer, args=(msg,), daemon=True).start()
             elif "method" in msg:
@@ -1029,6 +1136,9 @@ class Acp:
             TELEMETRY.record("acp_error", session=sid, ms=(now() - t0) * 1000, method=method, error="timed out")
             raise AcpError("%s timed out" % method)
         msg = slot[1]
+        if method == "session/prompt" and sid:
+            with self.lock:
+                self.active_prompts.pop(sid, None)
         ms = (now() - t0) * 1000
         if "error" in msg:
             error = msg["error"].get("message") or json.dumps(msg["error"])
@@ -1052,9 +1162,12 @@ AGYHOST = os.path.join(os.path.dirname(os.path.abspath(__file__)), "agyhost.py")
 ACP_SOCKETS = os.path.join(STATE, "acp")
 
 
-def acp_socket(folder):
-    """The Unix socket of a folder's agyhost (short: macOS caps socket paths at 104 bytes)."""
-    return os.path.join(ACP_SOCKETS, hashlib.sha1(folder.encode()).hexdigest()[:16] + ".sock")
+def acp_socket(folder, account=None):
+    """The Unix socket of a folder's agyhost (short: macOS caps socket paths at 104 bytes). The default
+    account keeps the plain folder hash, so the hosts a previous runner left running are still adopted."""
+    aid = agyaccount.by_id(account)["id"]
+    key = folder if aid == AGY_DEFAULT else "%s\0%s" % (aid, folder)
+    return os.path.join(ACP_SOCKETS, hashlib.sha1(key.encode()).hexdigest()[:16] + ".sock")
 
 
 def acp_connect(path):
@@ -1113,16 +1226,16 @@ def agy_commands(sid=None, folder=None):
     conversation), else the
     fullest list of the process for its folder, without starting one; else any process's list,
     or the last one saved."""
-    procs = {a.cwd: a for a in ACP.procs()}
+    procs = {(a.account, a.cwd): a for a in ACP.procs()}
     if sid:
         for a in procs.values():
             if sid in a.session_commands:
                 return a.session_commands[sid]
-    k = AcpPool.key(STORE.acp_folder(sid, folder) if sid else folder)
+    k = STORE.acp_key(sid, folder) if sid else AcpPool.key(folder)
     own = procs.get(k)
     if own is not None and own.commands:
         return own.commands
-    home = procs.get(AcpPool.key(HOME))
+    home = procs.get(AcpPool.key(HOME, k[0]))
     for a in [home] + list(procs.values()):
         if a is not None and a.commands:
             return a.commands
@@ -1151,6 +1264,7 @@ class AcpPool:
     home folder's stays: new chats without a folder and the quota come from it)."""
 
     IDLE = 1800
+    WORKTREE_IDLE = 600
 
     def __init__(self, on_notify, on_request):
         self.on_notify = on_notify
@@ -1164,23 +1278,43 @@ class AcpPool:
             return list(self.by_folder.values())
 
     @staticmethod
-    def key(folder):
-        return os.path.realpath(folder or HOME)
+    def key(folder, account=None):
+        """What identifies one agy process: its folder and the account it is signed in with. Two accounts
+        in the same folder are two processes, each with its own Google login. A key passes through, so
+        callers that already have one need not take it apart."""
+        if isinstance(folder, tuple):
+            return folder
+        if isinstance(account, str) and account.strip():
+            hit = agyaccount.find(account.strip())
+            aid = hit["id"] if hit is not None else account.strip()
+        elif isinstance(account, dict) and account.get("id"):
+            aid = str(account["id"])
+        else:
+            aid = agyaccount.by_id(None)["id"]
+        return (aid, os.path.realpath(folder or HOME))
 
-    def get(self, folder):
-        k = self.key(folder)
+    def get(self, folder, adopted=False, account=None):
+        if not isinstance(folder, tuple) and account is not None and agyaccount.find(account) is None:
+            raise AcpError("Antigravity 账号 %s 未在当前机器配置，拒绝回退到默认账号" % account)
+        k = self.key(folder, account)
+        if agyaccount.find(k[0]) is None:
+            raise AcpError("Antigravity 账号 %s 未在当前机器配置，拒绝回退到默认账号" % k[0])
         with self.lock:
             a = self.by_folder.get(k)
             if a is None:
-                a = self.by_folder[k] = Acp(self.on_notify, self.on_request, cwd=k)
+                a = self.by_folder[k] = Acp(self.on_notify, self.on_request, cwd=k[1], account=k[0], adopted=adopted)
                 a.start()
         a.used = now()
         return a
 
+    def detach_all(self):
+        for a in self.procs():
+            a.detach()
+
     def for_session(self, sid, cwd=None):
         if STORE.is_claude(sid):
-            return CLAUDE.get()
-        return self.get(STORE.acp_folder(sid, cwd))
+            return CLAUDE.get((STORE.claude.get(sid) or {}).get("account"))
+        return self.get(STORE.acp_folder(sid, cwd), account=STORE.agy_account_of(sid))
 
     def start(self):
         self.adopt()
@@ -1206,13 +1340,16 @@ class AcpPool:
                 hello = {}
             finally:
                 sock.close()
-            if hello.get("cwd"):
-                self.get(hello["cwd"])
+            # The account a surviving host belongs to is the one whose socket path it answers on.
+            account = next((a["id"] for a in agyaccount.accounts()
+                            if hello.get("cwd") and acp_socket(os.path.realpath(hello["cwd"]), a["id"]) == path), None)
+            if account is not None:
+                self.get(hello["cwd"], adopted=True, account=account)
 
-    def call(self, method, params, timeout=600, ready=True):
+    def call(self, method, params, timeout=600, ready=True, account=None):
         sid = params.get("sessionId")
-        a = self.for_session(sid, params.get("cwd")) if sid else self.get(params.get("cwd"))
-        if params.get("cwd") and params["cwd"] != a.cwd and self.key(params["cwd"]) == a.cwd:
+        a = self.for_session(sid, params.get("cwd")) if sid else self.get(params.get("cwd"), account=account)
+        if params.get("cwd") and params["cwd"] != a.cwd and self.key(params["cwd"])[1] == a.cwd:
             # The folder as the process sees it (/tmp is /private/tmp): spelled two ways it would be
             # two workspaces, and a shared worker would get a copy of each.
             params = dict(params, cwd=a.cwd)
@@ -1237,12 +1374,31 @@ class AcpPool:
         for a in self.procs():
             a.restart()
 
+    def stop_if_idle(self, k):
+        """Stop a worktree agy host at once once its worker is archived and nothing else uses it."""
+        if not _is_worktree_cwd(k[1]):
+            return False
+        sessions = STORE._folder_sessions(k)
+        if any((not x.archived) or x.working or x.pending or x.question or STORE._in_turn(x) for x in sessions):
+            return False
+        with self.lock:
+            a = self.by_folder.get(k)
+            if a is None:
+                return False
+            if a.started and STORE.folder_armed(k, a.started):
+                return False
+            del self.by_folder[k]
+        log("agy acp worktree archived, stopping", k)
+        a.stop()
+        return True
+
     def _reap(self):
         while True:
             time.sleep(60)
             try:
                 for k, a in list(self.by_folder.items()):
-                    if k == self.key(HOME) or now() - a.used < self.IDLE or not STORE.folder_idle(k, self.IDLE):
+                    idle = self.WORKTREE_IDLE if _is_worktree_cwd(k[1]) else self.IDLE
+                    if k[1] in (self.key(HOME)[1], self.key(DEFAULT_WORKSPACE)[1]) or now() - a.used < idle or not STORE.folder_idle(k, idle):
                         continue
                     if a.started and STORE.folder_armed(k, a.started):
                         continue  # stopping it would end the crons and timers its conversations set
@@ -1251,8 +1407,49 @@ class AcpPool:
                         if self.by_folder.get(k) is a:
                             del self.by_folder[k]
                     a.stop()
+                self._recycle()
+                self._evict()
             except Exception:
                 log("acp reap failed", traceback.format_exc())
+
+    def _evict(self):
+        """A process still running crons or timers of conversations that left it, or that were archived, would go on
+        writing their SQLite next to whichever process serves them now and split their steps (app-bugs#152): restart
+        it once nothing else is at work in it. Conversations still in it with crons armed are asked to set them
+        again (`rearm_later`)."""
+        for k, a in list(self.by_folder.items()):
+            if a.stopped or not a.ready.is_set() or not a.host_pid:
+                continue
+            gone = STORE.departed_crons(a)
+            if not gone or not STORE.folder_quiet(k, a.started, schedules=False):
+                continue
+            log("agy acp holds schedules of conversations that left it, restarting", k, sorted(gone))
+            TELEMETRY.record("agy_evict", conversations=len(gone))
+            with a.lock:
+                a.departed.clear()
+            a.restart()
+
+    # agy keeps what it read for a conversation after `session/close` (the ~/Projects/work host stayed at 3.7 GB
+    # with every conversation closed, 2026-12-03): one grown past RECYCLE_BYTES is restarted once nothing is at work
+    # in it, at most every RECYCLE_EVERY. Its conversations load again on their next prompt; crons and timers armed
+    # in it end with it, and `rearm_later` asks each of those conversations to set them again (a watcher folder
+    # always has some armed, so waiting for none kept that host at 4 GB).
+    RECYCLE_BYTES = 1536 * 1024 * 1024
+    RECYCLE_EVERY = 2 * 3600
+
+    def _recycle(self):
+        if not hasattr(self, "recycled"):
+            self.recycled = {}
+        for k, a in list(self.by_folder.items()):
+            if a.stopped or not a.ready.is_set() or not a.pid or now() - self.recycled.get(k, 0) < self.RECYCLE_EVERY:
+                continue
+            size = process_footprint(a.pid)
+            if size < self.RECYCLE_BYTES or not STORE.folder_quiet(k, a.started, schedules=False):
+                continue
+            self.recycled[k] = now()
+            log("agy acp at %d MB with nothing at work, restarting" % (size >> 20), k)
+            TELEMETRY.record("agy_recycle", mb=size >> 20, uptime=round(now() - (a.started or now())))
+            a.restart()
 
 
 class AgyUpdater:
@@ -1816,7 +2013,9 @@ def author_of(sid, text):
 # The runner's own notices to an agent (the move onto the board) begin with this; older ones were sent before
 # the ledger above existed.
 RUNNER_NOTE = "[agentix] "
-BOARD_LINK = re.compile(r"\(conversation://([a-z0-9][a-z0-9-]*)\)|(?<![\w/`\[@])@([a-z0-9][a-z0-9-]*)")
+# The characters before an @id that make it something else (a word, a path, an address) are ASCII only:
+# Chinese runs straight into a mention (回帖@parser) and `\w` would take the character before it for a word.
+BOARD_LINK = re.compile(r"\(conversation://([a-z0-9][a-z0-9-]*)\)|(?<![A-Za-z0-9_/`\[@])@([a-z0-9](?:[a-z0-9-]*[a-z0-9])?)")
 # Code (fenced blocks and inline code) stays literal: an agent quotes an id there on purpose.
 CODE_SPAN = re.compile(r"```[\s\S]*?(?:```|$)|`[^`\n]*`")
 
@@ -1990,8 +2189,12 @@ def board_input(item, sid=None):
         text = AGENTIX_INSTRUCTIONS.sub("\n\n", text).strip()
     by = by or author_of(sid, text)
     if by == "runner" or text.startswith(RUNNER_NOTE):
+        # The runner's own notice (agy restarted, set your schedules again) is a prompt: it wakes the agent and opens
+        # a turn, so it comes as a System message like swarmd's. As a note it joined the turn before it, and the
+        # NO_REPLY that ends its own turn hid the reply that turn had given the user (app-bugs#45, 2026-12-03).
         note = text[len(RUNNER_NOTE):] if text.startswith(RUNNER_NOTE) else text
-        return [dict({k: v for k, v in item.items() if k not in ("media", "attachments")}, kind="note", text=note)]
+        return [dict({k: v for k, v in item.items() if k not in ("media", "attachments")}, kind="inbox", text=note,
+                     sender="agentix")]
     if by not in ("board", "brief") and not text.startswith(AGENTIX_WAKE):
         return [dict(item, text=text)] if text != item.get("text") else [item]
     out = []
@@ -2062,7 +2265,7 @@ def step_items(idx, kind, status, payload, full=False, sid=None):
         return board_input(item, sid)
     if kind == 15:  # the model's turn: thinking, answer, tool calls (each call has its own step)
         out = []
-        thought, answer = m.str(20, 3).strip(), strip_cli_hints(m.str(20, 1))
+        thought, answer = m.str(20, 3).strip(), strip_no_reply_lines(strip_cli_hints(m.str(20, 1)))
         if thought:
             out.append(dict(base, id="s%dt" % idx, kind="thought", text=thought))
         if answer:
@@ -2091,13 +2294,18 @@ def step_items(idx, kind, status, payload, full=False, sid=None):
         if summary.startswith("file://"):
             summary = os.path.basename(summary.split("\n")[0])
         if not summary:
-            summary = str(args.get("toolSummary") or args.get("CommandLine") or args.get("Path") or args.get("Query")
+            summary = str(args.get("toolSummary") or args.get("Role") or args.get("Description")
+                          or args.get("CommandLine") or args.get("Path") or args.get("Query")
                           or args.get("ToolName") or args.get("action") or "")
             if summary.startswith("/"):
                 summary = os.path.basename(summary)
         tool = {"name": name, "status": STEP_STATUS.get(status, "running"),
                 "verb": render.str(5), "icon": render.str(6) or TOOL_ICONS.get(name.split("/")[-1], "build"),
                 "summary": " ".join(summary.split())[:200]}
+        desc = " ".join(str(args.get("toolSummary") or args.get("Role") or args.get("Description")
+                            or args.get("description") or "").split())
+        if desc:
+            tool["desc"] = desc[:100]
         cmd = render.msg(10, 3)
         if cmd.fields:
             tool["command"] = clip(cmd.str(1), limit)
@@ -2186,8 +2394,6 @@ def step_items(idx, kind, status, payload, full=False, sid=None):
             named = re.fullmatch(r"(.+) \([\w.-]+\)", sender)
             if named:
                 sender = named.group(1)
-            if body.startswith("[swarm] new board message"):
-                return []
             item = dict(base, id="s%d" % idx, kind="inbox", text=body, sender=sender)
             if named:
                 item["subagent"] = True  # its report back: the app draws it as this agent's hollow clone
@@ -2245,6 +2451,33 @@ def armed_schedules(items, since, at, ended=False):
     return out[::-1]
 
 
+def process_footprint(pid):
+    """Bytes a process holds, counting what was compressed or swapped out (0 when unknown)."""
+    try:
+        if sys.platform == "darwin":
+            out = subprocess.run(["footprint", "-p", str(pid)], capture_output=True, text=True, timeout=20).stdout
+            m = re.search(r"phys_footprint:\s*([\d.]+)\s*([KMG]B)", out)
+            return int(float(m.group(1)) * {"KB": 1 << 10, "MB": 1 << 20, "GB": 1 << 30}[m.group(2)]) if m else 0
+        with open("/proc/%d/status" % pid) as f:
+            kb = {k: int(v.split()[0]) for k, v in (line.split(":", 1) for line in f) if k in ("VmRSS", "VmSwap")}
+        return sum(kb.values()) << 10
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return 0
+
+
+def claude_cron_armed(items):
+    """Claude Code's CronCreate jobs live in its process: one created and not deleted keeps it."""
+    jobs = set()
+    for it in items or []:
+        tool = (it.get("tool") or {}) if it.get("kind") == "tool" else {}
+        name = tool.get("name") or ""
+        if name == "CronCreate" and tool.get("status") != "failed":
+            jobs.add(it.get("id"))
+        elif name == "CronDelete":
+            jobs.clear()
+    return bool(jobs)
+
+
 def alarm_due(item):
     """When an unfinished schedule step fires: inf for a repeating one, 0 for one already overdue by
     minutes (agy left it unfinished, it will not fire any more). The shown args may be clipped, so
@@ -2286,30 +2519,28 @@ def _with_db(path, fn):
 
 PLUGINS_DIR = os.path.join(HOME, ".gemini", "config", "plugins")
 
-
-def native_worker(path):
-    """Whether a conversation was made by agy's own swarm as a worker. agy gives those no plugin MCP
-    servers (no call_mcp_tool), so they get them per session on load (bug #15)."""
-    try:
-        row = with_db(path, lambda c: c.execute("select data from trajectory_metadata_blob").fetchone()) if path else None
-    except sqlite3.Error:
-        return False
-    return bool(row and row[0] and b"Native swarm worker" in row[0])
+REPO_AGENTIX_MCP = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))),
+    "plugins", "agentix", ".mcp.json",
+)
 
 
-def plugin_mcp_servers():
-    """Every HTTP MCP server of the installed agy plugins, as ACP mcpServers."""
-    out = []
-    for name in sorted(os.listdir(PLUGINS_DIR)) if os.path.isdir(PLUGINS_DIR) else []:
+def claude_mcp_servers():
+    """Direct HTTP MCP server for the Agentix board, passed per session to Claude Code.
+    Claude Code suppresses plugin MCP servers when a claude.ai connector shares the same URL,
+    routing calls through Anthropic's proxy (keyed by that account's connector id, which 404s
+    after switching accounts). A session-level server overrides the connector so board calls
+    always go straight to agentix.example.com regardless of which claude.ai account is signed in."""
+    for path in (os.path.join(PLUGINS_DIR, "agentix", "mcp_config.json"), REPO_AGENTIX_MCP):
         try:
-            with open(os.path.join(PLUGINS_DIR, name, "mcp_config.json")) as f:
+            with open(path) as f:
                 servers = json.load(f).get("mcpServers") or {}
         except (OSError, ValueError):
             continue
-        for server, cfg in servers.items():
-            if isinstance(cfg, dict) and cfg.get("url"):
-                out.append({"type": "http", "name": server, "url": cfg["url"], "headers": []})
-    return out
+        cfg = servers.get("agentix")
+        if isinstance(cfg, dict) and cfg.get("url"):
+            return [{"type": "http", "name": "agentix", "url": cfg["url"], "headers": []}]
+    return []
 
 
 def with_db(path, fn):
@@ -2451,6 +2682,36 @@ def form_questions(schema):
     return out
 
 
+def _is_refusal_fallback_question(question):
+    """Whether a pending question is Claude Code's refusal-fallback consent form."""
+    qs = (question or {}).get("questions") or []
+    if len(qs) != 1 or qs[0].get("key") != "choice" or qs[0].get("other"):
+        return False
+    ids = {o.get("id") for o in (qs[0].get("options") or [])}
+    return "retry_fallback" in ids and "cancelled" in ids
+
+
+def _question_text_answer(question, text):
+    """Return an `answers` dict if a typed chat message can answer this form, or None to decline and send normally."""
+    qs = (question or {}).get("questions") or []
+    if not qs:
+        return None
+    first = qs[0]
+    if first.get("other"):
+        return {first["other"]: text}
+    options = first.get("options") or []
+    if not options:
+        return {first["key"]: text}
+    needle = text.strip().lower()
+    if needle:
+        for opt in options:
+            oid = str(opt.get("id") or "")
+            name = str(opt.get("name") or "")
+            if needle in (oid.strip().lower(), name.strip().lower()):
+                return {first["key"]: [oid] if first.get("multi") else oid}
+    return None
+
+
 def resolve_model_id(raw, models=None):
     """Normalize a model id or display name to a canonical model id when known."""
     if not isinstance(raw, str):
@@ -2475,12 +2736,348 @@ def resolve_model_id(raw, models=None):
 def _member_raw_model(entry):
     if not isinstance(entry, dict):
         return None
-    return entry.get("applied_model") or entry.get("model") or entry.get("desired_model") or None
+    return entry.get("model") or None
+
+
+_NO_REPLY_LINE_RE = re.compile(r"^[ \t]*[*_`]*NO_REPLY(?:[*_`]*[ \t.。!！]*$|(?=[A-Z]))")
+_NO_REPLY_TAIL_PREFIX_RE = re.compile(r"^[ \t]*[*_`]*([A-Z_]+)$")
+_FENCE_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})")
 
 
 def is_no_reply(text):
-    """Exact NO_REPLY token (allowing surrounding whitespace, backticks, or a trailing period)."""
-    return isinstance(text, str) and text.strip(" \t\r\n`").rstrip(".").strip(" \t\r\n`") == "NO_REPLY"
+    """Turn ending that starts with NO_REPLY (allowing leading whitespace, backticks or emphasis)."""
+    return isinstance(text, str) and text.lstrip(" \t\r\n`*_").startswith("NO_REPLY")
+
+
+NO_REPLY_FAKE = re.compile(r"<USER_REQUEST>|<ADDITIONAL_METADATA>|New posts for you on the board")
+
+
+def no_reply_runaway(text):
+    """A NO_REPLY the model wrote on past (app-bugs#167): on a long context Antigravity sometimes misses the end of
+    the turn after it and goes on inventing board input (`NO_REPLYCP\n<USER_REQUEST>\nNew posts for you…`), up to
+    262K tokens. Forged input markers, a word glued on and going on, or more than 48 characters of anything else."""
+    if not is_no_reply(text):
+        return False
+    rest = text.lstrip(" \t\r\n`*_")[len("NO_REPLY"):]
+    if NO_REPLY_FAKE.search(rest):
+        return True
+    if rest[:1].isalnum() and ("\n" in rest or len(rest) > 8):
+        return True
+    return len(re.sub(r"[\W_]+", "", rest)) > 48
+
+
+def strip_no_reply_lines(text, live=False):
+    """Strip stray standalone NO_REPLY lines from assistant text (outside fenced code blocks).
+    Pure/prefix NO_REPLY messages are preserved so silent-turn detection suppresses push/unread/sort
+    and the client folds the turn cleanly."""
+    if not isinstance(text, str) or not text:
+        return ""
+    if is_no_reply(text):
+        return "NO_REPLY" if no_reply_runaway(text) else text.strip()
+    if "NO_REPLY" not in text and not live:
+        return text.strip()
+    lines = text.splitlines()
+    out = []
+    fence = None
+    removed = False
+    for i, line in enumerate(lines):
+        fm = _FENCE_RE.match(line)
+        if fm:
+            mark = fm.group(1)
+            if fence is None:
+                fence = mark[0] * len(mark)
+            elif line.lstrip().startswith(fence) and line.lstrip()[len(fence):].strip() == "":
+                fence = None
+            out.append(line)
+            continue
+        if fence is None:
+            if _NO_REPLY_LINE_RE.match(line):
+                removed = True
+                continue
+            if live and i == len(lines) - 1:
+                pm = _NO_REPLY_TAIL_PREFIX_RE.match(line)
+                if pm and "NO_REPLY".startswith(pm.group(1)):
+                    removed = True
+                    continue
+        out.append(line)
+    if not removed:
+        return text.strip()
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(out)).strip()
+
+
+def _drop_mid_turn_no_reply(items):
+    """Drop standalone NO_REPLY agent items that appear before a later agent item in the same turn,
+    keeping only a turn's final NO_REPLY so silent-turn suppression and client folding still work."""
+    if not any(it.get("kind") == "agent" and is_no_reply(it.get("text")) for it in items):
+        return items
+    out = []
+    turn = []
+
+    def flush():
+        if not turn:
+            return
+        last_agent_idx = -1
+        for i in range(len(turn) - 1, -1, -1):
+            if turn[i].get("kind") == "agent":
+                last_agent_idx = i
+                break
+        for i, it in enumerate(turn):
+            if i != last_agent_idx and it.get("kind") == "agent" and is_no_reply(it.get("text")):
+                continue
+            out.append(it)
+        turn.clear()
+
+    for it in items:
+        if it.get("kind") in ("user", "inbox", "wake"):
+            flush()
+        turn.append(it)
+    flush()
+    return out
+
+
+_BG_SHELL_WRAPPERS = frozenset(("nohup", "time"))
+_BG_SKIP_SEGS = frozenset(("cd", "export", "unset", "set", "source", ".", "mkdir", "true", ":"))
+_BG_CONTROL_KW = frozenset(("until", "while", "for", "if", "case", "{", "(", "[[", "["))
+_BG_SSH_VAL_FLAGS = frozenset(("-b", "-c", "-D", "-E", "-e", "-F", "-I", "-i", "-J", "-L", "-l",
+                               "-m", "-O", "-o", "-p", "-Q", "-R", "-S", "-W", "-w"))
+_BG_TIMEOUT_VAL_FLAGS = frozenset(("-k", "--kill-after", "-s", "--signal"))
+_BG_INTERPRETERS = frozenset(("python", "python3", "node", "ruby", "perl"))
+_BG_SHELLS = frozenset(("bash", "sh", "zsh", "dash"))
+_BG_MULTI_WORD_CMDS = frozenset(("iosdev", "uv", "npm", "pnpm", "yarn", "npx", "bun", "cargo",
+                                 "go", "git", "gh", "docker", "wrangler", "xcodebuild", "pytest",
+                                 "vitest", "swift", "make", "redeploy"))
+
+
+def _shlex_tokens(text):
+    """Tokenize a shell snippet preserving operators (&&, ;, |, >), or None on unbalanced quotes."""
+    try:
+        lex = shlex.shlex(text, posix=True, punctuation_chars=True)
+        lex.whitespace_split = True
+        return list(lex)
+    except ValueError:
+        return None
+
+
+def _short_host(target):
+    h = str(target or "").strip().rsplit("@", 1)[-1]
+    if not h:
+        return ""
+    if h.count(".") >= 2 and len(h) > 24:
+        return h.split(".", 1)[0]
+    return h
+
+
+def _first_meaningful_segment(tokens):
+    """Split on top-level ';' / '&&' and pick the first non-boilerplate command segment."""
+    segs = []
+    cur = []
+    for tok in tokens:
+        if tok in (";", "&&"):
+            if cur:
+                segs.append(cur)
+                cur = []
+        else:
+            cur.append(tok)
+    if cur:
+        segs.append(cur)
+    if not segs:
+        return []
+    for i, seg in enumerate(segs):
+        j = 0
+        while j < len(seg) and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", seg[j]):
+            j += 1
+        head = seg[j] if j < len(seg) else ""
+        if head in _BG_SKIP_SEGS:
+            continue
+        if head == "sleep" and i + 1 < len(segs):
+            continue
+        return seg[j:]
+    return segs[-1]
+
+
+def _trim_pipeline_and_redirs(tokens):
+    """Keep the primary command before pipes, redirections, or backgrounding."""
+    out = []
+    for i, tok in enumerate(tokens):
+        if tok in ("|", "||", "&", ">", ">>", "<", "<<", "&>", ">&"):
+            break
+        if tok.isdigit() and i + 1 < len(tokens) and tokens[i + 1] in (">", ">>", "<", ">&"):
+            break
+        if re.match(r"^\d*[<>]", tok):
+            break
+        out.append(tok)
+    return out
+
+
+def _command_bg_title(command):
+    """Readable short label for a background shell command when the tool call omitted description."""
+    raw = " ".join(str(command or "").split()).strip()
+    if not raw:
+        return "background task"
+    host = ""
+    cur = raw
+    for _ in range(6):
+        tokens = _shlex_tokens(cur)
+        if not tokens:
+            break
+        seg = _trim_pipeline_and_redirs(_first_meaningful_segment(tokens))
+        if not seg:
+            break
+        i = 0
+        unwrapped = False
+        while i < len(seg):
+            tok = seg[i]
+            if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tok):
+                i += 1
+                continue
+            base = os.path.basename(tok)
+            if base in _BG_SHELL_WRAPPERS:
+                i += 1
+                continue
+            if base == "env":
+                i += 1
+                while i < len(seg):
+                    if seg[i] in ("-u", "-C", "-S") and i + 1 < len(seg):
+                        i += 2
+                    elif seg[i].startswith("-") or re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", seg[i]):
+                        i += 1
+                    else:
+                        break
+                continue
+            if base in ("timeout", "gtimeout"):
+                i += 1
+                while i < len(seg) and seg[i].startswith("-"):
+                    flag = seg[i]
+                    i += 2 if flag in _BG_TIMEOUT_VAL_FLAGS and i + 1 < len(seg) else 1
+                if i < len(seg) and re.match(r"^\d+(?:\.\d+)?[smhd]?$", seg[i]):
+                    i += 1
+                continue
+            if base in ("nice", "caffeinate", "sudo", "stdbuf", "arch"):
+                i += 1
+                while i < len(seg) and seg[i].startswith("-"):
+                    i += 2 if seg[i] in ("-n", "-t", "-u", "-o", "-e", "-i") and i + 1 < len(seg) else 1
+                continue
+            if base == "ssh":
+                i += 1
+                while i < len(seg) and seg[i].startswith("-"):
+                    flag = seg[i]
+                    if flag in _BG_SSH_VAL_FLAGS and i + 1 < len(seg):
+                        i += 2
+                    else:
+                        i += 1
+                if i < len(seg):
+                    host = host or _short_host(seg[i])
+                    i += 1
+                if i < len(seg):
+                    cur = " ".join(seg[i:]) if len(seg[i:]) > 1 else seg[i]
+                    unwrapped = True
+                else:
+                    return clip("ssh " + host, 60) if host else "ssh"
+                break
+            if base in _BG_SHELLS and i + 2 < len(seg) and re.fullmatch(r"-[a-zA-Z]*c[a-zA-Z]*", seg[i + 1]):
+                cur = seg[i + 2]
+                unwrapped = True
+                break
+            break
+        if unwrapped:
+            continue
+        seg = seg[i:]
+        if not seg:
+            break
+        head = seg[0]
+        if head in _BG_CONTROL_KW:
+            return clip("command on " + host, 60) if host else "background command"
+        base = os.path.basename(head)
+        rest = seg[1:]
+        label = ""
+        if base == "remote-sim.sh":
+            for j, a in enumerate(rest):
+                if a == "--uitest-file" and j + 1 < len(rest):
+                    stem = os.path.splitext(os.path.basename(rest[j + 1]))[0]
+                    if stem:
+                        label = stem
+                        break
+            if not label:
+                label = base
+        elif base in _BG_INTERPRETERS or re.fullmatch(r"python3(?:\.\d+)?", base):
+            prog = "python3" if base.startswith("python3") else base
+            if "-c" in rest or "-e" in rest:
+                label = prog + " script"
+            else:
+                mod = ""
+                for j, a in enumerate(rest):
+                    if a == "-m" and j + 1 < len(rest):
+                        mod = rest[j + 1]
+                        target = next((os.path.basename(x).split(".", 1)[0] for x in rest[j + 2:] if not x.startswith("-")), "")
+                        label = (mod + (" " + target if target else "")) if mod in ("unittest", "pytest") else ("%s -m %s" % (prog, mod))
+                        break
+                if not label:
+                    script = next((x for x in rest if not x.startswith("-")), "")
+                    label = ("%s %s" % (prog, os.path.basename(script))) if script else prog
+        elif base in _BG_SHELLS:
+            script = next((x for x in rest if not x.startswith("-")), "")
+            label = os.path.basename(script) if script else base
+        elif base in _BG_MULTI_WORD_CMDS:
+            picked = [base]
+            skip_next = False
+            for a in rest:
+                if skip_next:
+                    skip_next = False
+                    continue
+                if a.startswith("-"):
+                    if a in ("-C", "-f", "-o", "--ref", "--device", "--scheme", "--destination", "-p"):
+                        skip_next = True
+                    continue
+                if "$" in a or len(a) > 36:
+                    continue
+                picked.append(os.path.basename(a) if "/" in a else a)
+                if len(picked) >= 3:
+                    break
+            label = " ".join(picked)
+        else:
+            arg = next((x for x in rest if not x.startswith("-") and "$" not in x and len(x) <= 32), "")
+            if arg and "/" in arg:
+                arg = os.path.basename(arg)
+            label = ("%s %s" % (base, arg)).strip() if arg else base
+        if host and host not in label:
+            label = "%s on %s" % (label, host)
+        return clip(label, 60)
+    return clip("command on " + host, 60) if host else (tools.cmd(raw, 60) or "background command")
+
+
+def _tool_bg_title(tool):
+    """Short human-readable label for a background task, preferring its tool description."""
+    if not isinstance(tool, dict):
+        return "background task"
+    desc = " ".join(str(tool.get("desc") or "").split()).strip()
+    if desc:
+        return clip(desc, 60)
+    if tool.get("command"):
+        return _command_bg_title(tool.get("command"))
+    for key in ("summary", "done", "doing"):
+        val = " ".join(str(tool.get(key) or "").split()).strip()
+        if val:
+            return clip(val, 60)
+    return "background task"
+
+
+def retried_errors(steps):
+    """Error steps (kind=17) the run got past. agy writes one for every failed model call and then retries,
+    several times in a row when the upstream keeps failing ("API error (attempt 1): ... EOF", attempt 2, ...).
+    Only an error the run stopped on is worth showing: any model response (kind=15, a silent NO_REPLY one
+    too) later in the same turn means it did not. A turn starts with new input: the user's message (14) or
+    something delivered to the agent (101), such as a timer whose turn failed on its own."""
+    retried, pending = set(), []
+    for idx in sorted(steps):
+        kind = steps[idx][0][0]
+        if kind == 17:
+            pending.append(idx)
+        elif kind == 15:
+            retried.update(pending)
+            pending.clear()
+        elif kind in (14, 101):
+            pending.clear()
+    return retried
 
 
 def silent_turn_steps(steps):
@@ -2530,7 +3127,6 @@ class Session:
         self.updated = 0.0
         self.planner_done = -1  # index of the newest finished model response
         self.open_planner = set()
-        self.db_snap = {}
         self.db_slim_snap = {}
         self.tail_group = 0
         self.user_steps = 0
@@ -2547,11 +3143,12 @@ class Session:
         self.last_step = None  # (type, status, tool name)
         self.running = False  # a recent step is unfinished
         self.alarm_due = 0  # when the latest armed schedule fires (inf for a repeating one)
+        self._bg_cleared_at = 0.0  # background tasks started at or before this died with their host/reload
         self.tail = []  # text streaming in over ACP that the file does not hold yet
         self.tail_open = False
         self.pending = []  # messages sent from here that the file does not hold yet
         self.sent = {}  # item id -> what was sent
-        self.loaded_in = None  # folder of the agy process that has this conversation loaded (see `loaded`)
+        self.loaded_in = None  # (account, folder) of the agy process that has it loaded (see `loaded`)
         self.loading = False
         self.loaded_at = 0.0  # monotonic timestamp when session/load completed
         self.replay_until = 0.0  # monotonic deadline to suppress async session/load history replay
@@ -2563,8 +3160,7 @@ class Session:
         self.models = None
         self._model = None  # see `model`
         self.question = None
-        self.snapshot = {}  # v=2 (slim) item id -> serialized, as last sent to clients
-        self.snapshot_v1 = None  # v=1 (full) item id -> serialized, maintained only when v=1 active
+        self.snapshot = {}  # slim item id -> serialized, as last sent to clients
         self.last_live_flush = 0.0
         self.state_sent = None
         self.models_sent = None
@@ -2672,10 +3268,7 @@ class Session:
                 del steps[idx]
                 step_times.pop(idx, None)
         order = sorted(steps)
-        # agy writes an error step for every failed model call and then retries ("API error
-        # (attempt 1): ... EOF", "Model produced invalid output"). Only an error the run stopped
-        # on is worth showing: drop one that the model's next response follows.
-        retried = {a for a, b in zip(order, order[1:]) if steps[a][0][0] == 17 and steps[b][0][0] == 15}
+        retried = retried_errors(steps)
         # An agy background command finishing after the agent ended its turn (previous step was an
         # agent reply) woke the new turn: show it as a task wake (terminal icon), not a hidden note.
         task_wakes = {
@@ -2737,7 +3330,6 @@ class Session:
             self.retried_steps = set()
             self.db_items = []
             self.db_slim_snap = {}
-            self.db_snap = {}
             self.last_step = None
             self.running = False
             self.dirty = True
@@ -2754,7 +3346,6 @@ class Session:
                 if any(it.get(k) != v for k, v in out.items()):
                     it.update(out)
                     self.db_slim_snap[it["id"]] = json.dumps(slim_item(it), ensure_ascii=False, sort_keys=True)
-        self.db_snap = {}
         for k in ("planner_done", "open_planner", "user_steps", "last_step", "running", "alarm_due"):
             setattr(self, k, plan[k])
         self._want_ttft(plan["heads"])
@@ -2813,7 +3404,6 @@ class Session:
             for it in (self.steps.get(user) or (None, []))[1]:
                 it.update(out)
                 self.db_slim_snap[it["id"]] = json.dumps(slim_item(it), ensure_ascii=False, sort_keys=True)
-            self.db_snap = {}
             self.dirty = True
         STORE.wake()
 
@@ -2873,32 +3463,74 @@ class Session:
         self.tail = [t for t in self.tail if self.planner_done <= t["base"]
                      and (self.turn or now() - t["ts"] < 8)]
         in_q = {id(q) for q in self.queue}
-        self.pending = [p for p in self.pending if (p.get("queued") or id(p) in in_q or self.user_steps <= p["base"])
-                        and (self.turn or p.get("queued") or id(p) in in_q or p["kind"] == "error" or now() - p["ts"] < 30)]
+        # A message sent before a runner restart lost its `turn` with the old process: it stays while the agent is
+        # still at work, since agy takes a steer in only at its next step.
+        def _keep_pending(p):
+            if p.get("queued") or id(p) in in_q:
+                return True
+            if p.get("kind") == "error":
+                if self.user_steps > p["base"]:
+                    return False
+                pb = p.get("planner_base")
+                if pb is not None and self.planner_done > pb:
+                    return False
+                return True
+            return self.user_steps <= p["base"] and (
+                self.turn or now() - p["ts"] < 30 or (p.get("restored") and self.working)
+            )
+
+        self.pending = [p for p in self.pending if _keep_pending(p)]
         out = self.db_items
         if self.tail and self.open_planner:
             # The file already holds the unfinished turn the tail is streaming: show the tail only.
             out = [it for it in out if it["kind"] not in ("thought", "agent") or it["id"][:-1] not in self.open_planner]
         else:
             out = list(out)
-        strip = ("base", "group", "steer")
+        strip = ("base", "planner_base", "group", "steer", "restored")
         # A board agent's wake, sent from here, is the posts it brings as messages from their senders straight away,
         # as its saved copy will be, never a moment as a message from the user.
         for p in self.pending:
             out += board_input({k: v for k, v in p.items() if k not in strip}, self.id)
-        out += [dict({k: v for k, v in t.items() if k not in strip},
-                     **({"text": strip_cli_hints(t["text"])} if t["kind"] == "agent" else {}))
-                for t in self.tail]
-        if STORE.board_names:
-            # Agents name each other as @parser, in answers and in posts; the app opens conversations by id.
-            out = [dict(it, text=board_links(it["text"])) if it["kind"] in ("agent", "inbox") and it.get("text") else it
-                   for it in out]
+        for t in self.tail:
+            item = {k: v for k, v in t.items() if k not in strip}
+            if t["kind"] == "agent":
+                item["text"] = strip_no_reply_lines(strip_cli_hints(t["text"]), live=True)
+            out.append(item)
+        out = _drop_mid_turn_no_reply(out)
+        # The text keeps the @id an agent wrote: the app resolves it when it draws (`SwarmMarkdown.mention`,
+        # `AppModel.agentRuns`), so a mention always shows the agent's current mark, name and conversation.
+        # Writing the conversation of the moment into the text instead froze a dead id into every older
+        # message, and the agent's next engine left those as gray discs pointing at a retired conversation
+        # (app-bugs#114, 2026-12-04).
         return out
+
+    def _adopted_prompt_since(self):
+        """Start timestamp of an in-flight session/prompt still running in a surviving agyhost, or None."""
+        if self.source not in ("cli", "claude"):
+            return None
+        acp = self._host_acp()
+        if not (acp and acp.alive()):
+            return None
+        active = getattr(acp, "active_prompts", None)
+        if not isinstance(active, dict):
+            return None
+        val = active.get(self.id)
+        return val if isinstance(val, (int, float)) else None
 
     @property
     def working(self):
         if self.turn:
             return True
+        if self._adopted_prompt_since() is not None:
+            return True
+        if self.source in ("cli", "claude"):
+            # Any RUNNING step or recent tool result recorded before the current host started (or after it exited)
+            # died with the previous host and must not read as working for 2 hours.
+            if self._host_dead_for_bg():
+                return False
+            cutoff = self._bg_cutoff()
+            if cutoff and self.updated <= cutoff:
+                return False
         if self.running and now() - self.updated < 2 * 3600:  # older than that, agy died under it
             return True
         if self.last_step and self.last_step[0] in (14, 101, 132) and self.last_step[1] == 3 \
@@ -2919,6 +3551,9 @@ class Session:
     def waiting(self):
         """Inside its turn but parked in a wait (swarm_wait for mentions, a schedule): agy keeps the turn
         open for hours, yet nothing runs until a message comes. The app shows that as a finished turn."""
+        ps = self._adopted_prompt_since()
+        if ps is not None and ps > (self.updated or 0):
+            return False
         return bool(self.last_step and self.last_step[2] in QUIET_TOOLS and not self.streaming
                     and not self._has_unqueued_user())
 
@@ -2928,6 +3563,9 @@ class Session:
         A coordinator's turn stays open after its answer (for hours, until the next message), with no
         swarm_wait step to show for it. A command still running behind the reply is a background task
         (a foreground one would hold the reply back): the agent has answered all the same."""
+        ps = self._adopted_prompt_since()
+        if ps is not None and ps > (self.updated or 0):
+            return False
         return bool(self.last_step and self.last_step[0] == 15 and self.last_step[1] in DONE
                     and not self.streaming and now() - self.updated >= ANSWERED_AFTER
                     and not self._has_unqueued_user())
@@ -2945,15 +3583,107 @@ class Session:
         return self.working and not self.waiting and not self.answered
 
     @property
+    def next_wake(self):
+        """Earliest upcoming scheduled wake-up (unix seconds), from board post(at) or agy schedule."""
+        t = now()
+        cands = []
+        bw = STORE.board_wakes.get(self.id)
+        if isinstance(bw, (int, float)) and bw > t:
+            cands.append(float(bw))
+        ad = self.alarm_due
+        if isinstance(ad, (int, float)) and math.isfinite(ad) and ad > t:
+            cands.append(float(ad))
+        return min(cands) if cands else None
+
+    @property
+    def next_wake_title(self):
+        """Human-readable intent of the earliest upcoming board post(at) wake, if any."""
+        t = now()
+        bw = STORE.board_wakes.get(self.id)
+        if not isinstance(bw, (int, float)) or bw <= t:
+            return None
+        ad = self.alarm_due
+        if isinstance(ad, (int, float)) and math.isfinite(ad) and ad > t and ad < bw:
+            return None
+        title = STORE.board_wake_titles.get(self.id)
+        return str(title).strip() if title else None
+
+    _AGY_BG_TOOLS = frozenset(("run_command", "run_workflow", "invoke_subagent"))
+
+    def _host_acp(self):
+        """The running ACP host that serves this conversation, if one exists (without starting one)."""
+        if self.source == "claude":
+            return CLAUDE.by_account.get(getattr(self, "account", "claude-code"))
+        if self.source == "cli":
+            return ACP.by_folder.get(STORE.acp_key(self.id))
+        return None
+
+    def _bg_cutoff(self):
+        """Timestamp at or before which background tasks died (host exit/restart or session reload)."""
+        cutoff = self._bg_cleared_at
+        acp = self._host_acp()
+        if acp and acp.alive() and acp.started:
+            cutoff = max(cutoff, acp.started - 5.0)
+        return cutoff
+
+    def _host_dead_for_bg(self):
+        """True when this session's host process is known not to be running (so no background task can live)."""
+        acp = self._host_acp()
+        if acp is not None and not acp.alive():
+            return True
+        if (self.id in STORE.claude or self.id in STORE.board) and not (acp and acp.alive()):
+            return True
+        return False
+
+    @property
+    def background_tasks(self):
+        """Tasks this conversation is waiting on in the background (subagents, background commands,
+        workflows), each carrying a short human-readable title from its tool description."""
+        if self._host_dead_for_bg():
+            return []
+        cutoff = self._bg_cutoff()
+        out = []
+        has_child_subagent = False
+        for child in STORE.children.get(self.id, []):
+            cs = STORE.sessions.get(child)
+            if cs and (cs.busy or cs.question):
+                has_child_subagent = True
+                label = str(cs.meta.get("role") or cs.title or "Subagent").strip()[:60]
+                out.append({"id": child, "kind": "subagent", "title": label,
+                            "since": cs.updated, "conversation": child})
+        if self.steps and now() - self.updated < 2 * 3600:
+            for idx in sorted(self.steps)[-12:]:
+                (kind, status, _), items = self.steps[idx]
+                if kind != 132 or status in DONE or not items or items[0].get("kind") != "tool":
+                    continue
+                tool = items[0].get("tool") or {}
+                name = tool.get("name") or ""
+                if name not in self._AGY_BG_TOOLS:
+                    continue
+                if name == "invoke_subagent" and has_child_subagent:
+                    continue
+                step_ts = self.step_times.get(idx) or items[0].get("ts") or 0
+                if cutoff and step_ts <= cutoff:
+                    continue
+                out.append({
+                    "id": items[0]["id"],
+                    "kind": "subagent" if name == "invoke_subagent" else "task",
+                    "title": _tool_bg_title(tool),
+                    "since": step_ts,
+                    "step_id": items[0]["id"],
+                })
+        return out
+
+    @property
     def pose(self):
         """What the avatar shows: speaking (reply text streaming in), working (thinking or a tool),
-        watching (a command left running in the background), parked (in a wait until a message wakes
-        it, or with a schedule armed) or idle."""
+        watching (a command or subagent left running in the background), parked (in a wait until a
+        message wakes it, or with a schedule armed) or idle."""
         if self.busy:
             return "speaking" if self.streaming and self.tail[-1]["kind"] == "agent" else "working"
-        if self.running or self.subagents_live:
+        if self.background_tasks or self.subagents_live:
             return "watching"
-        return "parked" if (self.working and self.waiting) or self.alarm_due > now() else "idle"
+        return "parked" if (self.working and self.waiting) or self.alarm_due > now() or self.next_wake else "idle"
 
     @property
     def subagents_live(self):
@@ -2995,11 +3725,18 @@ class Session:
         session/load fails with "Session not found"."""
         if self.loaded_in is None:
             return False
-        return self.source == "claude" or self.loaded_in == AcpPool.key(STORE.acp_folder(self.id))
+        if self.source == "claude":
+            return self.loaded_in == getattr(self, "account", "claude-code")
+        return self.loaded_in == STORE.acp_key(self.id)
 
     @loaded.setter
     def loaded(self, value):
-        self.loaded_in = None if not value else "claude" if self.source == "claude" else AcpPool.key(STORE.acp_folder(self.id))
+        if not value:
+            self.loaded_in = None
+        elif self.source == "claude":
+            self.loaded_in = getattr(self, "account", "claude-code")
+        else:
+            self.loaded_in = STORE.acp_key(self.id)
 
     @property
     def subagent_of(self):
@@ -3010,7 +3747,7 @@ class Session:
 
     @property
     def role(self):
-        if self.id in STORE.swarm_of or self.meta.get("parent"):
+        if self.id in STORE.swarm_of or self.id in STORE.spawned_workers or self.meta.get("parent"):
             return "worker"
         return "coordinator" if STORE.members_of(self.id) else "chat"
 
@@ -3055,21 +3792,23 @@ class Session:
         members_n, busy_n = STORE.swarm_counts(self.id) if STORE.members_of(self.id) else (0, 0)
         sort_at, unread_at, read_at = STORE.session_notify_fields(self.id, self.updated)
         pin = False if self.archived else self.mine.get("pinned", self.meta.get("pinned"))  # the time it was pinned (true from older apps)
+        asking = STORE.asking_workers(self.id) if STORE.members_of(self.id) else []
         return {
             "id": self.id,
             "title": self.title,
             "cwd": self.effective_cwd,
             "role": self.role,
             "source": self.source,
-            "swarm": STORE.swarm_of.get(self.id) or self.meta.get("parent") or None,
+            "swarm": STORE.swarm_of.get(self.id) or (STORE.spawned_workers.get(self.id) or {}).get("swarm") or self.meta.get("parent") or None,
             "subagent": bool(self.subagent_of),
             "working": self.busy,
-            "background": bool(self.running) and not self.busy,  # a command left running after the answer
+            "background": bool(self.background_tasks) and not self.busy,  # a command left running after the answer
             "pose": self.pose,
             "members": members_n,  # for the list: how many it leads, and how many of those are at work
             "busy": busy_n,
             "subagents": self.subagents_live,
-            "waiting_on_you": bool(self.question) or STORE.has_asking_worker(self.id),
+            "waiting_on_you": bool(self.question) or bool(asking),
+            "asking_workers": asking,
             "pinned": bool(pin),
             "pinned_at": 0.0 if isinstance(pin, bool) or not isinstance(pin, (int, float)) else float(pin),  # pinned rows keep pin order
             "pinned_workers": STORE.pinned_workers(self.id) if STORE.members_of(self.id) else [],
@@ -3092,10 +3831,17 @@ class Session:
                                         STORE.claude_models if self.source == "claude" else None)
         out["question"] = self.question
         out["can_send"] = self.source in ("cli", "claude") and not self.subagent_of
+        out["next_wake"] = self.next_wake
+        out["next_wake_title"] = self.next_wake_title
+        out["background_tasks"] = self.background_tasks
+        if self.source == "claude":
+            out["account"] = getattr(self, "account", "claude-code")
+        elif self.source == "cli":
+            out["account"] = STORE.agy_account_of(self.id)
         return out
 
-    def page(self, slim=False, limit=None, before=None, include_swarm=None):
-        """Return (detail_dict, has_older, oldest_id) with optional slimming and tail pagination."""
+    def page(self, limit=None, before=None, include_swarm=False):
+        """Return (detail_dict, has_older, oldest_id) with slimmed items and tail pagination."""
         out = self.state()
         all_items = sorted(self.items(), key=lambda x: x["ord"])
         if before:
@@ -3117,20 +3863,21 @@ class Session:
             has_older = False
             selected = window
         oldest_id = selected[0]["id"] if selected else None
-        out["items"] = [slim_item(it) for it in selected] if slim else selected
+        out["items"] = [slim_item(it) for it in selected]
         out["artifacts"] = STORE.session_artifacts(self.id, refresh=True)
         out["progress"] = STORE.progress.get(self.id)
-        want_swarm = (not slim) if include_swarm is None else bool(include_swarm)
-        if want_swarm:
-            # A Claude Code chat that started subagents gets the overview too: they hang under it there.
+        out["live_summary"] = STORE.live_summary.snapshot(self.id)
+        if include_swarm:
+            # A standalone Claude Code chat that started subagents gets the overview too: they hang
+            # under it there. A worker's subagents already live under its coordinator's swarm_detail.
             claude_subs = isinstance(self, ClaudeSession) and self.has_subagents
-            coord = self.id if STORE.members_of(self.id) or claude_subs else out["swarm"]
+            coord = out["swarm"] or (self.id if STORE.members_of(self.id) or claude_subs else None)
             if coord:
-                out["swarm_detail"] = STORE.swarm_detail(coord, board_limit=INCLUDE_SWARM_BOARD_LIMIT if include_swarm is True else None)
+                out["swarm_detail"] = STORE.swarm_detail(coord, board_limit=INCLUDE_SWARM_BOARD_LIMIT)
         return out, has_older, oldest_id
 
-    def detail(self, slim=False, limit=None, before=None, include_swarm=None):
-        out, _, _ = self.page(slim=slim, limit=limit, before=before, include_swarm=include_swarm)
+    def detail(self, limit=None, before=None, include_swarm=False):
+        out, _, _ = self.page(limit=limit, before=before, include_swarm=include_swarm)
         return out
 
     def flush(self, quiet=False):
@@ -3155,41 +3902,18 @@ class Session:
             if live_only and (time.monotonic() - self.last_live_flush) < LIVE_FLUSH_INTERVAL:
                 defer_live = True
 
-        has_v1 = EVENTS.has_v1()
         if not defer_live:
             if (changed or remove) and not quiet:
                 slim_upsert = [slim_item(it) for it in changed]
                 if any(it.get("live") and it.get("kind") in ("agent", "thought") for it in changed):
                     self.last_live_flush = time.monotonic()
-                same_as_v1 = all(a is b for a, b in zip(changed, slim_upsert))
-                if same_as_v1:
-                    EVENTS.emit("items", session=self.id, upsert=slim_upsert, remove=remove)
-                else:
-                    EVENTS.emit("items", versions=(2,), session=self.id, upsert=slim_upsert, remove=remove)
-                    if has_v1:
-                        EVENTS.emit("items", versions=(1,), session=self.id, upsert=changed, remove=remove)
-                    else:
-                        EVENTS.note_v1_skipped()
+                EVENTS.emit("items", session=self.id, upsert=slim_upsert, remove=remove)
             self.snapshot = v2_snap
-
-            if has_v1:
-                if not self.db_snap and self.db_items:
-                    self.db_snap = {it["id"]: json.dumps(it, ensure_ascii=False, sort_keys=True) for it in self.db_items}
-                v1_snap = {it["id"]: (self.db_snap.get(it["id"]) if not it.get("live") and it["id"] in self.db_snap
-                                      else json.dumps(it, ensure_ascii=False, sort_keys=True)) for it in items}
-                if self.snapshot_v1 is not None and not quiet:
-                    changed_ids = {it["id"] for it in changed}
-                    extra_v1 = [it for it in items if it["id"] not in changed_ids and self.snapshot_v1.get(it["id"]) != v1_snap[it["id"]]]
-                    if extra_v1:
-                        EVENTS.emit("items", versions=(1,), session=self.id, upsert=extra_v1, remove=[])
-                self.snapshot_v1 = v1_snap
-            else:
-                self.snapshot_v1 = None
-                if self.db_snap:
-                    self.db_snap = {}
 
         self.send_state(quiet)
         self.dirty = defer_live
+        if changed and not quiet and self.busy:
+            STORE.live_summary.maybe_trigger(self.id, items=items)
 
     def send_state(self, quiet=False):
         """Send clients this conversation's state if it changed since it was last sent."""
@@ -3207,19 +3931,14 @@ class Session:
                     (prev_models is not None and models_key != prev_models)
                     or (prev_models is None and self.models is not None and self.models != STORE.models)
                 )
-                if models_val is None or models_changed:
-                    EVENTS.emit("state", session=self.id, state=state)
-                else:
-                    v2_state = {k: v for k, v in state.items() if k != "models"}
-                    EVENTS.emit("state", versions=(2,), session=self.id, state=v2_state)
-                    if EVENTS.has_v1():
-                        EVENTS.emit("state", versions=(1,), session=self.id, state=state)
-                    else:
-                        EVENTS.note_v1_skipped()
+                payload = state if (models_val is None or models_changed) else {k: v for k, v in state.items() if k != "models"}
+                EVENTS.emit("state", session=self.id, state=payload)
 
     # text streaming in over ACP ------------------------------------------------------------
 
     def chunk(self, kind, text):
+        if any(p.get("kind") == "error" for p in self.pending):
+            self.pending = [p for p in self.pending if p.get("kind") != "error"]
         wake = not self.tail_open or not self.tail
         if wake:
             self.read_db()
@@ -3258,22 +3977,164 @@ CLAUDE_PROJECTS = os.path.join(HOME, ".claude", "projects")
 NODE = next((p for p in ("/opt/homebrew/bin/node", "/usr/bin/node", "/usr/local/bin/node") if os.path.exists(p)), "node")
 CLAUDE_ACP = [NODE, os.path.join(STATE, "claude-acp", "node_modules", "@agentclientprotocol", "claude-agent-acp", "dist", "index.js")]
 CLAUDE_SOCKET = os.path.join(STATE, "claude-acp.sock")
+CLAUDE_ACCOUNTS_FILE = os.path.join(STATE, "claude-accounts.json")
+DEFAULT_CLAUDE_ACCOUNT = {"id": "claude-code", "name": "Claude Code", "usage_name": "Claude", "dir": None, "email": ""}
 CLAUDE_ENV = dict(ENV, CLAUDE_CODE_EXECUTABLE=os.path.join(HOME, ".local", "bin", "claude"),
-                  CLAUDE_CODE_THINKING_DISPLAY="summarized")
+                  CLAUDE_CODE_THINKING_DISPLAY="summarized",
+                  CLAUDE_CODE_DISABLE_AUTO_MEMORY="1")
+
+
+def claude_accounts():
+    """Configured Claude Code accounts for this machine. Defaults to one account on the standard
+    login slot; when ~/.local/share/agentix/claude-accounts.json lists multiple accounts, each
+    gets its own claude-agent-acp host (via CLAUDE_SECURESTORAGE_CONFIG_DIR) and Usage section.
+    An account with `token_file` signs in with the long-lived `claude setup-token` in that file
+    (CLAUDE_CODE_OAUTH_TOKEN) instead of a login slot: the cloud runtime has no interactive login."""
+    try:
+        with open(CLAUDE_ACCOUNTS_FILE, encoding="utf-8") as f:
+            raw = json.load(f)
+    except (OSError, ValueError):
+        raw = None
+    out = []
+    if isinstance(raw, list):
+        for entry in raw:
+            if not isinstance(entry, dict) or not entry.get("id"):
+                continue
+            aid = str(entry["id"]).strip()
+            if not aid:
+                continue
+            name = str(entry.get("name") or aid)
+            usage_name = str(entry.get("usage_name") or name)
+            secure_dir = os.path.expanduser(entry["dir"]) if entry.get("dir") else None
+            acc = {"id": aid, "name": name, "usage_name": usage_name,
+                   "dir": secure_dir, "email": str(entry.get("email") or "")}
+            if entry.get("token_file"):
+                acc["token_file"] = os.path.expanduser(entry["token_file"])
+            out.append(acc)
+    return out or [dict(DEFAULT_CLAUDE_ACCOUNT)]
+
+
+def claude_account_by_id(engine_id=None):
+    accounts = claude_accounts()
+    if not engine_id or engine_id == "claude":
+        return accounts[0]
+    for acc in accounts:
+        if acc["id"] == engine_id:
+            return acc
+    return accounts[0]
+
+
+def claude_socket(account_id=None):
+    aid = claude_account_by_id(account_id)["id"]
+    return CLAUDE_SOCKET if aid == "claude-code" else os.path.join(STATE, "claude-acp-%s.sock" % aid)
+
+
+def _load_dotenv():
+    """Read ~/.env (written by bootstrap.py from secret store) so newly added secrets apply to
+    freshly spawned engine hosts without waiting for a runner restart."""
+    import shlex
+    out = {}
+    env_path = os.path.join(HOME, ".env")
+    try:
+        with open(env_path, encoding="utf-8") as f:
+            for raw in f:
+                line = raw.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                k = k.strip()
+                if k.startswith("export "):
+                    k = k[7:].strip()
+                if not k:
+                    continue
+                v = v.strip()
+                if v:
+                    try:
+                        parts = shlex.split(v)
+                        v = parts[0] if parts else ""
+                    except ValueError:
+                        v = v.strip("'\"")
+                out[k] = v
+    except OSError:
+        pass
+    return out
+
+
+def claude_env(account_id=None):
+    """`account_id`: an engine id, or the account itself."""
+    acc = account_id if isinstance(account_id, dict) else claude_account_by_id(account_id)
+    env = dict(CLAUDE_ENV)
+    env.update(_load_dotenv())
+    # Re-assert runner-owned Claude Code settings on top of ~/.env.
+    env["CLAUDE_CODE_EXECUTABLE"] = CLAUDE_ENV["CLAUDE_CODE_EXECUTABLE"]
+    env["CLAUDE_CODE_THINKING_DISPLAY"] = CLAUDE_ENV["CLAUDE_CODE_THINKING_DISPLAY"]
+    env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = CLAUDE_ENV["CLAUDE_CODE_DISABLE_AUTO_MEMORY"]
+    # A runner started from a Claude Code shell of the second account inherits its slot: the first account
+    # must not sign in with it.
+    env.pop("CLAUDE_SECURESTORAGE_CONFIG_DIR", None)
+    env.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
+    if acc.get("dir"):
+        env["CLAUDE_SECURESTORAGE_CONFIG_DIR"] = acc["dir"]
+    token = claude_token(acc)
+    if token:
+        env["CLAUDE_CODE_OAUTH_TOKEN"] = token
+    return env
+
+
+def claude_token(acc):
+    """The setup-token of an account that has a `token_file`, read again each time so a new token applies."""
+    if not acc.get("token_file"):
+        return None
+    try:
+        with open(acc["token_file"], encoding="utf-8") as f:
+            return f.read().strip() or None
+    except OSError:
+        return None
+
+
+def claude_keychain_service(secure_dir=None):
+    """macOS Keychain service name Claude Code uses for a given CLAUDE_SECURESTORAGE_CONFIG_DIR."""
+    if not secure_dir:
+        return "Claude Code-credentials"
+    norm = unicodedata.normalize("NFC", os.path.expanduser(secure_dir))
+    return "Claude Code-credentials-" + hashlib.sha256(norm.encode("utf-8")).hexdigest()[:8]
+
+
+def claude_engines_meta():
+    models = STORE.claude_models or []
+    default = STORE.claude_default
+    return [{"id": a["id"], "name": a["name"], "models": models, "model": default} for a in claude_accounts()]
+
+
+def agy_engines_meta():
+    """One entry per Antigravity account. Every account offers the same models (the list agy reported);
+    only the Google login behind it differs."""
+    models = STORE.models or []
+    default = STORE.default_model
+    return [{"id": a["id"], "name": a["name"], "models": models, "model": default} for a in agyaccount.accounts()]
 # Every Claude Code conversation starts and resumes in bypassPermissions. claude-agent-acp otherwise takes the
 # mode from settings, but in a conversation whose folder is ~ it reads ~/.claude/settings.json as project
 # settings too and drops their bypassPermissions (an untrusted repo may not escalate), falling back to auto;
 # a resume keeps the mode its transcript last had.
 CLAUDE_MODE = [{"configId": "mode", "value": "bypassPermissions"}]
+# What every Claude Code process of a conversation gets on top of the host's environment. Its dialogs (the offer to
+# retry a refused turn on the fallback model) wait 30 minutes for the user, who answers from his phone: Claude Code cancelled
+# one after 60 s and the turn ended refused although he had chosen the retry (2026-12-03).
+CLAUDE_SESSION_META = {"claudeCode": {"options": {"env": {"CLAUDE_CODE_USER_DIALOG_TIMEOUT_MS": "1800000"}}}}
 CLAUDE_SESSIONS = os.path.join(STATE, "claude.json")
 BOARD_SESSIONS = os.path.join(STATE, "board.json")
 PROGRESS = os.path.join(STATE, "progress.json")  # conversation -> the progress its agent reports on the board
+LIVE_SUMMARY_FILE = os.path.join(STATE, "live-summary.json")  # conversation -> ring buffer of live Chinese summaries
 # A board group's members, posts and plan, kept the way Antigravity keeps a swarm's, but not in agy's own folder:
 # agy wakes a conversation whenever a board file under its brain folder grows, which woke leads again and again.
-GROUPS = os.path.join(STATE, "groups")
+GROUPS = os.path.join(STATE, "groups.json")
 CLAUDE_MODELS_CACHE = os.path.join(STATE, "claude-models.json")
 CLAUDE_EFFORTS = ("low", "medium", "high", "xhigh")  # the efforts the app's picker knows
-CLAUDE_NO_EFFORT = re.compile(r"haiku", re.I)
+# Models without an effort choice: haiku, and Opus 5 (`claude-opus-5@high` is refused: "Unknown config option: effort").
+CLAUDE_NO_EFFORT = re.compile(r"haiku|^claude-opus-5$", re.I)
+# Pinned versions offered next to the aliases although claude-agent-acp does not list them: Opus 5, the model Claude
+# Code falls back to when Opus 5.5 or Sonnet 5.5 refuses (2026-12-03), which the user wants to pick by hand.
+CLAUDE_PINNED = (("claude-opus-5", "Opus 5"),)
 CLAUDE_HIDDEN_USER = re.compile(r"\A\s*<(command-name|command-message|local-command-stdout|local-command-caveat|"
                                 r"system-reminder|bash-input|bash-stdout|task-notification)>")
 # Claude Code's own tools whose card in the app is agy's: the question card and the checklist.
@@ -3302,6 +4163,32 @@ def claude_split_model(mid):
     return model, effort or None
 
 
+def claude_config_options(model=None):
+    """Initial configOptions for session/new and session/resume: bypassPermissions, plus model and effort.
+    claude-agent-acp otherwise applies ~/.claude/settings.json's `model` ahead of the transcript's model on resume."""
+    opts = list(CLAUDE_MODE)
+    name, effort = claude_split_model(model)
+    if name and name != "default":
+        opts.append({"configId": "model", "value": name})
+        if effort and not CLAUDE_NO_EFFORT.search(name):
+            opts.append({"configId": "effort", "value": effort})
+    return opts
+
+
+def claude_model_after(current, config_options):
+    """The app's model id once Claude Code reports these config options (some or all of them), from `current`."""
+    opts = {o.get("id"): o for o in config_options or [] if isinstance(o, dict)}
+    value = (opts.get("model") or {}).get("currentValue")
+    if not value or value == "default":
+        return current
+    if CLAUDE_NO_EFFORT.search(value):
+        return value
+    effort = (opts.get("effort") or {}).get("currentValue")
+    if effort not in CLAUDE_EFFORTS:
+        effort = claude_split_model(current)[1] or "high"
+    return claude_model_id(value, effort)
+
+
 def claude_models(config_options):
     """The model and effort choices of a session's configOptions as the app's model list: one entry
     per model and effort, named "Opus 5.5 (High)" so the picker shows effort as its own choice."""
@@ -3317,6 +4204,8 @@ def claude_models(config_options):
             out.append({"id": value, "name": name})
         else:
             out.extend({"id": claude_model_id(value, e), "name": "%s (%s)" % (name, e.capitalize())} for e in efforts)
+    if out:
+        out.extend({"id": value, "name": name} for value, name in CLAUDE_PINNED if all(m["id"] != value for m in out))
     current = model.get("currentValue")
     cur_effort = effort.get("currentValue") if effort.get("currentValue") in CLAUDE_EFFORTS else "high"
     current = (current if CLAUDE_NO_EFFORT.search(current or "") else claude_model_id(current, cur_effort)) if current else None
@@ -3397,9 +4286,13 @@ class ClaudeSession(Session):
 
     sidechain = False  # a subagent's own transcript is all sidechain lines (ClaudeSubagent)
 
-    def __init__(self, sid, cwd=None):
+    def __init__(self, sid, cwd=None, account=None, model=None):
         super().__init__(sid, "claude")
         self.cwd = cwd
+        self.account = account or "claude-code"
+        if model and claude_split_model(model)[0] != "default":
+            self.model = model
+        self.pending_model = None
         self._path = None
         self._offset = 0
         self._idx = 0
@@ -3408,6 +4301,8 @@ class ClaudeSession(Session):
         self._title = None
         self._sub_stamp = None  # subagent files as last read (see _subagents)
         self._agents = {}  # subagent id -> {name, tool, since, bg, live}: its Agent call and whether it still works
+        self._bg_tasks = {}  # background Bash/Monitor task id -> {id, kind, title, since, step_id}
+        self._bg_changed = False
 
     @property
     def db_path(self):
@@ -3434,9 +4329,11 @@ class ClaudeSession(Session):
         self._tools.clear()
         self._lines.clear()
         self._agents.clear()
+        self._bg_tasks.clear()
+        self._bg_changed = False
+        self._bg_cleared_at = 0.0
         self.db_items = []
         self.db_slim_snap = {}
-        self.db_snap = {}
 
     def _step(self, kind, status, items, ts, line_at=None):
         self._idx += 1
@@ -3476,6 +4373,8 @@ class ClaudeSession(Session):
                 use = items[0].pop("_use")
                 if use["name"] in ("Agent", "Task"):
                     self._agent_result(b.get("tool_use_id"), use, b.get("content"), ts)
+                else:
+                    self._bg_result(use, b.get("content"), m.get("toolUseResult"), idx, ts, bool(b.get("is_error")))
                 tool = claude_tool(use["name"], use["input"], status, b.get("content"), m.get("toolUseResult"))
                 items[0]["tool"] = tool
                 items[0]["_use"] = dict(use, result=b.get("content"), use_result=m.get("toolUseResult"))
@@ -3494,6 +4393,9 @@ class ClaudeSession(Session):
             return
         reports = [t for t in texts if t.lstrip().startswith("<task-notification>")]
         subagents = [self._agent_report(t, ts, changed) for t in reports]
+        for t, is_sub in zip(reports, subagents):
+            if not is_sub and self._bg_report(t):
+                self._bg_changed = True
         if reports and not any(subagents) and (m.get("origin") or {}).get("kind") == "task-notification":
             # A background command or monitor of its own reported while the agent was idle: that started this turn.
             self._close_tools()
@@ -3529,8 +4431,10 @@ class ClaudeSession(Session):
             if b.get("type") == "thinking" and (b.get("thinking") or "").strip():
                 changed.add(self._step(15, 3, [{"id": "s%dt" % idx, "kind": "thought", "text": b["thinking"].strip()}], ts))
             elif b.get("type") == "text" and (b.get("text") or "").strip():
-                changed.add(self._step(15, 3, [{"id": "s%da" % idx, "ord": idx * 4 + 1, "kind": "agent",
-                                                "text": b["text"].strip()}], ts))
+                text = strip_no_reply_lines(strip_cli_hints(b["text"]))
+                if text:
+                    changed.add(self._step(15, 3, [{"id": "s%da" % idx, "ord": idx * 4 + 1, "kind": "agent",
+                                                    "text": text}], ts))
             elif b.get("type") == "tool_use":
                 use = {"name": b.get("name") or "tool", "input": b.get("input") or {}}
                 if use["name"] == "ToolSearch" and AGENTIX_LOAD.search(str(use["input"].get("query") or "")):
@@ -3598,9 +4502,13 @@ class ClaudeSession(Session):
         self._offset += end
         self.db_stamp = stamp
         changed |= self._subagents(self._sub_files_stamp())  # what this pass read may have started one
-        if not changed and self.db_items:
+        bg_changed = self._bg_changed
+        self._bg_changed = False
+        if not changed and not bg_changed and self.db_items:
             return False
         self._publish(changed, st)
+        if bg_changed:
+            self.dirty = True
         return True
 
     def _publish(self, changed, st):
@@ -3616,7 +4524,6 @@ class ClaudeSession(Session):
                              or json.dumps(slim_item(self._public(it)), ensure_ascii=False, sort_keys=True)
                              for it in self.db_items}
         self.db_items = [self._public(it) for it in self.db_items]
-        self.db_snap = {}
         # The newest finished model response, by step index: a count would go down when agy clears old
         # steps, leaving a streamed tail that waits for it to grow on screen for good.
         self.planner_done = max((h[0] for h in heads if h[1] == 15 and h[2] in DONE), default=-1)
@@ -3729,6 +4636,77 @@ class ClaudeSession(Session):
         changed.add(self._step(17, 3, [{"id": "s%d" % idx, "kind": "inbox", "text": body, "sender": a["name"],
                                         "subagent": True, "conversation": "%s~%s" % (self.id, aid)}], ts))
         return True
+
+    _BG_TERMINAL = frozenset(("completed", "failed", "killed", "stopped", "canceled", "cancelled", "error"))
+    _BG_BASH_RE = re.compile(
+        r"\ACommand (?:running in background with ID:|did not complete within its [^\n]*moved to the background \(ID:)\s*([A-Za-z0-9_-]+)"
+    )
+    _BG_MON_RE = re.compile(r"\AMonitor[^\n]*?\b(?:ID|task[_ ]?id):\s*([A-Za-z0-9_-]+)", re.I)
+
+    def _bg_result(self, use, content, use_result, idx, ts, is_error):
+        name = use.get("name") or ""
+        args = use.get("input") or {}
+        if name in ("TaskStop", "KillShell", "KillBash"):
+            tid = str(args.get("task_id") or args.get("shell_id") or args.get("id") or "").strip()
+            if tid and self._bg_tasks.pop(tid, None) is not None:
+                self._bg_changed = True
+            return
+        if is_error or name not in ("Bash", "Monitor"):
+            return
+        tid = None
+        if isinstance(use_result, dict):
+            tid = use_result.get("backgroundTaskId") or (use_result.get("taskId") if name == "Monitor" else None)
+        if not tid:
+            # Anchored fallback for Claude Code's own background acknowledgement line only; never scan
+            # arbitrary command stdout (e.g. `cat` output containing "background" and "ID:").
+            text = (claude_result_text(content) if isinstance(content, list) else str(content or "")).lstrip()
+            m = (self._BG_MON_RE if name == "Monitor" else self._BG_BASH_RE).match(text)
+            if m:
+                tid = m.group(1)
+        if not tid:
+            return
+        desc = " ".join(str(args.get("description") or "").split()).strip()
+        title = clip(desc, 60) if desc else _command_bg_title(args.get("command"))
+        self._bg_tasks[str(tid)] = {
+            "id": str(tid), "kind": "task", "title": title, "since": ts or now(), "step_id": "s%d" % idx,
+        }
+        self._bg_changed = True
+
+    def _bg_report(self, text):
+        tid = (re.search(r"<task-id>([^<]+)</task-id>", text) or [None, ""])[1].strip()
+        if not tid or tid not in self._bg_tasks:
+            return False
+        status = (re.search(r"<status>([^<]+)</status>", text) or [None, ""])[1].strip().lower()
+        if not status or status in self._BG_TERMINAL:
+            self._bg_tasks.pop(tid, None)
+            return True
+        return False
+
+    @property
+    def background_tasks(self):
+        if self._host_dead_for_bg():
+            return []
+        cutoff = self._bg_cutoff()
+        out = []
+        if not self.sidechain:
+            for sub in self.live_subagents():
+                if cutoff and (sub.get("since") or 0) <= cutoff:
+                    continue
+                out.append({
+                    "id": sub["id"],
+                    "kind": "subagent",
+                    "title": sub["name"],
+                    "since": sub.get("since"),
+                    "conversation": sub.get("conversation"),
+                })
+        t = now()
+        for tid, task in list(self._bg_tasks.items()):
+            since = task.get("since") or 0
+            if (cutoff and since <= cutoff) or t - since > 2 * 3600:
+                self._bg_tasks.pop(tid, None)
+                continue
+            out.append(dict(task))
+        return out
 
     @property
     def has_subagents(self):
@@ -3956,7 +4934,7 @@ def board_change(sent, now):
 
     The board is a window of the newest posts (300 for a board agent's group), so once it is full every new
     post also drops the oldest: that is still an append. Treating it as a reset sent the whole swarm (420 KB
-    for a large group, 157 members) to every open stream on every post (2026-12-02)."""
+    for the Work group, 157 members) to every open stream on every post (2026-12-02)."""
     if now == sent:
         return None, 0
     try:
@@ -3974,13 +4952,18 @@ class Store:
         self.lock = threading.RLock()
         self._wake = threading.Event()
         self.sessions = {}
-        self.swarms = {}  # coordinator id -> {"title", "members": {...}, "board": [...], "mtimes", ...}
+        self.swarms = {}  # coordinator id -> {"title", "members": {...}, "board": [...], ...}
+        self._group_bodies = {}  # coordinator id -> last group snapshot from swarmd, persisted in GROUPS
+        self._board_seq = 0
         self.swarm_of = {}  # member conversation id -> coordinator id
+        # Newly spawned workers whose ownership arrived in `send` before swarmd's group snapshot lands.
+        self.spawned_workers = {}  # worker sid -> {"swarm", "name", "title", "ts"}
         self.children = {}  # parent conversation id -> [child ids], from Antigravity's summaries
         self.requests = {}  # request id -> {"event", "answer", "session"}
         self.models = None
         self.default_model = None
         self.live_seq = 0
+        self._pending_saved = None  # what pending.json holds, see save_pending
         self.list_sent = None
         self.swarm_members_sent = {}
         self.swarm_member_snaps = {}  # coord -> {member name: serialized}, for v=3 member deltas
@@ -3988,13 +4971,12 @@ class Store:
         self.swarm_meta_sent = {}
         self.artifacts_by_session = {}  # sid -> [ArtifactSummary, ...]
         self.artifacts_sent = {}  # sid -> json snap
-        self._transcript_art_cache = {}  # path -> (stamp, {rel: meta})
         self.artifact_approvals = {}  # sid -> {rel: {"approvedAt": float, "mtime": float}}
         self._summary_cache = {}  # summaries db path -> (stamp_pair, rows)
         self._ann_cache = {}  # annotation path -> (stamp, note_dict)
         self.org = {"sections": [], "sessions": {}}  # the user's own pins, sections, titles and archive
         self.archive_pending = set()  # busy sessions waiting for their turn to end before archiving + unpinning
-        self.notify_state = {"devices": {}, "sessions": {}}
+        self.notify_state = {"sessions": {}}
         self.presence = {}  # device_id -> {"session": sid, "expires": float}
         self._pending_notify = {}  # sid -> {"idx": int, "kind": int, "due": float, "delay": float}
         self._notified_rids = collections.deque(maxlen=500)
@@ -4021,14 +5003,31 @@ class Store:
         self.board = {}
         self.board_names = {}  # board agent name -> its conversation (any machine), for @name and conversation://<name> links
         self.board_labels = {}  # board agent name -> the name the app shows for it, the text of those links
+        self.board_wakes = {}  # conversation id -> unix seconds of earliest scheduled board wake
+        self.board_wake_titles = {}  # conversation id -> title of earliest scheduled board wake
         self.progress = {}
         with contextlib.suppress(OSError, ValueError):
             with open(PROGRESS, encoding="utf-8") as f:
                 self.progress = json.load(f)
         with contextlib.suppress(OSError, ValueError), open(BOARD_SESSIONS) as f:
             saved = json.load(f)
-            self.board, self.board_names = saved.get("agents") or saved.get("mcp") or {}, saved.get("names") or {}
+            self.board, self.board_names = saved.get("agents") or {}, saved.get("names") or {}
             self.board_labels = saved.get("labels") or {}
+            self.board_wakes = saved.get("wakes") or {}
+            self.board_wake_titles = saved.get("wake_titles") or {}
+        self.live_summary = live_summary.LiveSummaryManager(
+            emit_fn=lambda sid, snap: EVENTS.emit("live_summary", session=sid, live_summary=snap),
+            is_viewer_active_fn=self._has_live_summary_viewer,
+            get_items_fn=self._session_items_for_summary,
+            state_path=LIVE_SUMMARY_FILE,
+        )
+        # Antigravity conversations that do not run on the default account: id -> {"account"}. The
+        # conversations themselves live in agy's shared databases, so only the account has to be kept.
+        self.agy = {}
+        with contextlib.suppress(OSError, ValueError), open(AGY_SESSIONS) as f:
+            loaded = json.load(f)
+            if isinstance(loaded, dict):
+                self.agy = loaded
         self.claude = {}  # Claude Code conversations started here: id -> {"cwd", "created"}
         self.claude_models, self.claude_default = None, None
         try:
@@ -4044,6 +5043,8 @@ class Store:
             pass
         self._load_artifact_approvals()
         self._load_notify_state()
+        self.scanned = threading.Event()
+        self._pump_started = False
 
     def wake(self):
         self._wake.set()
@@ -4051,13 +5052,11 @@ class Store:
     # notifications, sidebar ordering, unread state & presence ------------------------------
 
     def _load_notify_state(self):
-        state = {"devices": {}, "sessions": {}}
+        state = {"sessions": {}}
         try:
             with open(notify_state_path(), encoding="utf-8") as f:
                 raw = json.load(f)
             if isinstance(raw, dict):
-                if isinstance(raw.get("devices"), dict):
-                    state["devices"] = dict(raw["devices"])
                 if isinstance(raw.get("sessions"), dict):
                     cleaned = {}
                     for sid, entry in raw["sessions"].items():
@@ -4113,28 +5112,79 @@ class Store:
             return sort_at, float(st.get("unread_at") or 0.0), float(st.get("read_at") or 0.0)
 
     def has_asking_worker(self, coord):
+        return bool(self.asking_workers(coord))
+
+    def asking_workers(self, coord):
+        """The workers of `coord` on this machine that wait on a question, pinned or not: the app floats the
+        unpinned ones under the coordinator's row in the chat list until they are answered. Workers on other
+        machines are added by swarmd from those machines' `asking` (`asking_here`)."""
         sw = self.swarms.get(coord) or {}
+        out = []
         known = set()
-        for m in (sw.get("members") or {}).values():
-            if m.get("killed") or m.get("phase") == "KILLED":
-                continue
+        for name, m in (sw.get("members") or {}).items():
             conv = m.get("conversation_id")
-            if conv:
-                known.add(conv)
-                ws = self.sessions.get(conv)
-                if ws and ws.question:
-                    return True
+            if not conv or conv == coord:
+                continue
+            known.add(conv)
+            ws = self.sessions.get(conv)
+            if m.get("archived") or not ws or ws.archived or not ws.question:
+                continue
+            out.append({"id": conv, "name": ws.title or m.get("title") or m.get("display_name") or name or "worker"})
         for child in self.children.get(coord, []):
-            if child not in known:
-                ws = self.sessions.get(child)
-                if ws and ws.question:
-                    return True
-        return False
+            if child in known or child == coord:
+                continue
+            known.add(child)
+            ws = self.sessions.get(child)
+            if ws and not ws.archived and ws.question:
+                out.append({"id": child, "name": ws.title or "worker"})
+        for conv, w in list(self.spawned_workers.items()):
+            if w.get("swarm") != coord or conv in known:
+                continue
+            ws = self.sessions.get(conv)
+            if ws and not ws.archived and ws.question:
+                out.append({"id": conv, "name": ws.title or w.get("title") or w.get("name") or "worker"})
+        return out
+
+    def asking_here(self):
+        """Every worker on this machine waiting on a question, with its coordinator: swarmd adds them to the
+        coordinator's row when that runs on another machine (`attachAskingWorkers`)."""
+        with self.lock:
+            out = []
+            for s in self.sessions.values():
+                if s.archived or not s.question or s.subagent_of:
+                    continue
+                coord = self.swarm_of.get(s.id) or (self.spawned_workers.get(s.id) or {}).get("swarm") or s.meta.get("parent")
+                if coord and coord != s.id:
+                    out.append({"id": s.id, "name": s.title or (self.spawned_workers.get(s.id) or {}).get("title") or "worker", "swarm": coord})
+            return out
 
     def _is_visible_top_level_locked(self, s):
         if s is None or s.archived or s.role == "worker":
             return False
         return bool(s.db_items or s.pending or s.turn)
+
+    def _is_pinned_worker_locked(self, s):
+        """A summoned agent pinned under its coordinator in the sidebar (by the user in the app, or by an
+        agent's spawn/update). Read live on every check, so a pin or unpin applies to the next reply."""
+        if s is None or s.archived or s.role != "worker":
+            return False
+        if "pinned" in s.mine:
+            return bool(s.mine["pinned"])
+        if s.meta.get("pinned"):
+            return True
+        # A worker started from another machine: swarmd's members carry its pin.
+        coord = self.swarm_of.get(s.id)
+        m = next((m for m in ((self.swarms.get(coord) or {}).get("members") or {}).values()
+                  if m.get("conversation_id") == s.id), None)
+        return bool(m and m.get("pinned") and not m.get("archived"))
+
+    def _pushes_turns_locked(self, s):
+        """Whether a finished turn (or a run that stopped on an error) pushes to the user: every conversation
+        the sidebar shows, i.e. top-level chats and the workers pinned under them. An unpinned worker
+        stays silent (only its own dot); its coordinator relays what matters (the user, 2026-12-05)."""
+        if self._is_pinned_worker_locked(s):
+            return True
+        return self._is_visible_top_level_locked(s)
 
     def _unread_count_locked(self):
         count = 0
@@ -4157,63 +5207,50 @@ class Store:
         self._prune_presence_locked(now_t)
         return any(p.get("session") == sid for p in self.presence.values())
 
-    def update_presence(self, device_id, active_session, active):
+    def _has_active_viewer(self, sid):
+        with self.lock:
+            return self._has_active_viewer_locked(sid)
+
+    def _has_live_summary_viewer(self, sid):
+        with self.lock:
+            self._prune_presence_locked()
+            return any(sid in p.get("live_sessions", ()) for p in self.presence.values())
+
+    def _session_items_for_summary(self, sid):
+        with self.lock:
+            s = self.sessions.get(sid)
+        if not s:
+            return []
+        try:
+            return sorted(s.items(), key=lambda x: x["ord"])
+        except Exception:
+            return []
+
+    def update_presence(self, device_id, active_session, active, live_visible=None, live_sessions=None):
         if not isinstance(device_id, str) or not device_id.strip():
             raise ValueError("device_id is required")
         did = device_id.strip()[:128]
         sess = active_session.strip() if isinstance(active_session, str) else ""
         t = now()
+        visible_set = set()
+        if active:
+            if isinstance(live_sessions, list):
+                visible_set = {str(x).strip() for x in live_sessions if isinstance(x, str) and x.strip()}
+            elif live_visible is not None:
+                if bool(live_visible) and sess:
+                    visible_set = {sess}
+            elif sess:
+                # Legacy clients that do not report live_visible yet fall back to active_session.
+                visible_set = {sess}
         with self.lock:
             self._prune_presence_locked(t)
-            if active and sess:
-                self.presence[did] = {"session": sess, "expires": t + PRESENCE_TTL}
+            if active and (sess or visible_set):
+                self.presence[did] = {"session": sess, "expires": t + PRESENCE_TTL, "live_sessions": visible_set}
             else:
                 self.presence.pop(did, None)
+        for target_sid in visible_set:
+            self.live_summary.maybe_trigger(target_sid, force_wake=True)
         return {"ok": True, "ttl": PRESENCE_TTL}
-
-    def register_push_device(self, device_id, token, platform=None, env=None):
-        if not isinstance(device_id, str) or not device_id.strip():
-            raise ValueError("device_id is required")
-        did = device_id.strip()[:128]
-        if not isinstance(token, str) or not token.strip():
-            raise ValueError("token is required")
-        tok = re.sub(r"[\s<>]+", "", token.strip())
-        if not tok or len(tok) > 256 or not re.fullmatch(r"[0-9a-fA-F]+", tok):
-            raise ValueError("invalid push token")
-        plat = str(platform or "ios").strip().lower()
-        if plat not in ("ios", "ipados", "macos"):
-            raise ValueError("invalid platform")
-        env_norm = str(env or "production").strip().lower()
-        if env_norm not in ("production", "sandbox"):
-            raise ValueError("invalid env")
-        with self.lock:
-            self.notify_state["devices"][did] = {
-                "token": tok,
-                "platform": plat,
-                "env": env_norm,
-                "updated": now(),
-            }
-            self._save_notify_state()
-        return {"ok": True, "device_id": did}
-
-    def unregister_push_device(self, device_id):
-        if not isinstance(device_id, str) or not device_id.strip():
-            raise ValueError("device_id is required")
-        did = device_id.strip()
-        with self.lock:
-            existed = self.notify_state["devices"].pop(did, None) is not None
-            self.presence.pop(did, None)
-            if existed:
-                self._save_notify_state()
-        return {"ok": True, "removed": existed}
-
-    def on_invalid_push_token(self, device_id, token, reason):
-        with self.lock:
-            dev = self.notify_state["devices"].get(device_id)
-            if dev and dev.get("token") == token:
-                self.notify_state["devices"].pop(device_id, None)
-                self._save_notify_state()
-                TELEMETRY.record("apns_token_removed", device_id=device_id, reason=reason)
 
     def _emit_list_locked(self, quiet=False):
         """Tell clients the chat list changed. A row whose own fields changed (title, time, preview,
@@ -4229,7 +5266,7 @@ class Store:
             EVENTS.emit("list")  # at boot too: a list asked for while the files were read was partial
 
     def _dispatch_apns(self, jobs):
-        return  # remote APNs push is not configured in this snapshot
+        return  # remote APNs push is omitted in this public snapshot
 
     def _resolve_notify_target_locked(self, s):
         """Resolve a worker session to its parent coordinator for notification state & clearing."""
@@ -4267,8 +5304,10 @@ class Store:
                 # A worker's own dot: reading it leaves the coordinator's reply unread. Only a question
                 # it asked was rolled up onto the coordinator.
                 target, clear_ids = s, [s.id]
-                send_clear = False  # a worker's dot never comes with a push, so there is none to clear
             st = self._session_state_locked(target.id, default_sort=target.updated)
+            if target is s and s.role == "worker":
+                # Only a pinned worker's replies were pushed; an unpinned worker's dot has none to clear.
+                send_clear = send_clear and float(st.get("alert_at") or 0.0) > float(st.get("cleared_at") or 0.0)
             t = now()
             prev_read_at = float(st.get("read_at") or 0.0)
             unread_at = float(st.get("unread_at") or 0.0)
@@ -4302,21 +5341,14 @@ class Store:
             self._emit_list_locked()
             badge = self._unread_count_locked()
             if should_clear:
-                targets = [
-                    (did, dict(dev))
-                    for did, dev in self.notify_state["devices"].items()
-                    if did != exclude_did
-                ]
-                if targets:
-                    extra = [cid for cid in clear_ids if cid != target.id]
-                    extra.extend(self._recent_cleared_ids_locked(clear_ids, t))
-                    dispatches.append({
-                        "kind": "clear",
-                        "devices": targets,
-                        "session_id": target.id,
-                        "badge": badge,
-                        "extra_session_ids": extra or None,
-                    })
+                extra = [cid for cid in clear_ids if cid != target.id]
+                extra.extend(self._recent_cleared_ids_locked(clear_ids, t))
+                dispatches.append({
+                    "kind": "clear",
+                    "session_id": target.id,
+                    "badge": badge,
+                    "extra_session_ids": extra or None,
+                })
             read_at = st["read_at"]
             target_id = target.id
         self._dispatch_apns(dispatches)
@@ -4334,6 +5366,9 @@ class Store:
         dispatches = []
         with self.lock:
             target, clear_ids = self._resolve_notify_target_locked(s)
+            own = self.notify_state["sessions"].get(s.id) or {}
+            if target.id != s.id and not s.question and float(own.get("alert_at") or 0.0) > float(own.get("cleared_at") or 0.0):
+                target, clear_ids = s, [s.id]  # a pinned worker's own pushed reply; else its coordinator's
             st = self._session_state_locked(target.id, default_sort=target.updated)
             t = now()
             prev_read_at = float(st.get("read_at") or 0.0)
@@ -4352,21 +5387,14 @@ class Store:
             self._save_notify_state()
             badge = self._unread_count_locked()
             if should_clear:
-                targets = [
-                    (did, dict(dev))
-                    for did, dev in self.notify_state["devices"].items()
-                    if did != exclude_did
-                ]
-                if targets:
-                    extra = [cid for cid in clear_ids if cid != target.id]
-                    extra.extend(self._recent_cleared_ids_locked(clear_ids, t))
-                    dispatches.append({
-                        "kind": "clear",
-                        "devices": targets,
-                        "session_id": target.id,
-                        "badge": badge,
-                        "extra_session_ids": extra or None,
-                    })
+                extra = [cid for cid in clear_ids if cid != target.id]
+                extra.extend(self._recent_cleared_ids_locked(clear_ids, t))
+                dispatches.append({
+                    "kind": "clear",
+                    "session_id": target.id,
+                    "badge": badge,
+                    "extra_session_ids": extra or None,
+                })
             dismissed_at = st["dismissed_at"]
             target_id = target.id
         self._dispatch_apns(dispatches)
@@ -4392,7 +5420,7 @@ class Store:
                 cleared_at = float(st.get("cleared_at") or 0.0)
                 unread_at = float(st.get("unread_at") or 0.0)
                 handled_at = max(read_at, dismissed_at, cleared_at)
-                if not self._is_visible_top_level_locked(self.sessions.get(sid)):
+                if not self._pushes_turns_locked(self.sessions.get(sid)):
                     if alert_at > 0.0 or handled_at > 0.0 or unread_at > 0.0:
                         cleared.add(sid)
                     continue
@@ -4517,6 +5545,24 @@ class Store:
         s.dirty = True
         self._save_notify_state()
 
+    def _sender_locked(self, s):
+        """Who a pushed message is from, for the app to show as the sender (its mark and name):
+        the same fields the app picks a mark from. An agent (a swarm member or a board agent) is keyed
+        by its name, which its mark is drawn from; any other conversation by its id."""
+        mine = s.mine
+        coord = self.swarm_of.get(s.id)
+        member = next(((n, m) for n, m in ((self.swarms.get(coord) or {}).get("members") or {}).items()
+                       if m.get("conversation_id") == s.id), None) if coord else None
+        agent = next((n for n, sid in self.board_names.items() if sid == s.id), None)
+        key = agent or (member[0] if member else None)
+        out = {"id": s.id, "name": s.title, "key": key or s.id, "member": bool(key)}
+        if member and not agent and member[1].get("role"):
+            out["role"] = member[1]["role"]
+        for k in ("shape", "face", "color"):
+            if mine.get(k):
+                out[k] = mine[k]
+        return out
+
     def _prepare_question_notify_locked(self, s, question, rid):
         if rid in self._notified_rid_set:
             return None
@@ -4548,10 +5594,6 @@ class Store:
             return None
 
         st["unread_at"] = max(float(st.get("unread_at") or 0.0), st["sort_at"])
-        devices = [(did, dict(dev)) for did, dev in self.notify_state["devices"].items()]
-        if not devices:
-            self._save_notify_state()
-            return None
         st["alert_at"] = max(float(st.get("alert_at") or 0.0), t)
         self._save_notify_state()
 
@@ -4571,13 +5613,12 @@ class Store:
         else:
             body = clean_notification_text(raw_q) or "Waiting for your response"
 
-        user_info = {"kind": "question", "session_id": target_id, "request_id": rid}
+        user_info = {"kind": "question", "session_id": target_id, "request_id": rid, "sender": self._sender_locked(s)}
         if is_worker:
             user_info["worker_id"] = s.id
 
         return {
             "kind": "alert",
-            "devices": devices,
             "title": title,
             "subtitle": subtitle,
             "body": body,
@@ -4625,7 +5666,9 @@ class Store:
                      if k == 14 and any(it.get("kind") == "user" for it in items)),
                     default=0,
                 )
-                is_worker = s.role == "worker"
+                # A pinned worker is in the sidebar, so it notifies like a top-level chat; an unpinned one
+                # only lights its own dot.
+                is_worker = s.role == "worker" and not self._is_pinned_worker_locked(s)
                 latest = self._latest_worker_output_step(s) if is_worker else self._latest_notifiable_step(s)
 
                 if s.id not in sessions_meta:
@@ -4665,7 +5708,7 @@ class Store:
                 # Event 1: new user message (kind=14) landed in DB
                 if max_user_step > s._seen_user_step:
                     s._seen_user_step = max_user_step
-                    if not boot and s.role != "worker":
+                    if not boot and not is_worker:
                         st["sort_at"] = max(float(st.get("sort_at") or 0.0), wall)
                         st["read_at"] = max(
                             float(st.get("read_at") or 0.0),
@@ -4682,8 +5725,8 @@ class Store:
                         state_dirty = list_changed = True
                     continue
 
-                # Event 2: top-level CLI turn completion or fatal unretried error
-                if s.source not in ("cli", "claude") or not self._is_visible_top_level_locked(s):
+                # Event 2: a sidebar conversation's turn completion or fatal unretried error
+                if s.source not in ("cli", "claude") or not self._pushes_turns_locked(s):
                     self._pending_notify.pop(s.id, None)
                     continue
 
@@ -4745,9 +5788,6 @@ class Store:
                     continue
 
                 st["unread_at"] = max(float(st.get("unread_at") or 0.0), st["sort_at"])
-                devices = [(did, dict(dev)) for did, dev in self.notify_state["devices"].items()]
-                if not devices:
-                    continue
                 st["alert_at"] = max(float(st.get("alert_at") or 0.0), wall)
 
                 if step_kind == 17:
@@ -4765,7 +5805,6 @@ class Store:
 
                 dispatches.append({
                     "kind": "alert",
-                    "devices": devices,
                     "title": s.title,
                     "subtitle": subtitle,
                     "body": body,
@@ -4774,7 +5813,8 @@ class Store:
                     "interruption_level": "active",
                     "collapse_id": "turn-%s" % s.id,
                     "badge": None,  # filled below after all sessions update unread_at
-                    "user_info": {"kind": notif_kind, "session_id": s.id, "step_id": item["id"]},
+                    "user_info": {"kind": notif_kind, "session_id": s.id, "step_id": item["id"],
+                                  "sender": self._sender_locked(s)},
                     "session_id": s.id,
                 })
 
@@ -4795,7 +5835,8 @@ class Store:
         with self.lock:
             s = self.sessions.get(sid)
             if s is None and sid in self.claude:
-                s = self.sessions[sid] = ClaudeSession(sid, self.claude[sid].get("cwd"))
+                info = self.claude[sid]
+                s = self.sessions[sid] = ClaudeSession(sid, info.get("cwd"), info.get("account"), model=info.get("model"))
             if s is None and "~" in sid and sid.split("~", 1)[0] in self.claude:
                 parent = self.sessions.get(sid.split("~", 1)[0]) or self.get(sid.split("~", 1)[0])
                 s = self.sessions[sid] = ClaudeSubagent(sid, parent)
@@ -4975,6 +6016,7 @@ class Store:
 
     def pump(self):
         """Follow the files: re-read what changed and tell clients."""
+        self._pump_started = True
         boot = True
         last_poll = 0.0
         last_scan = 0.0
@@ -4990,11 +6032,21 @@ class Store:
                 if do_scan:
                     self.catalog()
                     self.scan()
+                    if boot:
+                        self.scanned.set()
                     last_scan = t
                 if do_poll:
                     self.read_files(boot)
+                if boot:
+                    self.restore_pending()
+                self.save_pending()
                 self.drain_idle_queues()
                 self.flush_pending_archives()
+                if do_poll:
+                    with self.lock:
+                        busy = [sid for sid, s in self.sessions.items() if s.busy or s.dirty or s.tail]
+                    for sid in busy:  # files an agent puts in its artifacts folder show while it works
+                        self.scan_session_artifacts(sid)
                 with self.lock:
                     pending_dispatches, notify_list_changed = self.process_notifications(boot=boot, now_mono=t)
                     for s in list(self.sessions.values()):
@@ -5034,31 +6086,348 @@ class Store:
                 self._wake.wait(PUMP_IDLE_INTERVAL)
                 self._wake.clear()
 
-    def acp_folder(self, sid, cwd=None):
-        """The folder whose agy process serves a conversation: a worker's coordinator's, else its own."""
+    def save_pending(self):
+        """Write down the messages sent from here that the engine's file does not hold yet. The runner restarts on
+        every deploy while agy and Claude Code keep running: a steer agy had not taken in yet vanished from the app
+        until agy wrote it, and a message queued behind a turn was never sent (2026-12-03)."""
+        with self.lock:
+            out = {}
+            for s in self.sessions.values():
+                in_q = {id(q) for q in s.queue}
+                keep = []
+                for p in s.pending:
+                    if p.get("kind") != "user":
+                        continue
+                    d = {k: v for k, v in p.items() if k != "restored"}
+                    if id(p) in in_q:
+                        d["_queue"] = s.sent.get(p["id"])
+                    keep.append(d)
+                if keep:
+                    out[s.id] = keep
+        blob = json.dumps(out, ensure_ascii=False, sort_keys=True)
+        if blob == self._pending_saved:
+            return
+        try:
+            _atomic_write_json(os.path.join(STATE, "pending.json"), out, ensure_ascii=False)
+            self._pending_saved = blob
+        except OSError as e:
+            log("pending save failed", e)
+
+    def restore_pending(self):
+        """Bring back what `save_pending` wrote before the restart: shown until the engine's file holds it, and a
+        queued message goes out once the turn ahead of it ends."""
+        try:
+            with open(os.path.join(STATE, "pending.json")) as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            return
+        with self.lock:
+            for sid, items in data.items():
+                s = self.sessions.get(sid)
+                if s is None:
+                    continue
+                for d in items:
+                    prompt = d.pop("_queue", None) if "_queue" in d else False
+                    if prompt is False and s.user_steps > d.get("base", -1):
+                        continue  # the file holds it now
+                    if any(p.get("id") == d.get("id") for p in s.pending):
+                        continue
+                    if prompt is None:
+                        continue  # queued, but what to send is gone
+                    d["restored"] = True
+                    if prompt is not False:
+                        s.sent[d["id"]] = prompt
+                        s.queue.append(d)
+                    s.pending.append(d)
+                    with contextlib.suppress(ValueError):
+                        self.live_seq = max(self.live_seq, int(str(d.get("id", ""))[4:]))
+                    s.dirty = True
+
+    def agy_account_of(self, sid):
+        """The Antigravity account a conversation runs on: a worker's coordinator's (they share one agy
+        process), else its own, else the default account. Never silently downgrades a stored non-default
+        account when agy-accounts.json is missing or incomplete."""
         with self.lock:
             s = self.sessions.get(sid) if sid else None
-            if s is None:
-                return cwd or HOME
             seen = set()
-            while s.id not in seen:
+            while s is not None and s.id not in seen:
                 seen.add(s.id)
                 coord = self.swarm_of.get(s.id) or s.meta.get("parent")
                 parent = self.sessions.get(coord) if coord and coord != s.id else None
                 if parent is None:
                     break
                 s = parent
-            return s.cwd or s.meta.get("cwd") or cwd or HOME
+            top = s.id if s is not None else sid
+            aid = (self.agy.get(top) or {}).get("account")
+        return aid or AGY_DEFAULT
+
+    def acp_key(self, sid, cwd=None):
+        """Which agy process serves a conversation: its folder and its account."""
+        return AcpPool.key(self.acp_folder(sid, cwd), self.agy_account_of(sid))
+
+    def set_agy_account(self, sid, account):
+        """Remember the account an Antigravity conversation runs on (preserving host staleness metadata)."""
+        hit = agyaccount.find(account)
+        if hit is None:
+            if account:
+                raise AcpError("Antigravity 账号 %s 未在当前机器配置" % account)
+            aid = AGY_DEFAULT
+        else:
+            aid = hit["id"]
+        with self.lock:
+            entry = dict(self.agy.get(sid) or {})
+            if aid == AGY_DEFAULT:
+                if "account" not in entry:
+                    return aid
+                entry.pop("account", None)
+                if entry:
+                    self.agy[sid] = entry
+                else:
+                    self.agy.pop(sid, None)
+            else:
+                if entry.get("account") == aid:
+                    return aid
+                entry["account"] = aid
+                self.agy[sid] = entry
+            _atomic_write_json(AGY_SESSIONS, self.agy)
+        return aid
+
+    def mark_agy_host_stale(self, sid, host_pid):
+        """Record that `host_pid` previously held `sid` in RAM and must be restarted before loading `sid` again."""
+        if not sid or not host_pid:
+            return
+        with self.lock:
+            entry = dict(self.agy.get(sid) or {})
+            stale = list(entry.get("stale_hosts") or [])
+            if host_pid not in stale:
+                stale.append(host_pid)
+                entry["stale_hosts"] = stale[-16:]
+                self.agy[sid] = entry
+                _atomic_write_json(AGY_SESSIONS, self.agy)
+        for a in ACP.procs():
+            if getattr(a, "host_pid", None) == host_pid:
+                with a.lock:
+                    stale_set = getattr(a, "stale_sessions", None)
+                    if stale_set is not None:
+                        stale_set.add(sid)
+
+    def record_agy_host(self, sid, acp):
+        """Record which agyhost process now owns `sid`, invalidating any different previous host."""
+        host_pid = getattr(acp, "host_pid", None)
+        if not sid or not host_pid:
+            return
+        prev_pid = None
+        with self.lock:
+            entry = dict(self.agy.get(sid) or {})
+            prev_pid = entry.get("last_host")
+            changed = prev_pid != host_pid
+            stale = list(entry.get("stale_hosts") or [])
+            if prev_pid and prev_pid != host_pid and prev_pid not in stale:
+                stale.append(prev_pid)
+                stale = stale[-16:]
+                changed = True
+            if host_pid in stale:
+                stale = [p for p in stale if p != host_pid]
+                changed = True
+            if changed:
+                entry["last_host"] = host_pid
+                if stale:
+                    entry["stale_hosts"] = stale
+                else:
+                    entry.pop("stale_hosts", None)
+                self.agy[sid] = entry
+                _atomic_write_json(AGY_SESSIONS, self.agy)
+        with acp.lock:
+            touched = getattr(acp, "touched_sessions", None)
+            if touched is not None:
+                touched.add(sid)
+            stale_set = getattr(acp, "stale_sessions", None)
+            if stale_set is not None:
+                stale_set.discard(sid)
+        if prev_pid and prev_pid != host_pid:
+            for a in ACP.procs():
+                if getattr(a, "host_pid", None) == prev_pid:
+                    with a.lock:
+                        stale_set = getattr(a, "stale_sessions", None)
+                        if stale_set is not None:
+                            stale_set.add(sid)
+
+    def leave_agy_host(self, s, acp, why):
+        """`s` leaves the agy process `acp` (another account, an import over it). Crons and timers it set there with
+        `schedule` survive session/close: mark the process so the reaper restarts it once it is quiet. Returns what
+        was armed in it."""
+        if s is None or acp is None:
+            return []
+        armed = armed_schedules(getattr(s, "db_items", None) or [], getattr(acp, "started", 0) or 0, now())
+        if armed:
+            with acp.lock:
+                acp.departed.add(s.id)
+            log("agy conversation left its host with schedules armed", s.id, why, acp.account, len(armed))
+        return armed
+
+    def departed_crons(self, acp):
+        """Conversations with crons or timers armed in `acp` that no longer belong there: marked when they left, or
+        archived while it held them."""
+        with acp.lock:
+            out = set(getattr(acp, "departed", None) or ())
+            held = set(getattr(acp, "touched_sessions", None) or ()) | set(getattr(acp, "adopted", None) or {})
+        t = now()
+        for sid in held - out:
+            s = self.sessions.get(sid)
+            if s is not None and s.archived and armed_schedules(s.db_items or [], getattr(acp, "started", 0) or 0, t):
+                out.add(sid)
+        return out
+
+    def agy_host_is_stale(self, sid, acp):
+        """True if `acp` may hold an older in-memory trajectory for `sid` than what another host wrote to SQLite."""
+        if not sid or acp is None:
+            return False
+        host_pid = getattr(acp, "host_pid", None)
+        with acp.lock:
+            stale_set = getattr(acp, "stale_sessions", None) or ()
+            if sid in stale_set:
+                return True
+            touched = sid in (getattr(acp, "touched_sessions", None) or ()) or sid in (getattr(acp, "adopted", None) or {})
+        with self.lock:
+            entry = dict(self.agy.get(sid) or {})
+        stale_hosts = entry.get("stale_hosts") or ()
+        if host_pid and host_pid in stale_hosts:
+            return True
+        last_host = entry.get("last_host")
+        if last_host and host_pid and last_host != host_pid:
+            if touched:
+                return True
+            db_path = os.path.join(DIRS["cli"], "conversations", sid + ".db")
+            started = getattr(acp, "started", 0.0) or 0.0
+            if getattr(acp, "_adopted", False) and started and os.path.isfile(db_path):
+                with contextlib.suppress(OSError):
+                    if os.path.getmtime(db_path) > started:
+                        return True
+        return False
+
+    def _acp_other_in_turn(self, sid, acp):
+        k = AcpPool.key(acp.cwd, acp.account)
+        with self.lock:
+            others = [s for s in self.sessions.values() if s.id != sid and s.source == "cli"]
+            busy = [s for s in others if self._in_turn(s)]
+        return any(self.acp_key(s.id) == k for s in busy)
+
+    def _ensure_fresh_agy_host(self, s, acp):
+        """Before loading an Antigravity conversation into `acp`, restart `acp` if it could hold a stale RAM
+        cache of `s.id` from before another account/folder host wrote to SQLite. Fail closed if busy."""
+        ready_ev = getattr(acp, "ready", None)
+        if ready_ev is not None:
+            ready_ev.wait(timeout=30)
+        if not self.agy_host_is_stale(s.id, acp):
+            return acp
+        deadline = time.monotonic() + 60
+        while self._acp_other_in_turn(s.id, acp) and time.monotonic() < deadline:
+            time.sleep(1)
+        if self._acp_other_in_turn(s.id, acp):
+            # Not a failure: the board backs off and sends the turn again once the host is free.
+            raise Busy("目标账号进程正忙，无法安全重载该对话，请稍后再试")
+        old_gen = getattr(acp, "generation", 0)
+        old_pid = getattr(acp, "host_pid", None)
+        log("restarting stale agy host before loading", s.id, acp.account, acp.cwd, "old_pid", old_pid)
+        acp.restart()
+        wait_until = time.monotonic() + 45
+        while time.monotonic() < wait_until:
+            if (getattr(acp, "ready", None) is not None and acp.ready.is_set()
+                    and getattr(acp, "generation", 0) > old_gen
+                    and (not old_pid or getattr(acp, "host_pid", None) != old_pid)):
+                with acp.lock:
+                    acp.adopted.pop(s.id, None)
+                return acp
+            time.sleep(0.25)
+        raise AcpError("重启目标账号进程超时，拒绝使用旧缓存续写")
+
+    def acp_folder(self, sid, cwd=None):
+        """The folder whose agy process serves a conversation: a board conversation (including a
+        spawned worker with its own worktree cwd) uses its own folder; only legacy native agy
+        swarm subagents without their own board identity follow their coordinator's folder."""
+        with self.lock:
+            s = self.sessions.get(sid) if sid else None
+            if s is None:
+                return cwd or HOME
+            own_cwd = s.cwd or s.meta.get("cwd")
+            if own_cwd and (sid in self.board or sid in self.spawned_workers):
+                folder = own_cwd
+            else:
+                seen = set()
+                while s.id not in seen:
+                    seen.add(s.id)
+                    coord = self.swarm_of.get(s.id) or s.meta.get("parent")
+                    parent = self.sessions.get(coord) if coord and coord != s.id else None
+                    if parent is None:
+                        break
+                    s = parent
+                folder = s.cwd or s.meta.get("cwd") or cwd or HOME
+        # A folder that is gone (an Antigravity conversation keeps the ~/Projects/... it started in, and a disk rebuilt
+        # from R2 brings it back): served with the ~/workspace conversations, where it loads, not by a host of its own.
+        return folder if os.path.isdir(_expand_home(folder)) else DEFAULT_WORKSPACE
 
     def is_claude(self, sid):
         return bool(sid) and sid in self.claude
+
+    def _save_board_sessions(self):
+        _atomic_write_json(BOARD_SESSIONS, {"agents": self.board, "names": self.board_names,
+                                            "labels": self.board_labels, "wakes": self.board_wakes,
+                                            "wake_titles": self.board_wake_titles})
 
     def mark_board(self, sid, name):
         """A conversation that is a board agent's, `name` on the board."""
         if name and self.board.get(sid) != name:
             with self.lock:
                 self.board[sid] = name
-                _atomic_write_json(BOARD_SESSIONS, {"agents": self.board, "names": self.board_names, "labels": self.board_labels})
+                self._save_board_sessions()
+
+    def board_state(self):
+        """Board conversations currently working, plus their titles and models, for link.py (`GET /v1/board`).
+        Right after a runner-only restart, wait briefly for the initial scan and adopted hosts and read any
+        recent unread board session under a surviving host so `hello` reports turns that are still alive."""
+        if self._pump_started and not self.scanned.is_set():
+            self.scanned.wait(2.0)
+        hosts = list(ACP.procs()) + list(CLAUDE.by_account.values())
+        for a in hosts:
+            if getattr(a, "_adopted", False) and not a.stopped and not a.ready.is_set():
+                a.ready.wait(2.0)
+        board = [(sid, self.sessions.get(sid)) for sid in list(self.board)]
+        for _, s in board:
+            if s is None or s.db_stamp is not None or s.source not in ("cli", "claude"):
+                continue
+            acp = s._host_acp()
+            if not (acp and acp.alive() and acp.started):
+                continue
+            try:
+                if os.stat(s.db_path).st_mtime < acp.started - 5.0:
+                    continue
+            except OSError:
+                continue
+            try:
+                if isinstance(s, ClaudeSession):
+                    with self.lock:
+                        s.read_db()
+                else:
+                    plan = s.load_db()
+                    if plan is not None:
+                        with self.lock:
+                            s.apply_db(plan)
+            except Exception:
+                pass
+        adopted_active = set()
+        for a in hosts:
+            if a.alive():
+                ap = getattr(a, "active_prompts", None)
+                if isinstance(ap, dict):
+                    adopted_active.update(ap.keys())
+        return {
+            "working": [sid for sid, s in board if getattr(s, "busy", False) or (s is None and sid in adopted_active)],
+            "titles": {sid: s.mine.get("title") or s.meta.get("title") for sid, s in board
+                       if s and (s.mine.get("title") or s.meta.get("title"))},
+            # The model each conversation is on, which link.py keeps swarmd's in step with.
+            "models": {sid: s.model for sid, s in board
+                       if s and s.source in ("claude", "cli") and s.model and not s.loading},
+        }
 
     def whose(self, conversation_id=None, tool_use_id=None):
         """swarmd asks whose call reached the agentix plugin's MCP server: a conversation here, by its id (Antigravity
@@ -5066,53 +6435,197 @@ class Store:
         sid = conversation_id if valid_sid(conversation_id) else claude_session_of(tool_use_id) if tool_use_id else None
         s = self.sessions.get(sid) if sid else None
         agent = None if str(self.board.get(sid) or "http").startswith("http") else self.board[sid]
+        if agent and (self.board_names.get(agent, sid) != sid or (s and s.archived)):
+            # The agent moved on to another conversation (app-bugs#155): the old one is no longer it.
+            agent = None
         if not s and sid and tool_use_id:
             # A conversation just started whose transcript the scan has not taken in yet: its id is enough for the board.
-            return {"session_id": sid, "engine": "claude-code", "agent": agent}
+            aid = (self.claude.get(sid) or {}).get("account") or "claude-code"
+            return {"session_id": sid, "engine": aid, "agent": agent}
         if not s:
             return {}
-        return {"session_id": sid, "cwd": board_cwd(s.effective_cwd or s.cwd), "engine": "claude-code" if s.source == "claude" else "antigravity",
+        eng = getattr(s, "account", "claude-code") if s.source == "claude" else self.agy_account_of(sid)
+        return {"session_id": sid, "cwd": board_cwd(s.effective_cwd or s.cwd), "engine": eng,
                 "model": s.model or "", "agent": agent}
 
     def board_directory(self, body):
-        """Every board agent's conversation and display name, from swarmd (on hello and when one changes): an @name an
-        agent writes links to that agent wherever it is, not only inside the writer's own group."""
+        """Every board agent's conversation, display name, and earliest scheduled wake, from swarmd
+        (on hello and when any changes): an @name an agent writes links to that agent wherever it is,
+        and an upcoming wake shows beside the resting avatar."""
         agents = body.get("agents") or {}
         names = {n: a["session"] for n, a in agents.items() if isinstance(a, dict) and a.get("session")}
         labels = {n: a["label"] for n, a in agents.items() if isinstance(a, dict) and a.get("label")}
-        if names == self.board_names and labels == self.board_labels:
+        wakes = {a["session"]: float(a["wake"]) for a in agents.values()
+                 if isinstance(a, dict) and a.get("session") and isinstance(a.get("wake"), (int, float))}
+        wake_titles = {a["session"]: str(a["wake_title"]).strip() for a in agents.values()
+                       if isinstance(a, dict) and a.get("session") and isinstance(a.get("wake_title"), str) and a["wake_title"].strip()}
+        if (names == self.board_names and labels == self.board_labels
+                and wakes == self.board_wakes and wake_titles == self.board_wake_titles):
             return
+        changed_wakes = {sid for sid in set(self.board_wakes) | set(wakes) | set(self.board_wake_titles) | set(wake_titles)
+                         if self.board_wakes.get(sid) != wakes.get(sid) or self.board_wake_titles.get(sid) != wake_titles.get(sid)}
         with self.lock:
-            self.board_names, self.board_labels = names, labels
-            _atomic_write_json(BOARD_SESSIONS, {"agents": self.board, "names": self.board_names, "labels": self.board_labels})
+            self._carry_looks_locked(names)
+            self.board_names, self.board_labels, self.board_wakes = names, labels, wakes
+            self.board_wake_titles = wake_titles
+            self._save_board_sessions()
+            list_dirty = False
+            for sid in changed_wakes:
+                s = self.sessions.get(sid)
+                if s:
+                    s.dirty = True
+                    list_dirty = True
+            if list_dirty:
+                self._emit_list_locked()
+        if changed_wakes:
+            self.wake()
 
-    def show_group(self, body):
-        """A board agent's group as swarmd sends it (link.py relays it): written in the shape of a swarm's files
-        (under GROUPS, which `scan` reads too), so the lead's conversation shows its members, board and plan."""
+    def _carry_looks_locked(self, names):
+        """An agent's mark belongs to the agent, not to one conversation: when a board agent moves to a new
+        conversation (a restart, another engine), the shape, face and color picked by hand go with it.
+        The automatic parts need nothing, the app draws them from the agent's name."""
+        orgs, changed = self.org["sessions"], False
+        for name, new in names.items():
+            old = self.board_names.get(name)
+            if not old or old == new:
+                continue
+            picks = {k: v for k, v in (orgs.get(old) or {}).items() if k in ("shape", "face", "color") and v}
+            mine = orgs.setdefault(new, {})
+            for k, v in picks.items():
+                if not mine.get(k):
+                    mine[k] = v
+                    changed = True
+                    if self.sessions.get(new):
+                        self.sessions[new].dirty = True
+        if changed:
+            self.save_org()
+            self._emit_list_locked()
+
+    def _load_groups(self):
+        try:
+            with open(GROUPS, encoding="utf-8") as f:
+                saved = json.load(f)
+        except (OSError, ValueError):
+            return
+        if not isinstance(saved, dict):
+            return
+        for body in saved.values():
+            if isinstance(body, dict) and valid_sid(body.get("session")):
+                try:
+                    self.show_group(body, persist=False)
+                except ValueError:
+                    pass
+
+    def show_group(self, body, persist=True):
+        """A board agent's group as swarmd sends it (link.py relays it): applied directly to memory and
+        persisted to GROUPS so the lead's conversation shows its members and board without disk polling."""
         sid = body.get("session")
         if not valid_sid(sid):
             raise ValueError("no such conversation")
-        d = os.path.join(GROUPS, "brain", sid, ".system_generated", "swarm")
-        os.makedirs(d, exist_ok=True)
-        member = lambda conv, role, model, phase="RUNNING": {"conversation_id": conv, "role": role, "desired_model": model, "phase": phase}  # noqa: E731
-        members = {"coordinator": member(sid, "coordinator", body.get("model"))}
+        new_members = {}
         names = {body["name"]: sid} if body.get("name") else {}
         for m in body.get("members") or []:
+            if not isinstance(m, dict) or not m.get("name"):
+                continue
             # `title` names the member's conversation in the app (Session.title): its board name, else its brief title,
             # the same order as the app's `Member.label`.
             brief = m.get("brief_title") or m.get("title") or None
-            members[m["name"]] = dict(member(m.get("session"), "worker", m.get("model"), "KILLED" if m.get("archived") else "RUNNING"),
-                                      title=m.get("display_name") or brief, brief_title=brief, display_name=m.get("display_name") or None,
-                                      under=m.get("parent") or None)
+            new_members[m["name"]] = {
+                "conversation_id": m.get("session"),
+                "role": m.get("role") or "worker",
+                "model": m.get("model"),
+                "archived": bool(m.get("archived")),
+                "title": m.get("display_name") or brief,
+                "brief_title": brief,
+                "display_name": m.get("display_name") or None,
+                "under": m.get("parent") or None,
+                "pinned": m.get("pinned") or None,
+            }
             if m.get("session"):
                 names[m["name"]] = m["session"]
-        if any(self.board_names.get(k) != v for k, v in names.items()):
-            with self.lock:
+        board = []
+        for entry in body.get("posts") or []:
+            if isinstance(entry, dict):
+                p = dict(entry)
+                if not p.get("channel"):
+                    p["channel"] = "main"
+                board.append(p)
+        board_snaps = [json.dumps(p, ensure_ascii=False, sort_keys=True) for p in board]
+        last_posts = {}
+        for p in board:
+            if p.get("agent") and not isinstance(p.get("control"), dict):
+                last_posts[p["agent"]] = dict(p, text=clip(str(p.get("text") or ""), MEMBER_POST_PREVIEW_MAX))
+        channels = self._channel_registry(board)
+        archived_convs = [m.get("session") for m in body.get("members") or [] if isinstance(m, dict) and m.get("archived") and m.get("session")]
+        with self.lock:
+            if any(self.board_names.get(k) != v for k, v in names.items()):
+                self._carry_looks_locked(names)
                 self.board_names.update(names)
-                _atomic_write_json(BOARD_SESSIONS, {"agents": self.board, "names": self.board_names, "labels": self.board_labels})
-        archived_convs = [m.get("session") for m in body.get("members") or [] if m.get("archived") and m.get("session")]
-        if archived_convs:
-            with self.lock:
+                if persist:
+                    self._save_board_sessions()
+            frames, frame_paths = self._extract_frames(sid, "cli", new_members, board)
+            sw = self.swarms.setdefault(sid, {
+                "source": "cli",
+                "members": {}, "board": [], "board_snaps": [], "board_snaps_ver": None,
+                "board_ver": 0, "last_posts": {},
+                "title": None, "coordinator_model": None,
+                "channels": [{"name": "main", "topic": "", "archived": False, "createdBy": ""}],
+                "frames": [], "frame_paths": {},
+            })
+            old_title = sw["title"]
+            old_members = sw["members"]
+            old_coord_model = sw.get("coordinator_model")
+            old_models_by_cid = {
+                m.get("conversation_id"): resolve_model_id(_member_raw_model(m))
+                for m in old_members.values() if m.get("conversation_id")
+            }
+            old_cids = set(old_models_by_cid)
+            new_title = body.get("title") or old_title
+            new_coord_model = body.get("model") or None
+            new_models_by_cid = {
+                m.get("conversation_id"): resolve_model_id(_member_raw_model(m))
+                for m in new_members.values() if valid_sid(m.get("conversation_id")) and m.get("conversation_id") != sid
+            }
+            new_cids = set(new_models_by_cid)
+            sw["title"] = new_title
+            sw["coordinator_model"] = new_coord_model
+            sw["members"] = new_members
+            for cid in new_cids:
+                self.swarm_of[cid] = sid
+                self.spawned_workers.pop(cid, None)
+            for cid in old_cids - new_cids:
+                if self.swarm_of.get(cid) == sid and cid not in self.spawned_workers:
+                    self.swarm_of.pop(cid, None)
+            if new_coord_model != old_coord_model:
+                cs = self.sessions.get(sid)
+                if cs is not None:
+                    old_cm = resolve_model_id(old_coord_model, cs.models)
+                    new_cm = resolve_model_id(new_coord_model, cs.models)
+                    if new_cm and old_cm and cs.model == old_cm:
+                        cs.model = new_cm
+                    cs.dirty = True
+            for cid, new_m in new_models_by_cid.items():
+                old_m = old_models_by_cid.get(cid)
+                if new_m and old_m and new_m != old_m:
+                    ws = self.sessions.get(cid)
+                    if ws is not None and ws.model == old_m:
+                        ws.model = new_m
+            if new_title != old_title or new_members != old_members or new_coord_model != old_coord_model:
+                for conv in ({sid} | old_cids | new_cids):
+                    s = self.sessions.get(conv)
+                    if s is not None:
+                        s.dirty = True
+            if board_snaps != sw["board_snaps"] or sw["board_snaps_ver"] is None:
+                self._board_seq += 1
+                sw["board_ver"] = self._board_seq
+                sw["board"] = board
+                sw["board_snaps"] = board_snaps
+                sw["board_snaps_ver"] = (sw["board_ver"], id(board), len(board))
+                sw["last_posts"] = last_posts
+                sw["channels"] = channels
+            sw["frames"] = frames
+            sw["frame_paths"] = frame_paths
+            if archived_convs and persist:
                 org_dirty = False
                 for conv in archived_convs:
                     mine = self.org["sessions"].get(conv)
@@ -5128,10 +6641,12 @@ class Store:
                     if sid in self.sessions:
                         self.sessions[sid].dirty = True
                     self._emit_list_locked()
-        _atomic_write_json(os.path.join(d, "members.json"), {"title": body.get("title") or None, "members": members}, ensure_ascii=False)
-        _write_text(os.path.join(d, "board.jsonl"), "".join(json.dumps(p, ensure_ascii=False) + "\n" for p in body.get("posts") or []))
-        with contextlib.suppress(OSError):
-            os.remove(os.path.join(d, "plan.json"))  # written before progress replaced plans (2026-11-30)
+            body_changed = self._group_bodies.get(sid) != body
+            self._group_bodies[sid] = body
+            if persist and body_changed:
+                _atomic_write_json(GROUPS, self._group_bodies, ensure_ascii=False)
+        if persist:
+            self.wake()
 
     def show_progress(self, body):
         """A board agent's progress as swarmd sends it: kept by conversation, and sent on to the app."""
@@ -5143,28 +6658,96 @@ class Store:
                 return
             self.progress[sid] = body["progress"]
             _atomic_write_json(PROGRESS, self.progress, ensure_ascii=False)
-        EVENTS.emit("progress", versions=(2,), session=sid, progress=body["progress"])
+        EVENTS.emit("progress", session=sid, progress=body["progress"])
 
     def acp_of(self, s):
         """The ACP process that drives a conversation."""
-        return CLAUDE.get() if s.source == "claude" else ACP.for_session(s.id)
+        return CLAUDE.get(getattr(s, "account", None)) if s.source == "claude" else ACP.for_session(s.id)
 
     def rpc(self, s):
-        """Where a conversation's calls go: the Claude process, or the agy pool (which routes by id)."""
-        return CLAUDE.get() if s.source == "claude" else ACP
+        """Where a conversation's calls go: its Claude account process, or the agy pool (which routes by id)."""
+        return CLAUDE.get(getattr(s, "account", None)) if s.source == "claude" else ACP
 
-    def claude_idle(self, seconds):
+    # A conversation a host has loaded stays in that process: agy keeps every one it ever loaded in memory (the
+    # Antigravity host serving ~/Projects/work held 28 and 3.4 GB after three days) and claude-agent-acp keeps a
+    # `claude` process for each (45 of them, 4.8 GB, 2026-12-03). The whole-process reap only stops a host when
+    # every conversation in it is idle, which with a dozen agents at work is never. So each conversation idle for
+    # RELEASE_IDLE is closed on its own (`session/close`) and picked up again on its next prompt (`session/resume`
+    # for Claude, `session/load` for agy), unless something lives in the process meanwhile: a turn, queued
+    # messages, a question, background tasks or subagents, an agy schedule or a Claude Code cron.
+    RELEASE_IDLE = 15 * 60
+
+    def releasable(self, s, t):
+        if s.source not in ("cli", "claude") or getattr(s, "releasing", False) or s.loading:
+            return False
+        if self._in_turn(s) or s.working or s.pending or s.question or s.id in self.archive_pending:
+            return False
+        if t - (s.updated or 0) < self.RELEASE_IDLE or t - (getattr(s, "used", 0) or 0) < self.RELEASE_IDLE:
+            return False
+        if s.background_tasks or s.subagents_live:
+            return False
+        if s.source == "cli":
+            acp = s._host_acp()
+            if (s.alarm_due or 0) > t or armed_schedules(s.db_items, acp.started if acp else 0, t):
+                return False
+        elif claude_cron_armed(s.items()):
+            return False
+        return True
+
+    def release_idle(self):
+        """Close every conversation idle for RELEASE_IDLE in the host that holds it. Returns how many."""
+        t = now()
+        closed = 0
         for s in list(self.sessions.values()):
-            if s.source == "claude" and (s.working or s.pending or s.question or now() - (s.updated or 0) < seconds):
+            acp = s._host_acp() if s.source in ("cli", "claude") else None
+            if acp is None or acp.stopped or not acp.ready.is_set():
+                continue
+            with acp.lock:
+                adopted = s.id in acp.adopted
+            with self.lock:
+                if not (s.loaded or adopted) or not self.releasable(s, t):
+                    continue
+                s.releasing = True
+            try:
+                acp.call("session/close", {"sessionId": s.id}, timeout=20)
+                with acp.lock:
+                    acp.adopted.pop(s.id, None)
+                with self.lock:
+                    s.loaded = False
+                closed += 1
+            except (AcpError, OSError) as e:
+                log("session/close failed", s.id, e)
+            finally:
+                s.releasing = False
+        if closed:
+            log("released", closed, "idle conversations")
+            TELEMETRY.record("acp_release", conversations=closed)
+        return closed
+
+    def _release_loop(self):
+        while True:
+            time.sleep(60)
+            try:
+                self.release_idle()
+            except Exception:
+                log("release failed", traceback.format_exc())
+
+    def claude_idle(self, seconds, account=None):
+        for s in list(self.sessions.values()):
+            if s.source != "claude":
+                continue
+            if account and getattr(s, "account", "claude-code") != account:
+                continue
+            if s.working or s.pending or s.question or now() - (s.updated or 0) < seconds:
                 return False
         return True
 
     def folder_idle(self, folder, seconds):
-        """No conversation of that folder's process is at work, has queued messages or a question,
-        or changed in the last `seconds`."""
+        """No conversation of that agy process (one folder, one account) is at work, has queued messages
+        or a question, or changed in the last `seconds`."""
         k = AcpPool.key(folder)
         for s in list(self.sessions.values()):
-            if s.source != "cli" or AcpPool.key(self.acp_folder(s.id)) != k:
+            if s.source != "cli" or self.acp_key(s.id) != k:
                 continue
             if s.working or s.pending or s.question or now() - (s.updated or 0) < seconds:
                 return False
@@ -5173,7 +6756,21 @@ class Store:
     def _folder_sessions(self, folder):
         k = AcpPool.key(folder)
         return [s for s in list(self.sessions.values())
-                if s.source == "cli" and AcpPool.key(self.acp_folder(s.id)) == k]
+                if s.source == "cli" and self.acp_key(s.id) == k]
+
+    def folder_quiet(self, folder, since, schedules=True):
+        """Nothing lives in that folder's agy process: no conversation of it at work, queued, asking, waiting on
+        background tasks or subagents, being loaded or closed, prompted in the last minute, or (`schedules`) with a
+        schedule armed."""
+        t = now()
+        for s in self._folder_sessions(folder):
+            if self._in_turn(s) or s.working or s.pending or s.question or s.loading or getattr(s, "releasing", False):
+                return False
+            if t - (getattr(s, "used", 0) or 0) < 60 or s.background_tasks or s.subagents_live:
+                return False
+            if schedules and ((s.alarm_due or 0) > t or armed_schedules(s.db_items, since or 0, t)):
+                return False
+        return True
 
     def folder_armed(self, folder, since):
         """Some conversation of that folder's process has a cron or timer armed in it."""
@@ -5186,7 +6783,7 @@ class Store:
         at = now()
         # An archived conversation is done with: its crons stay off.
         lost = {s.id: armed_schedules(s.db_items, since, at, ended=True)
-                for s in self._folder_sessions(acp.cwd) if not s.archived}
+                for s in self._folder_sessions(AcpPool.key(acp.cwd, acp.account)) if not s.archived}
         lost = {sid: v for sid, v in lost.items() if v}
         if not lost:
             return
@@ -5205,8 +6802,9 @@ class Store:
                 for args, left in armed:
                     when = "" if left is None else "（还剩约 %d 分钟）" % max(1, round(left / 60))
                     lines.append("- schedule %s%s" % (args[:800], when))
-                text = (RUNNER_NOTE + "agy 在 %s 重启，你设的定时任务都停了。请现在用 schedule 把下面这些重新设上"
-                        "（定时器按剩余时间设；你已经取消或不再需要的跳过）：\n%s"
+                text = (RUNNER_NOTE + "agy 在 %s 重启，你设的定时任务都停了。还需要的请现在重新设上（按剩余时间；"
+                        "已经取消或不再需要的跳过）。看板上的 agent 用 post(to=[你自己], at=...) 设服务端唤醒，不要用 schedule："
+                        "它留在 agy 进程里，换账号或交接时会变成僵尸定时器，并发写同一个对话：\n%s"
                         % (time.strftime("%H:%M", time.localtime(at)), "\n".join(lines)))
                 try:
                     self.send(s, text, by="runner")
@@ -5215,15 +6813,33 @@ class Store:
 
         threading.Thread(target=run, daemon=True).start()
 
+    def on_adopted_prompt_done(self, sid, error=None):
+        """An in-flight session/prompt inherited from a previous runner finished in agyhost."""
+        with self.lock:
+            s = self.sessions.get(sid)
+            if s is not None:
+                if error and not (s.stopped_at > s.last_send):
+                    msg = error.get("message") if isinstance(error, dict) else str(error)
+                    if msg and str(msg).strip().lower() != "cancelled":
+                        self.live_seq += 1
+                        s.pending.append({"id": "live%d" % self.live_seq, "ord": 2100000000 + self.live_seq,
+                                          "kind": "error", "text": str(msg), "ts": now(), "live": True,
+                                          "base": s.user_steps, "planner_base": s.planner_done})
+                s.dirty = True
+        self.wake()
+
     def on_acp_exit(self, acp):
         """A folder's agy process went away: its conversations must be loaded again before use."""
-        k = AcpPool.key(acp.cwd)
+        k = AcpPool.key(acp.cwd, acp.account)
         with self.lock:
             if acp.kind == "claude":
-                mine = {sid for sid in self.sessions if self.sessions[sid].source == "claude"}
+                aid = acp.account or "claude-code"
+                mine = {sid for sid in self.sessions
+                        if self.sessions[sid].source == "claude"
+                        and getattr(self.sessions[sid], "account", "claude-code") == aid}
             else:
                 mine = {sid for sid in self.sessions if self.sessions[sid].source == "cli"}
-                mine = {sid for sid in mine if AcpPool.key(self.acp_folder(sid)) == k}
+                mine = {sid for sid in mine if self.acp_key(sid) == k}
         with self.lock:
             for rid, slot in list(self.requests.items()):
                 if slot.get("session") in mine:
@@ -5239,17 +6855,52 @@ class Store:
                 s.replay_until = 0.0
                 s.replay_confirmed = False
                 s.turn = False
+                s.running = False
                 s.question = None
+                s._bg_cleared_at = max(s._bg_cleared_at, now())
+                if isinstance(s, ClaudeSession):
+                    s._bg_tasks.clear()
+                    for a in s._agents.values():
+                        a["live"] = False
                 s.dirty = True
             models = self.models
-        EVENTS.emit("reset", **({"models": models} if models else {}))
+        EVENTS.emit("reset", boot=EVENTS.boot, **({"models": models} if models else {}))
 
     # agy -----------------------------------------------------------------------------------
+
+    def _wanted_claude_model(self, s):
+        """The model a Claude conversation should run on when loaded or resumed."""
+        for raw in (getattr(s, "pending_model", None),
+                    s.model,
+                    (self.claude.get(s.id) or {}).get("model"),
+                    self.member_model(s.id),
+                    s.mine.get("model")):
+            if raw and claude_split_model(raw)[0] != "default":
+                return raw
+        return None
+
+    def _remember_claude_model_locked(self, s, model):
+        if s.source != "claude" or not model or claude_split_model(model)[0] == "default":
+            return
+        entry = self.claude.get(s.id)
+        if not isinstance(entry, dict) or entry.get("model") == model:
+            return
+        self.claude[s.id] = dict(entry, model=model)
+        _atomic_write_json(CLAUDE_SESSIONS, self.claude)
+
+    def _remember_claude_model(self, s, model):
+        with self.lock:
+            self._remember_claude_model_locked(s, model)
 
     def ensure_loaded(self, s):
         """Attach the running agy process to a conversation so it can be prompted."""
         if s.source not in ("cli", "claude"):
             raise ReadOnly()
+        s.used = now()
+        for _ in range(250):  # a session/close in flight: load it again after it
+            if not getattr(s, "releasing", False):
+                break
+            time.sleep(0.1)
         with self.lock:
             if s.loaded:
                 return
@@ -5257,36 +6908,73 @@ class Store:
             s.loading = True
         if mine:
             loaded_ok = adopted = False
+            # Heal a missing ~/worktrees/<agent>/<repo> BEFORE choosing/starting the ACP host so
+            # both Antigravity (folder-scoped host + SQLite cwd) and Claude Code (session/resume)
+            # transparently find the exact original worktree path.
+            healed_cwd = None
+            raw_load_cwd = s.effective_cwd or DEFAULT_WORKSPACE
+            if _is_worktree_cwd(raw_load_cwd):
+                try:
+                    healed_cwd = ensure_session_worktree(raw_load_cwd, agent=self.board.get(s.id))
+                except Exception as e:
+                    log("worktree heal on load failed", s.id, e)
             acp = self.acp_of(s)
             try:
+                if s.source != "claude":
+                    acp = self._ensure_fresh_agy_host(s, acp)
+                want = self._wanted_claude_model(s) if s.source == "claude" else None
                 # Loaded by agy before this runner started (it outlives the runner): loading again
                 # would replay its history into a conversation that may be at work.
                 result = acp.take_adopted(s.id)
                 adopted = result is not None
                 if not adopted:
-                    params = {"sessionId": s.id, "cwd": s.effective_cwd or HOME,
-                              "mcpServers": plugin_mcp_servers() if s.source == "cli" and native_worker(s.db_path) else []}
+                    mcp = claude_mcp_servers() if s.source == "claude" else []
+                    load_cwd = healed_cwd or raw_load_cwd
+                    if not os.path.isdir(load_cwd):
+                        os.makedirs(DEFAULT_WORKSPACE, exist_ok=True)
+                        load_cwd = DEFAULT_WORKSPACE
+                    params = {"sessionId": s.id, "cwd": load_cwd, "mcpServers": mcp}
                     # Claude: resume picks the conversation up without replaying it (the file has it all).
                     method = "session/resume" if s.source == "claude" else "session/load"
                     if s.source == "claude":
-                        params["configOptions"] = CLAUDE_MODE
+                        params["configOptions"] = claude_config_options(want)
+                        params["_meta"] = CLAUDE_SESSION_META
                     result = self.rpc(s).call(method, params, timeout=180) or {}
-                self._models(s, result)
-                # A worker runs on the model its coordinator gave it, but loads with agy's default.
-                member = next((m for m in (self.swarms.get(self.swarm_of.get(s.id)) or {}).get("members", {}).values()
-                               if m.get("conversation_id") == s.id), {})
-                want = resolve_model_id(_member_raw_model(member), s.models)
-                if want and want != s.model:
-                    try:
-                        ACP.call("session/set_model", {"sessionId": s.id, "modelId": want}, timeout=60)
+                current = self._models(s, result, update_model=(s.source != "claude" or not want))
+                if s.source == "claude":
+                    s.pending_model = None
+                    if want:
+                        if current != want:
+                            self._apply_claude_model(s, want)
                         s.model = want
-                    except AcpError as e:
-                        log("set_model failed", s.id, e)
+                        self._remember_claude_model(s, want)
+                    elif s.model:
+                        self._remember_claude_model(s, s.model)
+                else:
+                    # A worker runs on the model its coordinator gave it, but loads with agy's default.
+                    member = next((m for m in (self.swarms.get(self.swarm_of.get(s.id)) or {}).get("members", {}).values()
+                                   if m.get("conversation_id") == s.id), {})
+                    want = resolve_model_id(_member_raw_model(member), s.models)
+                    if want and want != s.model:
+                        try:
+                            ACP.call("session/set_model", {"sessionId": s.id, "modelId": want}, timeout=60)
+                            s.model = want
+                        except AcpError as e:
+                            log("set_model failed", s.id, e)
                 loaded_ok = True
+                if s.source != "claude":
+                    self.record_agy_host(s.id, acp)
             finally:
                 with self.lock:
                     if loaded_ok:
-                        s.loaded_in = "claude" if s.source == "claude" else acp.cwd
+                        s.loaded_in = (getattr(s, "account", "claude-code") if s.source == "claude"
+                                       else AcpPool.key(acp.cwd, acp.account))
+                        if not adopted:
+                            s._bg_cleared_at = max(s._bg_cleared_at, now())
+                            if isinstance(s, ClaudeSession):
+                                s._bg_tasks.clear()
+                                for a in s._agents.values():
+                                    a["live"] = False
                         if not adopted and s.source != "claude" and (s.db_items or (s.db_path and os.path.exists(s.db_path))):
                             t_mono = time.monotonic()
                             s.loaded_at = t_mono
@@ -5304,7 +6992,7 @@ class Store:
             if not s.loaded:
                 raise AcpError("对话没有载入")
 
-    def _models(self, s, result):
+    def _models(self, s, result, update_model=True):
         if s.source == "claude":
             listed, current = claude_models(result.get("configOptions"))
             if listed:
@@ -5316,10 +7004,10 @@ class Store:
                         _atomic_write_json(CLAUDE_MODELS_CACHE, {"models": listed, "model": self.claude_default})
                     except OSError:
                         pass
-            if current:
+            if current and update_model:
                 s.model = current
             s.dirty = True
-            return
+            return current
         models = result.get("models") or {}
         if models.get("availableModels"):
             s.models = [{"id": m.get("modelId"), "name": m.get("name")} for m in models["availableModels"]]
@@ -5389,7 +7077,9 @@ class Store:
                 st["last"] = t
             if kind in ("agent_message_chunk", "agent_thought_chunk"):
                 text = text_of(update.get("content"))
-                if text:
+                if text and kind == "agent_message_chunk":
+                    self._runaway(s, text)
+                elif text:
                     s.chunk("agent" if kind == "agent_message_chunk" else "thought", text)
             elif kind in ("tool_call", "tool_call_update"):
                 if s.tail_open:
@@ -5398,6 +7088,44 @@ class Store:
             elif kind == "current_model_update" and update.get("modelId"):
                 s.model = update["modelId"]
                 s.dirty = True
+            elif kind == "config_option_update" and s.source == "claude":
+                # Claude Code switched the model itself (a refused turn retried on the fallback model): the
+                # conversation is on it now, and link.py tells swarmd so a board post does not switch it back.
+                model = claude_model_after(s.model, update.get("configOptions"))
+                if model and model != s.model:
+                    s.model = model
+                    s.dirty = True
+                    self._remember_claude_model_locked(s, model)
+
+    RUNAWAY_WINDOW = 2 * 3600  # two cuts of one conversation within it: its context likely holds such a sample
+
+    def _runaway(self, s, text):
+        """Watches a message as it streams (under the lock): a NO_REPLY the model runs on past is cut off at once
+        with session/cancel and shows as a plain NO_REPLY; what still streams in before the cancel lands is dropped.
+        The cancel ends the turn as `cancelled`, a silent end: nothing is retried or resumed."""
+        last = s.tail[-1] if s.tail and s.tail_open else None
+        if last is not None and last["kind"] == "agent" and last["group"] == s.tail_group and last.get("cut"):
+            return True
+        s.chunk("agent", text)
+        last = s.tail[-1]
+        if last.get("cut") or not no_reply_runaway(last["text"][:600]):
+            return True
+        head, last["text"], last["cut"] = last["text"], "NO_REPLY", True
+        t = now()
+        s.runaway_hits = [h for h in getattr(s, "runaway_hits", []) if t - h < self.RUNAWAY_WINDOW] + [t]
+        TELEMETRY.record("noreply_runaway", session=s.id, hits=len(s.runaway_hits))
+        log("NO_REPLY runaway cut off", s.id, repr(head[:120]))
+        if len(s.runaway_hits) >= 2:
+            log("WARNING: NO_REPLY ran away %d times in 2 h in %s: its context likely holds a runaway sample, "
+                "move the agent to a new conversation" % (len(s.runaway_hits), s.id))
+        threading.Thread(target=self._cancel_runaway, args=(s,), daemon=True).start()
+        return True
+
+    def _cancel_runaway(self, s):
+        try:
+            self.rpc(s).notify("session/cancel", {"sessionId": s.id})
+        except Exception as e:
+            log("runaway cancel failed", s.id, e)
 
     def on_request(self, method, params):
         if method == "elicitation/create":
@@ -5421,8 +7149,10 @@ class Store:
         """agy's ask_question (and MCP elicitations): a form the user fills in the app."""
         questions = form_questions(params.get("requestedSchema") or {})
         title = params.get("message") or ""
-        if len(questions) == 1 and questions[0]["key"].startswith("question_") and title:
-            questions[0]["title"] = title  # Claude: a single question travels in the message
+        if len(questions) == 1 and title and (questions[0]["key"].startswith("question_") or questions[0]["title"] == questions[0]["key"]):
+            # Claude: a single question travels in the message (AskUserQuestion, and the offer to retry a refused
+            # turn on another model, whose one field is a bare `choice`)
+            questions[0]["title"] = title
         elif len(questions) == 1 and questions[0]["title"]:
             title = questions[0]["title"]
         answer = self.ask(params.get("sessionId"), {"title": title or "需要你的回答", "options": [],
@@ -5491,11 +7221,18 @@ class Store:
         """Settle the question a conversation is waiting on: answer it, or (None) cancel it."""
         with self.lock:
             q = s.question
-            slot = self.requests.get(q["id"]) if q else None
-        if not slot:
-            return False
-        slot["answer"] = answer
+            slot = self.requests.pop(q["id"], None) if q else None
+            if not slot:
+                return False
+            if s.question is q:
+                s.question = None
+            s.dirty = True
+            coord_id = self.swarm_of.get(s.id) or s.meta.get("parent")
+            if coord_id and coord_id != s.id and coord_id in self.sessions:
+                self.sessions[coord_id].dirty = True
+            slot["answer"] = answer
         slot["event"].set()
+        self.wake()
         return True
 
     # sending -------------------------------------------------------------------------------
@@ -5507,48 +7244,103 @@ class Store:
         if made and made.get("name"):
             self.mark_board(s.id, made["name"])
 
-    def new_claude_session(self, text, cwd, model=None, attachments=None, agent=None, by=None):
-        """A new Claude Code conversation (the app's Claude mode)."""
+    def _register_spawned_worker_locked(self, sid, agent=None, swarm=None, worker=False, title=None, pinned=False, ts=None):
+        """Record a spawned worker's swarm ownership, display title, and pin before its first turn
+        starts, so it never flashes in top-level Recent before swarmd's members.json arrives."""
+        t = now() if ts is None else ts
+        clean_title = title.strip() if isinstance(title, str) and title.strip() else None
+        swarm_id = swarm if valid_sid(swarm) and swarm != sid else None
+        org_dirty = False
+        if clean_title:
+            mine = self.org["sessions"].setdefault(sid, {})
+            if not mine.get("title"):
+                mine["title"] = clean_title
+                org_dirty = True
+        if pinned:
+            mine = self.org["sessions"].setdefault(sid, {})
+            if not mine.get("pinned"):
+                mine["pinned"] = t
+                org_dirty = True
+        if org_dirty:
+            self.save_org()
+        if worker or swarm_id:
+            if swarm_id:
+                self.swarm_of[sid] = swarm_id
+            self.spawned_workers[sid] = {
+                "swarm": swarm_id,
+                "name": agent or clean_title or "worker",
+                "title": clean_title,
+                "ts": t,
+            }
+            if swarm_id and swarm_id in self.sessions:
+                self.sessions[swarm_id].dirty = True
+                if pinned:
+                    self._emit_list_locked()
+
+    def new_claude_session(self, text, cwd, model=None, attachments=None, agent=None, by=None, engine=None,
+                           swarm=None, worker=False, title=None, pinned=False):
+        """A new Claude Code conversation on the chosen account (defaults to claude-code)."""
         cwd = os.path.realpath(cwd or HOME)
-        result = CLAUDE.get().call("session/new", {"cwd": cwd, "mcpServers": [], "configOptions": CLAUDE_MODE},
-                                   timeout=120) or {}
+        aid = claude_account_by_id(engine)["id"]
+        want = model or (self.claude_default if self.claude_default and claude_split_model(self.claude_default)[0] != "default" else None)
+        result = CLAUDE.get(aid).call("session/new", {"cwd": cwd, "mcpServers": claude_mcp_servers(),
+                                                      "configOptions": claude_config_options(want),
+                                                      "_meta": CLAUDE_SESSION_META},
+                                      timeout=120) or {}
         sid = result["sessionId"]
         self.mark_board(sid, agent)
         t = now()
         with self.lock:
-            self.claude[sid] = {"cwd": cwd, "created": t}
+            entry = {"cwd": cwd, "created": t}
+            if aid != "claude-code":
+                entry["account"] = aid
+            if want and claude_split_model(want)[0] != "default":
+                entry["model"] = want
+            self.claude[sid] = entry
             _atomic_write_json(CLAUDE_SESSIONS, self.claude)
-            s = self.sessions[sid] = ClaudeSession(sid, cwd)
+            s = self.sessions[sid] = ClaudeSession(sid, cwd, account=aid, model=want)
             s.loaded = True
             s.updated = t
+            self._register_spawned_worker_locked(sid, agent=agent, swarm=swarm, worker=worker, title=title, pinned=pinned, ts=t)
             self._mark_user_activity_locked(s, ts=t)
-        self._models(s, result)
-        model = model or self.claude_default
-        if model and model != s.model:
+        current = self._models(s, result, update_model=not want)
+        if want and current != want:
             try:
-                self.set_model(s, model)
+                self.set_model(s, want)
             except AcpError as e:
                 log("claude set_model failed", e)
+        elif s.model:
+            self._remember_claude_model(s, s.model)
         if not agent:
-            self.on_board(s, "claude-code")
+            self.on_board(s, aid)
         if text or attachments:
             self.send(s, text, attachments, by=by)
         return s
 
-    def new_session(self, text, cwd, model=None, attachments=None, engine=None, agent=None, by=None):
+    def new_session(self, text, cwd, model=None, attachments=None, engine=None, agent=None, by=None,
+                    swarm=None, worker=False, title=None, pinned=False, repo=None):
         """`agent` names the board agent swarmd started this conversation for; without it the conversation becomes a
         top-level agent of its own."""
-        cwd = os.path.expanduser(cwd or HOME)  # the app names a folder on another machine as ~/path
+        cwd = _expand_home(cwd or HOME)  # the app names a folder on another machine as ~/path
+        if repo or _is_worktree_cwd(cwd):
+            cwd = ensure_session_worktree(cwd, agent=agent, repo=repo)
+        if os.path.normpath(cwd) == os.path.normpath(DEFAULT_WORKSPACE):
+            os.makedirs(cwd, exist_ok=True)
         # A folder that is not there: agy cannot start in it, and its pool tried again every 3 seconds
         # until the runner restarted (2026-12-02, a test chat in /nonexistent).
         if not os.path.isdir(cwd):
             raise ValueError("文件夹不存在：%s" % cwd)
-        if engine == "claude":
-            return self.new_claude_session(text, cwd, model, attachments, agent, by)
+        if engine and (engine == "claude" or engine.startswith("claude-")):
+            return self.new_claude_session(text, cwd, model, attachments, agent, by, engine=engine,
+                                           swarm=swarm, worker=worker, title=title, pinned=pinned)
+        hit = agyaccount.find(engine)
+        if hit is None:
+            raise AcpError("Antigravity 账号 %s 未在当前机器配置" % engine)
+        aid = hit["id"]
         last = None
         for attempt in range(5):
             try:
-                result = ACP.call("session/new", {"cwd": cwd, "mcpServers": []}, timeout=120) or {}
+                result = ACP.call("session/new", {"cwd": cwd, "mcpServers": []}, timeout=120, account=aid) or {}
                 break
             except AcpError as e:
                 last = e
@@ -5556,6 +7348,9 @@ class Store:
         else:
             raise last
         sid = result["sessionId"]
+        # Before the Session exists: `loaded` and every pool lookup ask which account serves it.
+        self.set_agy_account(sid, aid)
+        self.record_agy_host(sid, ACP.get(cwd, account=aid))
         self.mark_board(sid, agent)
         t = now()
         with self.lock:
@@ -5563,6 +7358,7 @@ class Store:
             s.cwd = cwd
             s.loaded = True
             s.updated = t
+            self._register_spawned_worker_locked(sid, agent=agent, swarm=swarm, worker=worker, title=title, pinned=pinned, ts=t)
             self._mark_user_activity_locked(s, ts=t)
         self._models(s, result)
         # agy starts every conversation on its own last-used model; the runner's Default Model wins.
@@ -5573,7 +7369,7 @@ class Store:
             except AcpError as e:
                 log("set_model failed", e)
         if not agent:
-            self.on_board(s, "antigravity")
+            self.on_board(s, aid)
         if text or attachments:
             self.send(s, text, attachments, by=by)
         return s
@@ -5585,22 +7381,21 @@ class Store:
         remember_author(s.id, text, by)
         q = s.question
         if q and text and not attachments:
-            # A message while the agent waits on a question answers it in words; steering instead
-            # would cancel the turn and leave the question unanswered.
-            qs = q.get("questions") or []
-            if qs:
-                first = qs[0]
-                answer = {"answers": {first["other"]: text} if first.get("other") else {first["key"]: text}}
-            else:
-                answer = {"decline": True}
-            if self.drop_question(s, answer):
-                TELEMETRY.record("send", session=s.id, answered=True, chars=len(text))
-                if qs:
+            # A message while the agent waits on a question answers it in words when the form
+            # accepts free text (or the text matches a fixed choice). A pure-enum form like
+            # Claude Code's refusal-fallback prompt must not swallow unrelated chat text: decline
+            # it and let the message proceed into the next turn.
+            answers = _question_text_answer(q, text)
+            if answers is not None:
+                if self.drop_question(s, {"answers": answers}):
+                    TELEMETRY.record("send", session=s.id, answered=True, chars=len(text))
                     with self.lock:
                         coord_id = self.swarm_of.get(s.id) or s.meta.get("parent")
                         target = self.sessions.get(coord_id) if (coord_id and coord_id != s.id) else s
                         self._mark_user_activity_locked(target)
                     return None
+            else:
+                self.drop_question(s, {"decline": True})
         elif q:
             self.drop_question(s, {"decline": True})
         if attachments is not None and not isinstance(attachments, list):
@@ -5676,8 +7471,16 @@ class Store:
             # send straight away instead of queueing behind a prompt that will not return on its own.
             idle_open = (s.source != "claude" and ours and not parked and not s.queue
                          and (was_answered or was_waiting_schedule))
+            # Claude Code keeps session/prompt open after its reply while background subagents, background
+            # commands or a Stop hook run, and a cancel there kills every background task (2026-12-03: three
+            # subagents killed twice, once by the user's next message and once by a board post). Once its last step
+            # is a finished reply it takes a new prompt as it is (claude-agent-acp queues prompts and runs this
+            # one at once), so only a reply still streaming or a tool call in flight is steered with a cancel.
+            claude_answered = (s.source == "claude" and ours and not parked and not s.queue and not s.streaming
+                               and bool(s.last_step) and s.last_step[0] == 15 and s.last_step[1] in DONE)
+            idle_open = idle_open or claude_answered
             active_turn = ours and not idle_open
-            busy = was_busy if s.source != "claude" else (s.working or s.turn)
+            busy = was_busy if s.source != "claude" else ((s.working or s.turn) and not claude_answered)
             should_queue = active_turn and not native and not parked
             show_queued = should_queue and not steer
             self.live_seq += 1
@@ -5688,6 +7491,11 @@ class Store:
                     "text": strip_hidden_blocks(text) if shown is None else shown,
                     "ts": now(), "live": True, "base": s.user_steps, "steer": steer,
                     **({"by": by} if by else {})}
+            # agy takes a message sent into its running turn only at its next step, which can be
+            # minutes away while the model writes a long tool call: the app shows it waiting behind
+            # that step instead of as stuck on its way (app-bugs#198).
+            if native and active_turn and busy:
+                item["behind"] = True
             if names:
                 item["attachments"] = names
             if saved_images:
@@ -5695,6 +7503,7 @@ class Store:
             s.sent[item["id"]] = prompt
             if not show_queued:
                 s.last_send = item["ts"]
+                s.pending = [p for p in s.pending if p.get("kind") != "error"]
             s.pending.append(item)
             t = now()
             if not show_queued:
@@ -5725,7 +7534,7 @@ class Store:
             # Steer: stop what the agent is doing so it reads this now. Only notify inline when
             # agy is already ready and loaded so HTTP 202 never blocks on ACP startup/load.
             TELEMETRY.record("cancel", session=s.id, reason="steer")
-            if loaded and (CLAUDE.ready if s.source == "claude" else ACP.ready).is_set():
+            if loaded and (CLAUDE.ready_for(getattr(s, "account", None)) if s.source == "claude" else ACP.ready.is_set()):
                 try:
                     self.rpc(s).notify("session/cancel", {"sessionId": s.id})
                 except AcpError as e:
@@ -5776,7 +7585,7 @@ class Store:
                             self.live_seq += 1
                             s.pending.append({"id": "live%d" % self.live_seq, "ord": 2100000000 + self.live_seq,
                                               "kind": "error", "text": error, "ts": now(), "live": True,
-                                              "base": s.user_steps})  # nothing was sent: gone with the next message
+                                              "base": s.user_steps, "planner_base": s.planner_done})  # nothing was sent: gone with the next message
                             if not s.inflight:
                                 if s.turn:
                                     s._turn_dropped_at = time.monotonic()
@@ -5803,6 +7612,8 @@ class Store:
                         s.pending = [p for p in s.pending if p is not it]
                     items = [it for it in items if it not in stopped]
                     prompt = []
+                    if items:
+                        s.pending = [p for p in s.pending if p.get("kind") != "error"]
                     # This prompt's message lands in the file as user step base + 1: an error of it shows
                     # until the conversation moves past that, not past the next one.
                     base = s.user_steps
@@ -5829,12 +7640,31 @@ class Store:
                         # No deadline: a coordinator's turn stays open for as long as its swarm runs (hours,
                         # past any limit), and a steer is answered only when the whole turn ends. agy
                         # answers a cancel, and its exit fails every call still waiting.
-                        result = self.rpc(s).call("session/prompt", {"sessionId": s.id, "prompt": prompt}, timeout=None) or {}
+                        try:
+                            result = self.rpc(s).call("session/prompt", {"sessionId": s.id, "prompt": prompt}, timeout=None) or {}
+                        except AcpError as e:
+                            # The process does not hold the conversation although we took it as loaded: a host
+                            # started before it tracked session/close still reported a released conversation as
+                            # loaded when the runner restarted (2026-12-03, every prompt of one worker failed
+                            # with this). Load it again and send once more.
+                            if not str(e).startswith("Resource not found"):
+                                raise
+                            log("conversation not held by its process, loading it again", s.id)
+                            with self.lock:
+                                s.loaded = False
+                            acp = self.acp_of(s)
+                            with acp.lock:
+                                acp.adopted.pop(s.id, None)
+                            self.ensure_loaded(s)
+                            result = self.rpc(s).call("session/prompt", {"sessionId": s.id, "prompt": prompt}, timeout=None) or {}
                         stop = result.get("stopReason")
                         if stop not in (None, "end_turn", "cancelled"):
                             error = stop
                     except AcpError as e:
-                        error = str(e)
+                        if str(e) == "agy restarted" and s.stopped_at >= t0 - 1.0:
+                            stop = "cancelled"
+                        else:
+                            error = str(e)
                     except Exception as e:
                         log("prompt unexpected error", s.id, traceback.format_exc())
                         error = str(e) or "发送失败"
@@ -5852,11 +7682,25 @@ class Store:
                                      first_text_ms=round((text - t0) * 1000) if text and text >= t0 else None,
                                      max_gap_ms=round(max(st.get("gap", 0), end - (st.get("last") or st.get("start") or end)) * 1000),
                                      updates=st.get("updates"), overlapping=overlapping)
+                plan = None
+                if error:
+                    try:
+                        plan = s.load_db()
+                    except Exception:
+                        plan = None
                 with self.lock:
                     if error:
+                        if plan is not None:
+                            try:
+                                s.apply_db(plan)
+                            except Exception:
+                                pass
                         self.live_seq += 1
                         s.pending.append({"id": "live%d" % self.live_seq, "ord": 2100000000 + self.live_seq, "kind": "error",
-                                          "text": error, "ts": now(), "live": True, "base": base + 1})
+                                          "text": error, "ts": now(), "live": True,
+                                          "base": max(base + 1, s.user_steps), "planner_base": s.planner_done})
+                    elif prompt:
+                        s.pending = [p for p in s.pending if p.get("kind") != "error" or (p.get("ts") or 0) > t0]
                     # Steering sends everything typed meanwhile as one message; queueing takes them in turn.
                     if not s.inflight:
                         items = self._pop_queue_locked(s)
@@ -5913,7 +7757,8 @@ class Store:
                     continue
                 if s.source == "claude":
                     # Claude Code returns from session/prompt at turn end; only recover if nothing is in flight.
-                    if s.inflight:
+                    # After a runner restart the turn runs on without a call of ours: wait until it is done.
+                    if s.inflight or (not s.turn and s.busy):
                         continue
                     cancel_first = False
                 else:
@@ -5940,6 +7785,19 @@ class Store:
         for s, next_items, delay, cancel_first in to_start:
             threading.Thread(target=self._prompt, args=(s, next_items, delay, cancel_first), daemon=True).start()
 
+    def record_error(self, s, text):
+        """Record a visible system/swarmd error item on a conversation (cleared on its next user turn)."""
+        text = str(text or "").strip()
+        if not text:
+            return
+        with self.lock:
+            self.live_seq += 1
+            s.pending.append({"id": "live%d" % self.live_seq, "ord": 2100000000 + self.live_seq, "kind": "error",
+                              "text": text, "ts": now(), "live": True,
+                              "base": s.user_steps, "planner_base": s.planner_done})
+            s.dirty = True
+        self.wake()
+
     def cancel(self, s):
         if s.source not in ("cli", "claude"):
             raise ReadOnly()
@@ -5961,18 +7819,282 @@ class Store:
             # Nothing reached agy yet (it is still starting): `_prompt` drops the message instead.
         self.wake()
 
-    def set_model(self, s, model):
-        self.ensure_loaded(s)
+    def _apply_claude_model(self, s, model):
+        name, effort = claude_split_model(model)
+        a = CLAUDE.get(getattr(s, "account", None))
+        a.call("session/set_config_option", {"sessionId": s.id, "configId": "model", "value": name}, timeout=60)
+        if effort and not CLAUDE_NO_EFFORT.search(name):
+            a.call("session/set_config_option", {"sessionId": s.id, "configId": "effort", "value": effort}, timeout=60)
+
+    def switch_claude_account(self, s, engine):
+        """Move a Claude Code conversation to another configured account in place (same sessionId).
+        Both accounts share ~/.claude/projects, so the next turn resumes the exact transcript on the
+        new account's claude-agent-acp host. Best-effort closes the session on the old host so no
+        stale subprocess lingers if it switches back later."""
+        if s.source != "claude" or not engine:
+            return False
+        aid = claude_account_by_id(engine)["id"]
+        with self.lock:
+            old_aid = getattr(s, "account", "claude-code")
+            if aid == old_aid:
+                return False
+            if self._in_turn(s):
+                raise Busy("对话正在回复中（含后台任务），稍后再切换账号")
+            was_loaded = s.loaded_in == old_aid
+            s.account = aid
+            s.loaded_in = None
+            entry = dict(self.claude.get(s.id) or {"cwd": s.effective_cwd or HOME, "created": now()})
+            if aid != "claude-code":
+                entry["account"] = aid
+            else:
+                entry.pop("account", None)
+            self.claude[s.id] = entry
+            _atomic_write_json(CLAUDE_SESSIONS, self.claude)
+            s.dirty = True
+        old_acp = CLAUDE.by_account.get(old_aid)
+        if old_acp and not old_acp.stopped and old_acp.ready.is_set():
+            with old_acp.lock:
+                was_adopted = old_acp.adopted.pop(s.id, None) is not None
+            if was_loaded or was_adopted:
+                try:
+                    old_acp.call("session/close", {"sessionId": s.id}, timeout=10)
+                except (AcpError, OSError) as e:
+                    log("claude session/close failed", s.id, old_aid, e)
+        return True
+
+    def switch_agy_account(self, s, engine):
+        """Move an Antigravity conversation to another configured account in place (same conversation id).
+        The accounts share agy's conversation databases, so the next turn loads the same conversation into
+        the new account's agy process. The old host is closed and marked stale for this conversation so a
+        future switch back restarts the old host instead of letting its stale RAM cache overwrite SQLite."""
+        if s.source != "cli" or not engine:
+            return False
+        hit = agyaccount.find(engine)
+        if hit is None:
+            raise AcpError("Antigravity 账号 %s 未在当前机器配置" % engine)
+        aid = hit["id"]
+        old_aid = self.agy_account_of(s.id)
+        if aid == old_aid:
+            return False
+        with self.lock:
+            if self._in_turn(s):
+                raise Busy("对话正在回复中（含后台任务），稍后再切换账号")
+            prev_last_host = (self.agy.get(s.id) or {}).get("last_host")
+        old_acp = ACP.by_folder.get(AcpPool.key(self.acp_folder(s.id), old_aid))
+        was_loaded = s.loaded
+        with self.lock:
+            s.loaded_in = None
+            s.dirty = True
+        self.set_agy_account(s.id, aid)
+        if prev_last_host:
+            self.mark_agy_host_stale(s.id, prev_last_host)
+        if old_acp is not None:
+            if getattr(old_acp, "host_pid", None):
+                self.mark_agy_host_stale(s.id, old_acp.host_pid)
+            with old_acp.lock:
+                stale_set = getattr(old_acp, "stale_sessions", None)
+                if stale_set is not None:
+                    stale_set.add(s.id)
+        armed = self.leave_agy_host(s, old_acp, "account")
+        if old_acp is not None and not old_acp.stopped and old_acp.ready.is_set():
+            with old_acp.lock:
+                was_adopted = old_acp.adopted.pop(s.id, None) is not None
+            if was_loaded or was_adopted:
+                try:
+                    old_acp.call("session/close", {"sessionId": s.id}, timeout=10)
+                except (AcpError, OSError) as e:
+                    log("agy session/close failed", s.id, old_aid, e)
+        if armed and not s.archived:
+            self._tell_schedules_ended(s, armed, aid)
+        log("antigravity conversation switched account", s.id, old_aid, "->", aid)
+        return True
+
+    def _tell_schedules_ended(self, s, armed, aid):
+        """The crons it set on the old account end with that process: say so once its turn is over, and point to the
+        board's own wake-up, which no engine process holds."""
+        lines = ["- schedule %s" % args[:800] for args, _left in armed]
+        text = (RUNNER_NOTE + "这个对话换到了 %s，原账号 agy 进程里你用 schedule 设的定时任务会随那个进程重启一起停掉"
+                "（留在旧进程里会和新进程同时写这个对话）。还需要的定时请用 post(to=[你自己], at=...) 设服务端唤醒，"
+                "不要再用 schedule：\n%s" % (aid, "\n".join(lines)))
+
+        def run():
+            deadline = time.monotonic() + 1800
+            time.sleep(10)  # the turn that asked for the switch is about to start
+            while self._in_turn(s) and time.monotonic() < deadline:
+                time.sleep(5)
+            try:
+                self.send(s, text, by="runner")
+            except Exception as e:
+                log("schedule notice failed", s.id, e)
+
+        threading.Thread(target=run, daemon=True).start()
+
+    # Moving a Claude Code conversation to another machine or folder (moving.py) ------------------------------------
+
+    def export_conversation(self, s):
+        """The archive of a resting conversation (Claude Code or Antigravity), for swarmd to carry to the machine it
+        moves to, or for R2 to keep (state.py)."""
+        if isinstance(s, ClaudeSubagent) or s.source not in ("claude", "cli"):
+            raise ValueError("only a Claude Code or Antigravity conversation can be packed")
+        # A turn that is winding down still shows as at work for a while: wait for it instead of refusing, or the
+        # carry loses the whole conversation and the agent starts a new one on the other machine (2026-12-04,
+        # @assistant and @agentix-lead). The error a failed turn leaves in `pending` (a quota limit, say) stays there
+        # for the app to show and does not mean the conversation is at work: counting it made every agent whose last
+        # turn failed impossible to carry.
+        busy = lambda: self._in_turn(s) or s.working or any(  # noqa: E731
+            not isinstance(p, dict) or p.get("kind") != "error" for p in (s.pending or []))
+        deadline = time.monotonic() + EXPORT_WAIT
+        while busy() and time.monotonic() < deadline:
+            time.sleep(1)
+        if busy():
+            raise AcpError("the conversation is at work")
+        cwd = s.effective_cwd or s.cwd or HOME
+        with self.lock:
+            entry = dict(self.claude.get(s.id) or {})
+            agent = self.board.get(s.id)
+            agy_aid = (self.agy.get(s.id) or {}).get("account") or AGY_DEFAULT
+            meta = {"session_id": s.id, "cwd": os.path.realpath(cwd), "created": entry.get("created") or now(),
+                    "account": (agy_aid if s.source == "cli" else entry.get("account") or "claude-code"),
+                    "model": s.model or entry.get("model") or None,
+                    "agent": agent or None,
+                    "org": dict(self.org["sessions"].get(s.id) or {}),
+                    "notify": dict(self.notify_state["sessions"].get(s.id) or {}),
+                    "progress": self.progress.get(s.id)}
+        if s.source == "cli":
+            if not os.path.isfile(os.path.join(DIRS["cli"], "conversations", s.id + ".db")):
+                raise KeyError(s.id)
+            return moving.pack_agy(DIRS["cli"], s.id, meta)
+        path = s.db_path
+        if not os.path.exists(path):
+            raise KeyError(s.id)
+        return moving.pack(path, path[:-len(".jsonl")], dict(meta, engine="claude-code"))
+
+    def import_conversation(self, sid, blob, cwd=None, engine=None, agent=None, swarm=None, worker=False, restore=False):
+        """A conversation moved (or restored from R2) here, listed as one of ours, looking and sitting where it did.
+        `restore`: the same conversation coming back to another instance of this machine, archived or not as it was.
+        Returns its meta (with the git state it left behind)."""
+        if not valid_sid(sid):
+            raise ValueError("bad conversation id")
+        meta = moving.read_meta(blob)
+        cwd = os.path.realpath(os.path.expanduser(cwd or meta.get("cwd") or HOME))
+        with self.lock:
+            s = self.sessions.get(sid)
+            if s is not None and (self._in_turn(s) or s.working or s.pending):
+                raise AcpError("the conversation is at work here")
+        if meta.get("engine") == "antigravity":
+            # The workspace path is inside agy's database: only the same path works across machines;
+            # on same-machine restore, allow legacy paths that have since been removed (runner falls back to HOME).
+            if not restore and (cwd != meta.get("cwd") or not os.path.isdir(cwd)):
+                raise AcpError("an Antigravity conversation can only go to the same folder (%s), which is not here" % meta.get("cwd"))
+            if s is not None and (s.loaded or getattr(s, "loading", False)):
+                acp = s._host_acp()
+                self.leave_agy_host(s, acp, "import")
+                if acp is not None and not acp.stopped and acp.ready.is_set():
+                    with contextlib.suppress(AcpError, OSError):
+                        acp.call("session/close", {"sessionId": sid}, timeout=20)
+                    with acp.lock:
+                        acp.adopted.pop(sid, None)
+            moving.unpack_agy(blob, DIRS["cli"], sid)
+            # Invalidate every currently running agy host for this conversation so none can overwrite the
+            # unpacked SQLite DB with a stale in-memory trajectory cache.
+            for a in ACP.procs():
+                if getattr(a, "host_pid", None):
+                    self.mark_agy_host_stale(sid, a.host_pid)
+                with a.lock:
+                    a.adopted.pop(sid, None)
+                    stale_set = getattr(a, "stale_sessions", None)
+                    if stale_set is not None:
+                        stale_set.add(sid)
+            # The account it ran on, when this machine has it too; otherwise the default one.
+            want_acc = engine or meta.get("account")
+            self.set_agy_account(sid, want_acc if agyaccount.find(want_acc) is not None else AGY_DEFAULT)
+            with self.lock:
+                self.sessions.pop(sid, None)
+            self._adopt_imported(sid, meta, agent, swarm, worker, restore)
+            return meta
+        worktree_restore = bool(restore and _is_worktree_cwd(cwd))
+        if restore and not os.path.isdir(cwd) and not worktree_restore:
+            # Never recreate removed legacy folders (e.g. ~/Projects/...) on fresh/stand-in R2 restore.
+            # Worktree sessions keep their ~/worktrees/<agent>/<repo> path and are lazily recreated on first load.
+            cwd = HOME
+        if not worktree_restore:
+            os.makedirs(cwd, exist_ok=True)
+        aid = claude_account_by_id(engine or meta.get("account"))["id"]
+        moving.unpack(blob, claude_project_dir(cwd), sid, cwd)
+        with self.lock:
+            entry = {"cwd": cwd, "created": meta.get("created") or now()}
+            if aid != "claude-code":
+                entry["account"] = aid
+            model = meta.get("model")
+            if model and claude_split_model(model)[0] != "default":
+                entry["model"] = model
+            self.claude[sid] = entry
+            _atomic_write_json(CLAUDE_SESSIONS, self.claude)
+            old = self.sessions.pop(sid, None)
+            fresh = self.sessions[sid] = ClaudeSession(sid, cwd, account=aid, model=entry.get("model"))
+            fresh.updated = (old.updated if old else 0) or now()
+        self._adopt_imported(sid, meta, agent, swarm, worker, restore)
+        return meta
+
+    def _adopt_imported(self, sid, meta, agent, swarm, worker, restore):
+        t = now()
+        agent = agent or meta.get("agent")
+        with self.lock:
+            org = dict(meta.get("org") or {})
+            if not restore:
+                org.pop("archived", None)
+            if org or not restore:
+                mine = dict(self.org["sessions"].get(sid) or {}, **org)
+                if not restore:
+                    mine.pop("archived", None)
+                self.org["sessions"][sid] = mine
+                self.save_org()
+            notify = meta.get("notify")
+            if isinstance(notify, dict) and notify:
+                self.notify_state["sessions"][sid] = notify
+                self._save_notify_state()
+            if meta.get("progress"):
+                self.progress[sid] = meta["progress"]
+            self._register_spawned_worker_locked(sid, agent=agent, swarm=swarm, worker=worker, ts=t)
+            s = self.sessions.get(sid)
+            if s is not None:
+                s.dirty = True
+        self.mark_board(sid, agent)
+        self.wake()
+
+    def set_model(self, s, model, engine=None, lazy=False):
+        if engine and (engine == "claude" or engine.startswith("claude-")) != (s.source == "claude"):
+            # An engine of the other family belongs to a new conversation, never to this one (app-bugs#155).
+            raise ValueError("%s 不能切换到 %s：换引擎要开新对话" % (s.id, engine))
+        if s.source == "claude" and engine:
+            self.switch_claude_account(s, engine)
+        if s.source == "cli" and engine:
+            self.switch_agy_account(s, engine)
+        if s.source == "claude" and lazy and not s.loaded:
+            if model:
+                s.pending_model = model
+                s.model = model
+                self._remember_claude_model(s, model)
+            s.dirty = True
+            return
+        was_loaded = s.loaded
         if s.source == "claude":
-            name, effort = claude_split_model(model)
-            a = CLAUDE.get()
-            a.call("session/set_config_option", {"sessionId": s.id, "configId": "model", "value": name}, timeout=60)
-            if effort:
-                a.call("session/set_config_option", {"sessionId": s.id, "configId": "effort", "value": effort}, timeout=60)
+            s.pending_model = model if (not was_loaded and model) else None
+        self.ensure_loaded(s)
+        if not model:
+            return
+        if s.source == "claude":
+            if was_loaded or s.model != model:
+                self._apply_claude_model(s, model)
+            self._remember_claude_model(s, model)
         else:
             ACP.call("session/set_model", {"sessionId": s.id, "modelId": model}, timeout=60)
         s.model = model
         s.dirty = True
+        if _is_refusal_fallback_question(s.question):
+            # Switching models manually while Claude Code's refusal-fallback prompt is open settles
+            # the stale prompt immediately so the refused turn ends and cannot swallow the next send.
+            self.drop_question(s, {"decline": True})
 
     @staticmethod
     def _in_turn(s):
@@ -6027,11 +8149,18 @@ class Store:
             section = mine.get("section")
             if section and section not in self.org["sections"]:
                 self.org["sections"].append(section)
+            if not was_archived and s.archived:
+                mine["archived_at"] = now()
+            elif was_archived and not s.archived:
+                mine.pop("archived_at", None)
             self.save_org()
             s.dirty = True
             coord = self.swarm_of.get(s.id) or s.meta.get("parent")
             if coord and coord in self.sessions:
                 self.sessions[coord].dirty = True  # its row lists the pinned workers and their names
+            should_release_worktree = (
+                not was_archived and s.archived and s.source == "cli" and _is_worktree_cwd(s.effective_cwd)
+            )
             if not was_archived and s.archived:
                 self._pending_notify.pop(s.id, None)
                 st = self.notify_state["sessions"].get(s.id)
@@ -6048,18 +8177,18 @@ class Store:
                         st["cleared_at"] = max(cleared_at, alert_at, t)
                         self._save_notify_state()
                         badge = self._unread_count_locked()
-                        targets = [(did, dict(dev)) for did, dev in self.notify_state["devices"].items()]
-                        if targets:
-                            extra = self._recent_cleared_ids_locked([s.id], t)
-                            dispatches.append({
-                                "kind": "clear",
-                                "devices": targets,
-                                "session_id": s.id,
-                                "badge": badge,
-                                "extra_session_ids": extra or None,
-                            })
+                        extra = self._recent_cleared_ids_locked([s.id], t)
+                        dispatches.append({
+                            "kind": "clear",
+                            "session_id": s.id,
+                            "badge": badge,
+                            "extra_session_ids": extra or None,
+                        })
             self._emit_list_locked()
         self._dispatch_apns(dispatches)
+        if should_release_worktree:
+            k = self.acp_key(s.id)
+            threading.Thread(target=ACP.stop_if_idle, args=(k,), daemon=True).start()
         return deferred
 
     def set_sections(self, names):
@@ -6087,6 +8216,48 @@ class Store:
     def save_org(self):
         self.org["sessions"] = {k: v for k, v in self.org["sessions"].items() if v}
         _atomic_write_json(ORGANIZE, self.org, ensure_ascii=False, indent=1)
+        r2state.save_org(self.org_blob())
+
+    def org_blob(self):
+        with self.lock:
+            return json.dumps(self.org, ensure_ascii=False, sort_keys=True).encode()
+
+    def restore_org(self, org):
+        """R2's organization, kept apart from the conversations, replaces what their archives brought back."""
+        if not isinstance(org, dict) or not isinstance(org.get("sessions"), dict):
+            return
+        with self.lock:
+            self.org = dict(org, sections=list(org.get("sections") or []))
+            _atomic_write_json(ORGANIZE, self.org, ensure_ascii=False, indent=1)
+            for s in self.sessions.values():
+                s.dirty = True
+            self.list_sent = None
+            self._emit_list_locked()
+
+    def archive_known(self, sids):
+        """swarmd's archived conversations of this machine, on every connect: one a disk brought back unarchived (a
+        conversation retired by a move, an archived agent's) is archived again, all in one write."""
+        changed = 0
+        with self.lock:
+            for sid in sids or []:
+                s = self.sessions.get(sid)
+                if s is None or s.archived or self._in_turn(s):
+                    continue
+                mine = self.org["sessions"].setdefault(sid, {})
+                mine["archived"] = True
+                if s.meta.get("pinned"):
+                    mine["pinned"] = False
+                else:
+                    mine.pop("pinned", None)
+                self.archive_pending.discard(sid)
+                s.dirty = True
+                changed += 1
+            if changed:
+                self.save_org()
+                self._emit_list_locked()
+        if changed:
+            log("archived again what swarmd has archived:", changed)
+        return changed
 
     # swarms --------------------------------------------------------------------------------
 
@@ -6095,9 +8266,28 @@ class Store:
         time it was pinned). Kept here, not per device, so the iPhone, iPad and Mac show the same."""
         sw = self.swarms.get(coord) or {}
         out = []
+        seen = set()
         for name, m in (sw.get("members") or {}).items():
             conv = m.get("conversation_id")
-            if not conv or m.get("phase") == "KILLED":
+            if not conv or m.get("archived"):
+                continue
+            seen.add(conv)
+            s = self.sessions.get(conv)
+            if s and s.archived:
+                continue
+            # The pin is kept by the worker's machine; a worker on another machine has none here, and swarmd's
+            # members carry it instead (`pinned`, the time it was pinned).
+            mine = self.org["sessions"].get(conv) or {}
+            pin = mine["pinned"] if "pinned" in mine else m.get("pinned")
+            if not pin:
+                continue
+            at = 0.0 if isinstance(pin, bool) else float(pin)
+            st = self.notify_state["sessions"].get(conv) or {}
+            out.append((at, {"id": conv, "name": (s.title if s else None) or m.get("title") or name or "worker",
+                             "unread_at": float(st.get("unread_at") or 0.0), "read_at": float(st.get("read_at") or 0.0),
+                             "asking": bool(s and s.question)}))
+        for conv, w in list(self.spawned_workers.items()):
+            if w.get("swarm") != coord or conv in seen:
                 continue
             s = self.sessions.get(conv)
             if s and s.archived:
@@ -6107,14 +8297,16 @@ class Store:
                 continue
             at = 0.0 if isinstance(pin, bool) else float(pin)
             st = self.notify_state["sessions"].get(conv) or {}
-            out.append((at, {"id": conv, "name": (s.title if s else None) or name or "worker",
+            out.append((at, {"id": conv, "name": (s.title if s else None) or w.get("title") or w.get("name") or "worker",
                              "unread_at": float(st.get("unread_at") or 0.0), "read_at": float(st.get("read_at") or 0.0),
                              "asking": bool(s and s.question)}))
         out.sort(key=lambda x: x[0])
         return [row for _, row in out]
 
     def members_of(self, coord):
-        return bool((self.swarms.get(coord) or {}).get("members")) or bool(self.children.get(coord))
+        return (bool((self.swarms.get(coord) or {}).get("members"))
+                or bool(self.children.get(coord))
+                or any(w.get("swarm") == coord for w in self.spawned_workers.values()))
 
     def member_model(self, sid):
         coord = self.swarm_of.get(sid)
@@ -6134,52 +8326,35 @@ class Store:
         rows = [(m.get("conversation_id"), m) for m in (sw.get("members") or {}).values()]
         total = busy = 0
         for conv, m in rows:
-            if m.get("killed") or m.get("phase") == "KILLED":
+            if m.get("archived"):
                 continue
             total += 1
             s = self.sessions.get(conv)
-            if s and s.question:
-                busy += 1
-            elif m.get("phase") in (None, "RUNNING") and s and s.busy:
+            if s and (s.question or s.busy):
                 busy += 1
         return total, busy
 
-    def _assign_auto_colors(self, rows):
-        """Give each member without one a metro color once and keep it (organize.json, `auto_color`),
-        so every device and every launch draws it the same. A new member starts from its name's
-        color and takes the first one no live member of its swarm already has."""
-        with self.lock:
-            live = lambda m: not (m.get("killed") or m.get("phase") == "KILLED" or m.get("phase") not in (None, "RUNNING"))
-            orgs = self.org["sessions"]
-            taken = {c for _, conv, m in rows if conv and live(m)
-                     for c in [(orgs.get(conv) or {}).get("color") or (orgs.get(conv) or {}).get("auto_color")] if c}
-            changed = False
-            for name, conv, m in rows:
-                if not conv or (orgs.get(conv) or {}).get("auto_color"):
-                    continue
-                h = 7
-                for ch in name:
-                    h = (h * 31 + ord(ch)) & 0xFFFFFFFF
-                first = h % len(METRO_COLORS)
-                pick = METRO_COLORS[first]
-                if live(m):
-                    pick = next((METRO_COLORS[(first + i) % len(METRO_COLORS)] for i in range(len(METRO_COLORS))
-                                 if METRO_COLORS[(first + i) % len(METRO_COLORS)] not in taken), pick)
-                    taken.add(pick)
-                orgs.setdefault(conv, {})["auto_color"] = pick
-                changed = True
-            if changed:
-                self.save_org()
-
     def swarm_detail(self, coord, board_limit=None):
+        def _seen_at(s):
+            # A worker whose transcript was not read since the runner started has updated 0: the Overview
+            # then showed no time and its Agents list fell back to spawn order. Its file's mtime is when it
+            # last wrote (as the chat list does for archived rows).
+            if not s:
+                return 0
+            if s.updated:
+                return s.updated
+            try:
+                return os.stat(s.db_path).st_mtime
+            except (OSError, TypeError):
+                return 0
+
         sw = self.swarms.get(coord) or {}
         rows = [(name, m.get("conversation_id"), m) for name, m in (sw.get("members") or {}).items()]
         known = {conv for _, conv, _ in rows}
         taken = {name for name, _, _ in rows}
         full_board = sw.get("board") or []
-        mt_board = (sw.get("mtimes") or (None, None))[1]
-        cached_last = sw.get("last_posts") if sw.get("board_snaps_ver") == (mt_board, id(full_board), len(full_board)) else None
-        self._assign_auto_colors(rows)
+        board_ver = sw.get("board_ver")
+        cached_last = sw.get("last_posts") if sw.get("board_snaps_ver") == (board_ver, id(full_board), len(full_board)) else None
         members, sub_members = [], []
         # Subagents: what an agent started inside one tool call (agy's invoke_subagent, Claude Code's
         # Agent). They belong to that agent, not to the board: listed with `kind` "subagent" and their
@@ -6218,10 +8393,8 @@ class Store:
                             "model": cs.model if cs else None, "updated": cs.updated if cs else (since or 0)})
         for name, conv, m in rows:
             s = self.sessions.get(conv)
-            if m.get("killed") or m.get("phase") == "KILLED":
+            if m.get("archived"):
                 state = "killed"
-            elif m.get("phase") not in (None, "RUNNING"):
-                state = "stopped"
             else:
                 state = "working" if s and s.busy else "waiting"
             if s and s.question:
@@ -6252,9 +8425,9 @@ class Store:
                             "display_name": m.get("display_name"), "brief_title": m.get("brief_title"),
                             # A worker started by another worker: who it sits under (none means the coordinator).
                             "parent": m.get("under"),
-                            "shape": mine.get("shape"), "face": mine.get("face"), "color": mine.get("color"), "auto_color": mine.get("auto_color"),
+                            "shape": mine.get("shape"), "face": mine.get("face"), "color": mine.get("color"),
                             "model": member_model, "last_post": last_post, "activity": activity, "recent": recent,
-                            "updated": s.updated if s else 0})
+                            "updated": _seen_at(s)})
         members += sub_members
         if board_limit is not None:
             board_has_older = len(full_board) > board_limit
@@ -6268,7 +8441,6 @@ class Store:
             "members": members,
             "board": board_slice,
             "board_has_older": board_has_older,
-            "plan": sw.get("plan"),
             "progress": self.progress.get(coord),
             "channels": sw.get("channels") or [{"name": "main", "topic": "", "archived": False, "createdBy": ""}],
             "frames": sw.get("frames") or [],
@@ -6279,27 +8451,27 @@ class Store:
         return out
 
     def emit_swarms(self, quiet=False):
-        """Emit incremental swarm updates for v=2 SSE and (only when subscribed) full swarm events for v=1."""
-        has_v1 = EVENTS.has_v1()
-        # Claude chats while their subagents work, and once more after they all left (the app drops them).
-        claude = [sid for sid, s in self.sessions.items() if isinstance(s, ClaudeSession) and s.has_subagents
+        """Emit incremental swarm updates over SSE."""
+        # Standalone chats (not workers of a swarm) while their subagents work, and once more after
+        # they all left (the app drops them). A worker's subagents are already emitted under its swarm.
+        claude = [sid for sid, s in self.sessions.items() if sid not in self.swarm_of
+                  and isinstance(s, ClaudeSession) and s.has_subagents
                   and (s._running_agents() or s._watched_background() or self.swarm_member_snaps.get(sid))]
-        for coord in dict.fromkeys(list(self.swarms) + list(self.children) + claude):
+        child_roots = [sid for sid in self.children if sid not in self.swarm_of]
+        for coord in dict.fromkeys(list(self.swarms) + child_roots + claude):
             sw = self.swarms.get(coord)
             d = self.swarm_detail(coord)
             board = d["board"]
             members_payload = {"id": coord, "title": d["title"], "members": d["members"]}
             members_key = json.dumps(members_payload, ensure_ascii=False, sort_keys=True)
             meta_payload = {
-                "plan": d["plan"],
                 "channels": d["channels"],
                 "frames": d["frames"],
                 "attention": d["attention"],
             }
             meta_key = json.dumps(meta_payload, ensure_ascii=False, sort_keys=True)
             if sw is not None:
-                mt_board = (sw.get("mtimes") or (None, None))[1]
-                ver = (mt_board, id(board), len(board))
+                ver = (sw.get("board_ver"), id(board), len(board))
                 if sw.get("board_snaps_ver") == ver and sw.get("board_snaps") is not None:
                     board_snaps = sw["board_snaps"]
                 else:
@@ -6348,28 +8520,20 @@ class Store:
                 EVENTS.emit("swarm", swarm=d)
             else:
                 if members_changed:
-                    EVENTS.emit("swarm_members", versions=(2,), id=coord, title=d["title"], members=d["members"])
-                    # A big swarm's whole member list is ~70 KB and changes on every member's step:
-                    # v=3 clients get only the members that changed plus the order of names.
-                    EVENTS.emit("swarm_members_delta", versions=(3,), id=coord, title=d["title"],
+                    # Only changed members plus the ordered list of names.
+                    EVENTS.emit("swarm_members_delta", id=coord, title=d["title"],
                                 members=[m for m in d["members"] if prev_snaps.get(m.get("name")) != snaps[m.get("name")]],
                                 names=[m.get("name") for m in d["members"]])
                 if board_mode in ("init", "append") and board_delta:
-                    EVENTS.emit("swarm_board", versions=(2,), id=coord, append=board_delta)
+                    EVENTS.emit("swarm_board", id=coord, append=board_delta)
                 if meta_changed:
                     EVENTS.emit(
                         "swarm_meta",
-                        versions=(2,),
                         id=coord,
-                        plan=d["plan"],
                         channels=d["channels"],
                         frames=d["frames"],
                         attention=d["attention"],
                     )
-                if has_v1:
-                    EVENTS.emit("swarm", versions=(1,), swarm=d)
-                else:
-                    EVENTS.note_v1_skipped()
 
     # artifacts & controlled brain files ----------------------------------------------------
 
@@ -6426,11 +8590,41 @@ class Store:
             cleaned.append(seg)
         return cleaned
 
+    def artifact_key_for(self, sid):
+        if not valid_sid(sid):
+            raise KeyError(sid)
+        with self.lock:
+            name = next((n for n, v in self.board_names.items() if v == sid), None)
+        return name if name and valid_sid(name) else sid
+
+    def artifacts_dir_for(self, sid):
+        """sid's own artifacts folder: ~/artifacts/<board id>, else ~/artifacts/<conversation id>."""
+        return os.path.join(ARTIFACTS, self.artifact_key_for(sid))
+
+    def _artifact_file(self, sid, segs):
+        """A file of sid's artifacts folder: no hidden segment anywhere, allowed extension."""
+        if any(seg.startswith(".") for seg in segs):
+            return None
+        root = self.artifacts_dir_for(sid)
+        safe = within_dir(root, os.path.join(root, *segs))
+        if safe and os.path.isfile(safe) and os.path.splitext(safe)[1].lower() in BRAIN_ALLOWED_EXT:
+            return safe
+        return None
+
     def resolve_brain_file(self, sid, rel_parts):
-        """Resolve a controlled file under brain/<sid>/ with strict realpath & extension checks."""
-        source, brain_dir = self._brain_dir_for(sid)
+        """Resolve a controlled file of sid's artifacts folder, else under brain/<sid>/, with strict
+        realpath & extension checks."""
         segs = self._validate_rel_parts(rel_parts)
         rel_str = "/".join(segs)
+        own = self._artifact_file(sid, segs)
+        if own:
+            st = os.stat(own)
+            if st.st_size > BRAIN_MAX_BYTES:
+                raise BodyTooLarge("file exceeds 16 MB limit")
+            with self.lock:
+                s = self.sessions.get(sid)
+            return (s.source if s is not None else None), own, st, BRAIN_ALLOWED_EXT[os.path.splitext(own)[1].lower()], rel_str
+        source, brain_dir = self._brain_dir_for(sid)
         target = os.path.join(brain_dir, *segs)
         safe = within_dir(brain_dir, target)
         if not safe:
@@ -6454,11 +8648,11 @@ class Store:
         except OSError:
             raise KeyError(rel_str)
         if st.st_size > BRAIN_MAX_BYTES:
-            raise BodyTooLarge("file exceeds 8 MB limit")
+            raise BodyTooLarge("file exceeds 16 MB limit")
         return source, safe, st, content_type, rel_str
 
     def _tool_artifacts_for(self, sid, source):
-        """Collect latest ArtifactMetadata per relPath from DB items or transcript.jsonl."""
+        """Collect latest ArtifactMetadata per relPath from DB items."""
         out = {}
         with self.lock:
             s = self.sessions.get(sid)
@@ -6469,91 +8663,66 @@ class Store:
             art = (it.get("tool") or {}).get("artifact")
             if isinstance(art, dict) and art.get("relPath"):
                 out[art["relPath"]] = art
-        if out:
-            return out
-        # Fallback: inspect .system_generated/logs/transcript.jsonl when DB has no artifact tool items
-        tpath = os.path.join(DIRS[source], "brain", sid, ".system_generated", "logs", "transcript.jsonl")
-        stamp = _file_stamp(tpath)
-        if stamp is None:
-            self._transcript_art_cache.pop(tpath, None)
-            return out
-        cached = self._transcript_art_cache.get(tpath)
-        if cached and cached[0] == stamp:
-            return dict(cached[1])
-        parsed = {}
-        try:
-            with open(tpath, "r", encoding="utf-8", errors="replace") as f:
-                for line in f:
-                    if "ArtifactMetadata" not in line:
-                        continue
-                    try:
-                        obj = json.loads(line)
-                    except ValueError:
-                        continue
-                    for tc in obj.get("tool_calls") or []:
-                        if not isinstance(tc, dict):
-                            continue
-                        tname = str(tc.get("name") or "").split("/")[-1]
-                        if tname not in ("write_file", "edit_file"):
-                            continue
-                        args = tc.get("args") or {}
-                        if isinstance(args, str):
-                            try:
-                                args = json.loads(args)
-                            except ValueError:
-                                args = {}
-                        if not isinstance(args, dict) or "ArtifactMetadata" not in args:
-                            continue
-                        am = _parse_artifact_metadata(args.get("ArtifactMetadata"))
-                        rel = _extract_brain_rel(args.get("Path") or args.get("path"), sid=sid)
-                        if am is not None and rel:
-                            parsed[rel] = {
-                                "name": os.path.basename(rel),
-                                "relPath": rel,
-                                "kind": _artifact_kind(rel),
-                                "summary": am.get("summary") or "",
-                                "userFacing": bool(am.get("userFacing", True)),
-                                "requestFeedback": bool(am.get("requestFeedback", False)),
-                                "url": "/v1/sessions/%s/brain/%s" % (quote(sid, safe=""), quote(rel, safe="/")),
-                            }
-        except OSError:
-            pass
-        self._transcript_art_cache[tpath] = (stamp, parsed)
-        return dict(parsed)
+        return out
+
+    def _own_artifacts(self, sid):
+        """rel -> realpath of the files in sid's artifacts folder, subfolders included."""
+        root = self.artifacts_dir_for(sid)
+        out = {}
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+            for name in sorted(filenames):
+                if (name.startswith(".") or name.endswith(".metadata.json")
+                        or os.path.splitext(name)[1].lower() not in BRAIN_ALLOWED_EXT):
+                    continue
+                safe = within_dir(root, os.path.join(dirpath, name))
+                if safe and os.path.isfile(safe):
+                    out[os.path.relpath(os.path.join(dirpath, name), root).replace(os.sep, "/")] = safe
+                if len(out) >= ARTIFACTS_MAX_FILES:
+                    return out
+        return out
 
     def scan_session_artifacts(self, sid, source=None):
-        """Scan brain/<sid>/ for user artifacts, companion *.metadata.json, tool metadata & approvals."""
+        """Scan sid's artifacts folder and brain/<sid>/ for user artifacts, companion *.metadata.json,
+        tool metadata & approvals. A name in both is the artifacts folder's."""
         if not valid_sid(sid):
             return []
+        own = self._own_artifacts(sid)
+        brain_dir = None
         if source is None:
             try:
                 source, brain_dir = self._brain_dir_for(sid)
             except KeyError:
-                return []
-        else:
+                pass
+        elif source in DIRS:
             brain_dir = os.path.join(DIRS[source], "brain", sid)
-        if not os.path.isdir(brain_dir):
+        if not own and not (brain_dir and os.path.isdir(brain_dir)):
+            with self.lock:
+                if self.artifacts_by_session.get(sid):
+                    self.artifacts_by_session[sid] = []
             return []
-        tool_meta = self._tool_artifacts_for(sid, source)
+        tool_meta = self._tool_artifacts_for(sid, source) if brain_dir else {}
         candidates = {}  # rel -> full_path
-        try:
-            for entry in os.scandir(brain_dir):
-                name = entry.name
-                if name.startswith(".") or name == "scratch" or name.endswith(".metadata.json"):
-                    continue
-                try:
-                    if not entry.is_file(follow_symlinks=True):
+        if brain_dir and os.path.isdir(brain_dir):
+            try:
+                for entry in os.scandir(brain_dir):
+                    name = entry.name
+                    if name.startswith(".") or name == "scratch" or name.endswith(".metadata.json"):
                         continue
-                except OSError:
-                    continue
-                ext = os.path.splitext(name)[1].lower()
-                if ext not in BRAIN_ALLOWED_EXT:
-                    continue
-                safe = within_dir(brain_dir, entry.path)
-                if safe:
-                    candidates[name] = safe
-        except OSError:
-            return []
+                    try:
+                        if not entry.is_file(follow_symlinks=True):
+                            continue
+                    except OSError:
+                        continue
+                    ext = os.path.splitext(name)[1].lower()
+                    if ext not in BRAIN_ALLOWED_EXT:
+                        continue
+                    safe = within_dir(brain_dir, entry.path)
+                    if safe:
+                        candidates[name] = safe
+            except OSError:
+                pass
+        candidates.update(own)
         for rel in tool_meta:
             if rel in candidates:
                 continue
@@ -6658,7 +8827,11 @@ class Store:
             self.artifacts_sent[sid] = snap
             if quiet or (prev is None and not arts):
                 continue
-            EVENTS.emit("artifacts", versions=(2,), session=sid, artifacts=arts)
+            EVENTS.emit("artifacts", session=sid, artifacts=arts)
+            try:
+                r2state.sync_artifacts(self.artifact_key_for(sid))
+            except Exception:
+                pass
 
     def artifact_detail(self, sid, rel_parts):
         source, safe, st, content_type, rel_str = self.resolve_brain_file(sid, rel_parts)
@@ -6751,100 +8924,7 @@ class Store:
             out["item"] = sent_item
         return out
 
-    # swarm metadata (plan.json / view.json / channels / frames / attention) ----------------
-
-    @staticmethod
-    def _read_json_capped(path, max_bytes=SWARM_META_MAX_BYTES):
-        try:
-            st = os.stat(path)
-            if not os.path.isfile(path) or st.st_size > max_bytes:
-                return None, False
-            with open(path, "r", encoding="utf-8") as f:
-                doc = json.load(f)
-            return (doc, True) if isinstance(doc, dict) else (None, False)
-        except (OSError, ValueError):
-            return None, False
-
-    @staticmethod
-    def _normalize_plan(plan_doc, view_doc):
-        if isinstance(plan_doc, dict):
-            raw_goal = plan_doc.get("goal")
-            goal = None
-            if isinstance(raw_goal, dict) and (raw_goal.get("title") or raw_goal.get("line")):
-                goal = {
-                    "title": str(raw_goal.get("title") or "")[:120],
-                    "line": str(raw_goal.get("line") or "")[:200],
-                }
-            tasks = {}
-            if isinstance(plan_doc.get("tasks"), dict):
-                for k, v in plan_doc["tasks"].items():
-                    if isinstance(k, str) and isinstance(v, str) and v.strip():
-                        tasks[k] = v.strip()[:200]
-            threads = []
-            for i, t in enumerate(plan_doc.get("threads") or []):
-                if not isinstance(t, dict) or not t.get("title"):
-                    continue
-                t_tasks = [str(x) for x in (t.get("tasks") or t.get("workstreams") or []) if isinstance(x, str)]
-                entry = {
-                    "id": str(t.get("id") or ("t-%d" % i))[:64],
-                    "title": str(t.get("title") or "")[:100],
-                    "goal": str(t.get("goal") or "")[:200],
-                    "tasks": t_tasks,
-                }
-                if isinstance(t.get("state"), str) and t["state"].strip():
-                    entry["state"] = t["state"].strip()[:32]
-                threads.append(entry)
-            if goal or tasks or threads:
-                return {"source": "plan", "goal": goal, "tasks": tasks, "threads": threads[:24]}
-
-        if isinstance(view_doc, dict):
-            raw_goal = view_doc.get("goal")
-            goal = None
-            if isinstance(raw_goal, dict) and (raw_goal.get("title") or raw_goal.get("line")):
-                goal = {
-                    "title": str(raw_goal.get("title") or "")[:120],
-                    "line": str(raw_goal.get("line") or "")[:200],
-                }
-            elif isinstance(view_doc.get("headline"), str) and view_doc["headline"].strip():
-                goal = {"title": view_doc["headline"].strip()[:120], "line": ""}
-            tasks = {}
-            ws_owners = {}
-            for w in view_doc.get("workstreams") or []:
-                if not isinstance(w, dict) or not w.get("title"):
-                    continue
-                wid = str(w.get("id") or "")
-                owners = [str(o) for o in (w.get("owners") or []) if isinstance(o, str)]
-                if wid:
-                    ws_owners[wid] = owners
-                for o in owners:
-                    tasks.setdefault(o, str(w["title"])[:200])
-                if not owners and wid:
-                    tasks.setdefault(wid, str(w["title"])[:200])
-            threads = []
-            for i, t in enumerate(view_doc.get("threads") or []):
-                if not isinstance(t, dict) or not t.get("title"):
-                    continue
-                raw_refs = [str(x) for x in (t.get("tasks") or t.get("workstreams") or []) if isinstance(x, str)]
-                expanded = []
-                for ref in raw_refs:
-                    if ref in ws_owners and ws_owners[ref]:
-                        for o in ws_owners[ref]:
-                            if o not in expanded:
-                                expanded.append(o)
-                    elif ref not in expanded:
-                        expanded.append(ref)
-                entry = {
-                    "id": str(t.get("id") or ("t-%d" % i))[:64],
-                    "title": str(t.get("title") or "")[:100],
-                    "goal": str(t.get("goal") or "")[:200],
-                    "tasks": expanded,
-                }
-                if isinstance(t.get("state"), str) and t["state"]:
-                    entry["state"] = t["state"][:32]
-                threads.append(entry)
-            if goal or tasks or threads:
-                return {"source": "view", "goal": goal, "tasks": tasks, "threads": threads[:24]}
-        return None
+    # swarm metadata (channels / frames / attention) ----------------
 
     @staticmethod
     def _channel_registry(board):
@@ -6879,46 +8959,31 @@ class Store:
             return True
         return bool(ROLE_WORKER_RE.match(str(agent or "")))
 
-    def _extract_frames(self, coord, source, raw_members, board, view_doc):
+    def _extract_frames(self, coord, source, raw_members, board):
         brain_root = os.path.join(DIRS[source], "brain")
         raw_list = []
-        # 1) Compatibility: view.json reel.frames takes precedence if non-empty
-        if isinstance(view_doc, dict):
-            reel = view_doc.get("reel")
-            if isinstance(reel, dict) and isinstance(reel.get("frames"), list) and reel["frames"]:
-                for f in reel["frames"]:
-                    if not isinstance(f, dict) or not isinstance(f.get("path"), str):
-                        continue
-                    raw_list.append({
-                        "path": f["path"].strip(),
-                        "seq": int(f.get("seq") or 0),
-                        "agent": str(f.get("agent") or ""),
-                        "caption": str(f.get("caption") or "").strip()[:120],
-                        "time": str(f.get("time") or ""),
-                    })
-        # 2) Official swarm_pane: Screenshot: <abs_path> | <caption> in worker posts
-        if not raw_list:
-            dedup = collections.OrderedDict()
-            for m in board:
-                if not isinstance(m, dict) or isinstance(m.get("control"), dict):
-                    continue
-                agent = str(m.get("agent") or "")
-                who = (raw_members or {}).get(agent)
-                if not who or agent == "coordinator" or self.board_names.get(agent) == coord or str(who.get("role") or "").lower() == "coordinator" or self._is_role_worker(agent, who):
-                    continue
-                text = str(m.get("text") or "")
-                for match in SHOT_RE.finditer(text):
-                    p = match.group(1).strip()
-                    cap = str(match.group(2) or "").strip()[:120]
-                    dedup.pop(p, None)
-                    dedup[p] = {
-                        "path": p,
-                        "seq": int(m.get("seq") or 0),
-                        "agent": agent,
-                        "caption": cap,
-                        "time": str(m.get("time") or ""),
-                    }
-            raw_list = list(dedup.values())[-MAX_POSTED_FRAMES:]
+        # Screenshot: <abs_path> | <caption> in worker posts
+        dedup = collections.OrderedDict()
+        for m in board:
+            if not isinstance(m, dict) or isinstance(m.get("control"), dict):
+                continue
+            agent = str(m.get("agent") or "")
+            who = (raw_members or {}).get(agent)
+            if not who or agent == "coordinator" or self.board_names.get(agent) == coord or str(who.get("role") or "").lower() == "coordinator" or self._is_role_worker(agent, who):
+                continue
+            text = str(m.get("text") or "")
+            for match in SHOT_RE.finditer(text):
+                p = match.group(1).strip()
+                cap = str(match.group(2) or "").strip()[:120]
+                dedup.pop(p, None)
+                dedup[p] = {
+                    "path": p,
+                    "seq": int(m.get("seq") or 0),
+                    "agent": agent,
+                    "caption": cap,
+                    "time": str(m.get("time") or ""),
+                }
+        raw_list = list(dedup.values())[-MAX_POSTED_FRAMES:]
 
         frames = []
         frame_paths = {}
@@ -7069,198 +9134,21 @@ class Store:
                         })
                         seen.add((kind, name))
 
-        # 3) Explicit failure / quota reported on raw member record
-        for name, m in raw_members.items():
-            if not isinstance(m, dict) or m.get("killed") or m.get("phase") == "KILLED":
-                continue
-            err_msg = str(m.get("error") or m.get("failure") or "").strip()
-            if not err_msg:
-                continue
-            is_quota = bool(QUOTA_RE.search(err_msg))
-            kind = "quota" if is_quota else "error"
-            if (kind, name) not in seen:
-                alerts.append({
-                    "id": "%s-%s" % (kind, name),
-                    "kind": kind,
-                    "severity": "high",
-                    "title": ("@%s hit quota limit" if is_quota else "@%s hit an error") % name,
-                    "detail": err_msg[:160],
-                    "agent": name,
-                    "seq": head_seq,
-                })
-                seen.add((kind, name))
-
         sev_order = {"high": 0, "medium": 1, "low": 2}
         alerts.sort(key=lambda a: (sev_order.get(a.get("severity"), 2), a.get("id") or ""))
         return alerts
 
     def scan(self):
-        """Read swarm boards/plans/views and session artifacts Antigravity keeps in brain/."""
-        for source, root in list(DIRS.items()) + [("cli", GROUPS)]:
+        """Refresh session artifacts Antigravity keeps in brain/."""
+        for source, root in DIRS.items():
             brain = os.path.join(root, "brain")
             try:
                 convs = os.listdir(brain)
             except OSError:
                 continue
             for conv in convs:
-                if not valid_sid(conv):
-                    continue
-                d = os.path.join(brain, conv, ".system_generated", "swarm")
-                members_file = os.path.join(d, "members.json")
-                board_file = os.path.join(d, "board.jsonl")
-                plan_file = os.path.join(d, "plan.json")
-                view_file = os.path.join(d, "view.json")
-                mt_members = _file_stamp(members_file)
-                if mt_members is not None:
-                    mt_board = _file_stamp(board_file)
-                    mt_plan = _file_stamp(plan_file)
-                    mt_view = _file_stamp(view_file)
-                    with self.lock:
-                        sw = self.swarms.setdefault(conv, {
-                            "source": source,
-                            "members": {}, "raw_members": {}, "board": [], "board_snaps": [], "board_snaps_ver": None,
-                            "last_posts": {}, "mtimes": (None, None), "meta_mtimes": (None, None, None),
-                            "title": None, "coordinator_model": None,
-                            "plan_doc": None, "view_doc": None, "plan": None,
-                            "channels": [{"name": "main", "topic": "", "archived": False, "createdBy": ""}],
-                            "frames": [], "frame_paths": {},
-                        })
-                        sw["source"] = source
-                        old_mt_members, old_mt_board = sw["mtimes"]
-                        old_mt_plan, old_mt_view, old_mt_nav_view = sw.get("meta_mtimes") or (None, None, None)
-                        need_members = mt_members != old_mt_members
-                        need_board = mt_board != old_mt_board
-                        need_plan = mt_plan != old_mt_plan
-                        need_view = mt_view != old_mt_view
-                        # Check narrator fallback view.json if primary view.json absent
-                        nav_view_file = None
-                        mt_nav_view = None
-                        if mt_view is None:
-                            for mname, mobj in (sw.get("raw_members") or {}).items():
-                                if isinstance(mobj, dict) and (str(mobj.get("role") or "").lower() == "narrator" or mname.startswith("narrator")):
-                                    ncid = mobj.get("conversation_id")
-                                    if valid_sid(ncid):
-                                        cand = os.path.join(brain, ncid, "swarm_view", "view.json")
-                                        st_cand = _file_stamp(cand)
-                                        if st_cand is not None:
-                                            nav_view_file = cand
-                                            mt_nav_view = st_cand
-                                            break
-                        if mt_nav_view != old_mt_nav_view:
-                            need_view = True
-                    if need_members or need_board or need_plan or need_view:
-                        doc = None
-                        board = None
-                        board_snaps = None
-                        last_posts = None
-                        plan_doc = None
-                        plan_ok = False
-                        view_doc = None
-                        view_ok = False
-                        try:
-                            if need_members:
-                                with open(members_file, encoding="utf-8") as f:
-                                    doc = json.load(f)
-                            if need_board:
-                                board = []
-                                if mt_board is not None:
-                                    with open(board_file, encoding="utf-8") as f:
-                                        for line in f:
-                                            try:
-                                                entry = json.loads(line)
-                                                if isinstance(entry, dict):
-                                                    if not entry.get("channel"):
-                                                        entry["channel"] = "main"
-                                                    board.append(entry)
-                                            except ValueError:
-                                                pass
-                                board_snaps = [json.dumps(p, ensure_ascii=False, sort_keys=True) for p in board]
-                                last_posts = {}
-                                for p in board:
-                                    if isinstance(p, dict) and p.get("agent") and not isinstance(p.get("control"), dict):
-                                        last_posts[p["agent"]] = dict(p, text=clip(str(p.get("text") or ""), MEMBER_POST_PREVIEW_MAX))
-                            if need_plan:
-                                if mt_plan is None:
-                                    plan_doc, plan_ok = None, True
-                                else:
-                                    plan_doc, plan_ok = self._read_json_capped(plan_file)
-                            if need_view:
-                                active_vf = view_file if mt_view is not None else nav_view_file
-                                if active_vf is None:
-                                    view_doc, view_ok = None, True
-                                else:
-                                    view_doc, view_ok = self._read_json_capped(active_vf)
-                        except (OSError, ValueError):
-                            pass
-                        else:
-                            with self.lock:
-                                sw["mtimes"] = (mt_members, mt_board)
-                                sw["meta_mtimes"] = (mt_plan, mt_view, mt_nav_view)
-                                if need_members and isinstance(doc, dict):
-                                    old_title = sw["title"]
-                                    old_members = sw["members"]
-                                    old_coord_model = sw.get("coordinator_model")
-                                    old_models_by_cid = {
-                                        m.get("conversation_id"): resolve_model_id(_member_raw_model(m))
-                                        for m in old_members.values() if m.get("conversation_id")
-                                    }
-                                    old_cids = set(old_models_by_cid)
-                                    raw_members = doc.get("members") or {}
-                                    new_title = doc.get("title") or old_title
-                                    new_coord_model = _member_raw_model(raw_members.get("coordinator"))
-                                    new_members = {k: v for k, v in raw_members.items() if k != "coordinator"}
-                                    new_models_by_cid = {
-                                        m.get("conversation_id"): resolve_model_id(_member_raw_model(m))
-                                        for m in new_members.values() if m.get("conversation_id")
-                                    }
-                                    new_cids = set(new_models_by_cid)
-                                    sw["title"] = new_title
-                                    sw["coordinator_model"] = new_coord_model
-                                    sw["members"] = new_members
-                                    sw["raw_members"] = raw_members
-                                    for cid in new_cids:
-                                        self.swarm_of[cid] = conv
-                                    for cid in old_cids - new_cids:
-                                        if self.swarm_of.get(cid) == conv:
-                                            self.swarm_of.pop(cid, None)
-                                    if new_coord_model != old_coord_model:
-                                        cs = self.sessions.get(conv)
-                                        if cs is not None:
-                                            old_cm = resolve_model_id(old_coord_model, cs.models)
-                                            new_cm = resolve_model_id(new_coord_model, cs.models)
-                                            if new_cm and old_cm and cs.model == old_cm:
-                                                cs.model = new_cm
-                                            cs.dirty = True
-                                    for cid, new_m in new_models_by_cid.items():
-                                        old_m = old_models_by_cid.get(cid)
-                                        if new_m and old_m and new_m != old_m:
-                                            ws = self.sessions.get(cid)
-                                            if ws is not None and ws.model == old_m:
-                                                ws.model = new_m
-                                    if new_title != old_title or new_members != old_members or new_coord_model != old_coord_model:
-                                        for sid in ({conv} | old_cids | new_cids):
-                                            s = self.sessions.get(sid)
-                                            if s is not None:
-                                                s.dirty = True
-                                if need_board and board is not None:
-                                    sw["board"] = board
-                                    sw["board_snaps"] = board_snaps
-                                    sw["board_snaps_ver"] = (mt_board, id(board), len(board))
-                                    sw["last_posts"] = last_posts
-                                    sw["channels"] = self._channel_registry(board)
-                                if need_plan and plan_ok:
-                                    sw["plan_doc"] = plan_doc
-                                if need_view and view_ok:
-                                    sw["view_doc"] = view_doc
-                                sw["plan"] = self._normalize_plan(sw.get("plan_doc"), sw.get("view_doc"))
-                                frames, frame_paths = self._extract_frames(
-                                    conv, source, sw.get("raw_members") or sw.get("members") or {},
-                                    sw.get("board") or [], sw.get("view_doc"),
-                                )
-                                sw["frames"] = frames
-                                sw["frame_paths"] = frame_paths
-                # Also refresh top-level artifacts for this conversation
-                self.scan_session_artifacts(conv, source=source)
+                if valid_sid(conv):
+                    self.scan_session_artifacts(conv, source=source)
 
 
 class ReadOnly(Exception):
@@ -7283,34 +9171,53 @@ SETTINGS_LOCK = threading.Lock()
 
 
 STORE = Store()
+# Groups are shown once STORE exists: showing one resolves its members' models through STORE (a runner with a saved
+# group crashed on start when this ran inside Store()).
+STORE._load_groups()
 ACP = AcpPool(STORE.on_notify, STORE.on_request)
 
 
 class ClaudePool:
-    """The one claude-agent-acp process (kept by agyhost.py like agy, so it outlives a runner restart).
-    Each conversation it serves has its own claude process and its own folder, so one is enough.
-    Started on first use; stopped when every Claude conversation has been idle for IDLE."""
+    """One claude-agent-acp process per configured Claude Code account (kept by agyhost.py so it
+    outlives a runner restart). Started on first use; stopped independently when its sessions are idle."""
 
     IDLE = 1800
+    WORKTREE_IDLE = 600
+    QUIET = 120  # how long its conversations must have been still before a host on the wrong account is restarted
 
     def __init__(self):
         self.lock = threading.Lock()
-        self.acp = None
+        self.by_account = {}
         self.ready = _ClaudeReady(self)
 
-    def get(self):
+    def get(self, account=None, adopted=False):
+        aid = claude_account_by_id(account)["id"]
         with self.lock:
-            if self.acp is None or self.acp.stopped:
-                self.acp = Acp(STORE.on_notify, STORE.on_request, cwd=HOME, kind="claude")
-                self.acp.start()
-            self.acp.used = now()
-            return self.acp
+            a = self.by_account.get(aid)
+            if a is None or a.stopped:
+                a = self.by_account[aid] = Acp(STORE.on_notify, STORE.on_request, cwd=HOME, kind="claude",
+                                               account=aid, adopted=adopted)
+                a.start()
+            a.used = now()
+            return a
+
+    def detach_all(self):
+        with self.lock:
+            items = list(self.by_account.values())
+        for a in items:
+            a.detach()
+
+    def ready_for(self, account=None):
+        aid = claude_account_by_id(account)["id"]
+        a = self.by_account.get(aid)
+        return a is None or a.ready.is_set()
 
     def start(self):
-        sock = acp_connect(CLAUDE_SOCKET)
-        if sock is not None:  # left running by the previous runner: take it over
-            sock.close()
-            self.get()
+        for acc in claude_accounts():
+            sock = acp_connect(claude_socket(acc["id"]))
+            if sock is not None:  # left running by the previous runner: take it over
+                sock.close()
+                self.get(acc["id"], adopted=True)
         threading.Thread(target=self._reap, daemon=True).start()
 
     def _reap(self):
@@ -7318,14 +9225,22 @@ class ClaudePool:
             time.sleep(60)
             try:
                 with self.lock:
-                    a = self.acp
-                if a is None or a.stopped or now() - a.used < self.IDLE or not STORE.claude_idle(self.IDLE):
-                    continue
-                log("claude acp idle, stopping")
-                with self.lock:
-                    if self.acp is a:
-                        self.acp = None
-                a.stop()
+                    items = list(self.by_account.items())
+                for aid, a in items:
+                    if a is not None and not a.stopped and a.wrong_account() and STORE.claude_idle(self.QUIET, account=aid):
+                        # A runner restart takes over the host it finds; one started before the account list changed
+                        # stays on the old account until it is started again, which only happens here.
+                        log("claude acp on another account, restarting", aid, a.account_dir or "default slot")
+                        TELEMETRY.record("claude_account_restart", account=aid)
+                        a.restart()
+                        continue
+                    if a is None or a.stopped or now() - a.used < self.IDLE or not STORE.claude_idle(self.IDLE, account=aid):
+                        continue
+                    log("claude acp idle, stopping", aid)
+                    with self.lock:
+                        if self.by_account.get(aid) is a:
+                            del self.by_account[aid]
+                    a.stop()
             except Exception:
                 log("claude reap failed", traceback.format_exc())
 
@@ -7335,30 +9250,14 @@ class _ClaudeReady:
         self.pool = pool
 
     def is_set(self):
-        a = self.pool.acp
-        return a is None or a.ready.is_set()
+        return all(a is None or a.ready.is_set() for a in list(self.pool.by_account.values()))
 
 
 CLAUDE = ClaudePool()
 AGY_UPDATER = AgyUpdater()
 
 
-
 # --- HTTP -----------------------------------------------------------------------------------
-
-
-def folders():
-    out = []
-    for root in FOLDERS:
-        try:
-            for name in sorted(os.listdir(root)):
-                p = os.path.join(root, name)
-                if os.path.isdir(p) and not name.startswith("."):
-                    out.append({"path": p, "name": name, "mtime": os.stat(p).st_mtime})
-        except OSError:
-            pass
-    out.sort(key=lambda x: -x["mtime"])
-    return out
 
 
 # agy's own settings.json: the keys worth changing from a phone, with the defaults agy documents
@@ -7409,43 +9308,50 @@ def settle_queued_messages():
         write_settings({"queuedMessages": "send-immediately"})
 
 
+AGY_CONFIG = os.path.join(HOME, ".gemini", "config", "config.json")
+
+
 def plugins():
-    try:
-        out = subprocess.run([AGY[0], "plugin", "list", "--json"], env=ENV, capture_output=True, text=True, timeout=20).stdout
-        return [{"name": p.get("name"), "version": p.get("version") or "", "enabled": bool(p.get("enabled")),
-                 "skills": len(p.get("skills") or []), "mcp": len(p.get("mcpServers") or [])} for p in json.loads(out)]
-    except (OSError, ValueError, subprocess.SubprocessError):
-        return []
-
-
-_ENABLED = {"at": 0.0, "map": {}}
+    """Installed agy plugins, read from their folders and agy's config.json (a plugin without an entry is enabled).
+    `agy plugin list` gives the same answer but takes 1.3 s, which made the Tools page lag (2026-12-03)."""
+    conf = (pluginstats._read_json(AGY_CONFIG, {}) or {}).get("plugins") or {}
+    out = []
+    for p in sorted(glob.glob(os.path.join(PLUGINS_DIR, "*", "plugin.json"))):
+        root = os.path.dirname(p)
+        name = os.path.basename(root)
+        meta = pluginstats._read_json(p, {}) or {}
+        mcp = (pluginstats._read_json(os.path.join(root, "mcp_config.json"), {}) or {}).get("mcpServers") or {}
+        out.append({"name": name, "version": meta.get("version") or "",
+                    "enabled": (conf.get(name) or {}).get("enabled", True) is not False,
+                    "skills": len(glob.glob(os.path.join(root, "skills", "*", "SKILL.md"))), "mcp": len(mcp)})
+    return out
 
 
 def plugins_enabled():
-    """{plugin: enabled}, from `agy plugin list` at most once a minute."""
-    if time.time() - _ENABLED["at"] > 60:
-        got = plugins()
-        if got:
-            _ENABLED["map"] = {p["name"]: p["enabled"] for p in got}
-        _ENABLED["at"] = time.time()
-    return _ENABLED["map"]
+    """{plugin: enabled}."""
+    return {p["name"]: p["enabled"] for p in plugins()}
 
 
 PLUGIN_STATS = pluginstats.PluginStats(os.path.join(STATE, "plugins.db"), list(DIRS.values()), with_db, Msg,
                                        plugins_enabled)
 
 
+class ConflictError(Exception):
+    pass
 
+
+class Busy(AcpError):
+    """Refused for now: the conversation is still at work (a turn, queued input, or a background task holding the
+    prompt open). Answered with 503 so the board backs off and tries again instead of failing the turn."""
 
 
 def set_plugin(name, enabled):
-    if name not in [p["name"] for p in plugins()]:
+    if not os.path.isfile(os.path.join(PLUGINS_DIR, os.path.basename(name), "plugin.json")):
         raise KeyError(name)
     r = subprocess.run([AGY[0], "plugin", "enable" if enabled else "disable", name], env=ENV, capture_output=True,
                        text=True, timeout=30)
     if r.returncode:
         raise ValueError((r.stderr or r.stdout).strip()[:200])
-    _ENABLED["at"] = 0.0
     log("plugin", name, "enabled" if enabled else "disabled")
 
 
@@ -7569,44 +9475,28 @@ def write_settings(body):
 
 
 def app_prefs():
+    """Cached copy of swarmd's shared app prefs (`app-prefs.json`); swarmd owns validation."""
     try:
         with open(APP_PREFS_FILE, encoding="utf-8") as f:
             data = json.load(f)
     except (OSError, ValueError):
         return {}
-    if not isinstance(data, dict):
-        return {}
-    out = {}
-    for key, value in data.items():
-        try:
-            out[key] = _app_pref(key, value)
-        except (KeyError, ValueError):
-            continue
-    return out
+    return {k: v for k, v in data.items() if k != "appearance"} if isinstance(data, dict) else {}
 
 
-def _app_pref(key, value):
-    spec = APP_PREFS[key]
-    if "options" not in spec:
-        return bool(value)
-    for option in spec["options"]:
-        if value == option and type(value) is not bool:
-            return option
-    raise ValueError("%s must be one of %s" % (key, ", ".join(str(o) for o in spec["options"])))
-
-
-def write_app_prefs(body, strict=False):
-    """Unknown keys and values are skipped (an older or newer app), or refused when `strict` (an agent's call)."""
+def write_app_prefs(body):
+    """Store shared app prefs pushed from swarmd (device-local `appearance` is never persisted)."""
+    if not isinstance(body, dict):
+        return app_prefs()
     with SETTINGS_LOCK:
-        data = app_prefs()
+        before = app_prefs()
+        data = dict(before)
         for key, value in body.items():
-            try:
-                data[key] = _app_pref(key, value)
-            except (KeyError, ValueError):
-                if strict:
-                    raise
+            if key != "appearance":
+                data[key] = value
+        if data == before:
+            return data
         _atomic_write_json(APP_PREFS_FILE, data)
-    # Every app open fetches the list, which carries the prefs, and so takes the change at once.
     with STORE.lock:
         STORE.list_sent = None
         STORE._emit_list_locked()
@@ -7624,17 +9514,12 @@ def control():
         if r.get("options"):
             row["options"] = [o["value"] for o in r["options"]]
         rows.append(row)
-    prefs = app_prefs()
-    for key, spec in APP_PREFS.items():
-        row = {"key": key, "group": "App", "label": spec["label"], "value": prefs.get(key, spec["default"])}
-        if "options" in spec:
-            row["options"] = spec["options"]
-        rows.append(row)
-    rows.append({"key": "sections", "group": "Chat list", "label": "Sections, in order", "value": list(STORE.org["sections"])})
     for p in data["plugins"]:
         rows.append({"key": "plugin:%s" % p["name"], "group": "Plugins", "label": p["name"], "value": p["enabled"]})
-    rows.append({"key": "instructions", "group": "Instructions", "label": "Instructions every Antigravity agent reads (%s)" % INSTRUCTIONS_FILE,
-                 "value": instructions()["text"]})
+    for target, label in INSTRUCTION_LABELS:
+        rows.append({"key": "instructions:%s" % target, "group": "Instructions",
+                     "label": "%s (%s)" % (label, _instruction_file(target)),
+                     "value": instructions(target)["text"]})
     for r in rules()["rules"]:
         rows.append({"key": "rule:%s" % r["name"], "group": "Instructions", "label": "Antigravity rule (%s)" % r["trigger"],
                      "value": rule(r["name"])["body"]})
@@ -7650,18 +9535,17 @@ def write_control(key, value):
         write_settings({key: value})
     elif key in {d["key"] for d in SETTINGS}:
         write_settings({key: value})
-    elif key in APP_PREFS:
-        write_app_prefs({key: value}, strict=True)
-    elif key == "sections":
-        if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
-            raise ValueError("sections must be a list of names, in order")
-        STORE.set_sections(value)
-        with STORE.lock:
-            STORE._emit_list_locked()
     elif key.startswith("plugin:"):
         set_plugin(key[len("plugin:"):], bool(value))
-    elif key == "instructions":
-        write_instructions({"text": value if isinstance(value, str) else ""})
+    elif key == "instructions" or key.startswith("instructions:"):
+        target = "gemini" if key == "instructions" else key[len("instructions:"):]
+        try:
+            write_instructions({"text": value if isinstance(value, str) else ""}, target=target)
+        except ValueError as e:
+            if str(e).startswith("unknown instructions target"):
+                raise KeyError(key)
+            raise
+        key = "instructions:%s" % target.strip().lower()
     elif key.startswith("rule:"):
         name = key[len("rule:"):]
         if not isinstance(value, str) or not value.strip():
@@ -7675,55 +9559,350 @@ def write_control(key, value):
     return next((r for r in control()["settings"] if r["key"] == key), {"key": key, "value": None})
 
 
-# Global instructions: agy reads ~/.gemini/AGENTS.md into every conversation (coordinator and
-# workers alike) and re-reads it each turn, so a change applies from the next message on.
+# Global instructions:
+# - agentix: ~/AGENTS.md (shared by Antigravity and Claude Code via ~/CLAUDE.md -> AGENTS.md)
+# - gemini:  ~/.gemini/AGENTS.md (read only by Antigravity, re-read each turn)
+# - claude:  ~/.claude/CLAUDE.md (read only by Claude Code)
 INSTRUCTIONS_FILE = os.path.join(HOME, ".gemini", "AGENTS.md")
+AGENTIX_INSTRUCTIONS_FILE = os.path.join(HOME, "AGENTS.md")
+CLAUDE_INSTRUCTIONS_FILE = os.path.join(HOME, ".claude", "CLAUDE.md")
 INSTRUCTIONS_MAX = 24000  # agy truncates a rule file past this many bytes
+INSTRUCTION_TARGETS = ("agentix", "gemini", "claude")
+INSTRUCTION_LABELS = (
+    ("agentix", "Shared instructions for all Agentix agents"),
+    ("gemini", "Instructions every Gemini / Antigravity agent reads"),
+    ("claude", "Instructions every Claude Code agent reads"),
+)
 
 
 LOCAL_FILE_MAX = 2 * 1024 * 1024
-for _ext, _type in ((".heic", "image/heic"), (".heif", "image/heif"), (".webp", "image/webp")):
+LOCAL_FILE_LIMIT_CAP = 4 * 1024 * 1024
+LOCAL_DIR_MAX_ENTRIES = 500
+ARCHIVE_MAX_ENTRIES = 500
+for _ext, _type in (
+    (".heic", "image/heic"), (".heif", "image/heif"), (".webp", "image/webp"), (".avif", "image/avif"),
+    (".md", "text/markdown"), (".markdown", "text/markdown"), (".tsv", "text/tab-separated-values"),
+    (".jsonl", "application/x-ndjson"), (".ndjson", "application/x-ndjson"),
+    (".yaml", "text/yaml"), (".yml", "text/yaml"), (".toml", "application/toml"),
+    (".m4a", "audio/mp4"), (".m4v", "video/x-m4v"), (".flac", "audio/flac"), (".aac", "audio/aac"),
+    (".docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
+    (".xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+    (".pptx", "application/vnd.openxmlformats-officedocument.presentationml.presentation"),
+    (".epub", "application/epub+zip"),
+):
     mimetypes.add_type(_type, _ext)  # absent from the stdlib table on some Pythons; /v1/fs serves them
 
 
-def local_file(raw):
-    """A file anywhere on this Mac, read for a `file://` link the agent wrote in an answer: its text,
-    or only its size and type when it is binary."""
+def _is_archive_path(path):
+    low = path.lower()
+    return low.endswith((".zip", ".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz"))
+
+
+def _legacy_durable_to_artifacts(path):
+    """Transparently maps historical ~/durable/... paths to ~/artifacts/... when the legacy path is absent."""
+    m = re.match(r"^(/+(?:home|Users)/[^/]+)/durable(?:/(.*))?$", path)
+    if not m:
+        return None
+    rest = m.group(2)
+    return "%s/artifacts/%s" % (m.group(1), rest) if rest else "%s/artifacts" % m.group(1)
+
+
+def _normalize_local_path(raw):
     path = (raw or "").strip()
     if path.lower().startswith("file://"):
         path = unquote(urlparse(path).path)
     if not path:
         raise ValueError("path is required")
-    path = os.path.realpath(os.path.expanduser(path))
+    expanded = os.path.expanduser(path)
+    resolved = os.path.realpath(expanded)
+    if not os.path.exists(resolved):
+        alt = _legacy_durable_to_artifacts(expanded)
+        if alt and os.path.exists(alt):
+            return os.path.realpath(alt)
+    return resolved
+
+
+def _dir_listing(path):
+    """Directory entries for `file:///path/to/dir` browsing: folders first, then files by name."""
+    entries = []
+    truncated = False
+    try:
+        with os.scandir(path) as it:
+            raw_items = []
+            for de in it:
+                if de.name == ".DS_Store":
+                    continue
+                try:
+                    st = de.stat(follow_symlinks=True)
+                    is_dir = os.path.isdir(de.path)
+                except OSError:
+                    st = None
+                    is_dir = False
+                raw_items.append((de.name, de.path, is_dir, st))
+    except OSError as e:
+        raise ValueError(str(e))
+    raw_items.sort(key=lambda x: (0 if x[2] else 1, x[0].lower()))
+    if len(raw_items) > LOCAL_DIR_MAX_ENTRIES:
+        raw_items = raw_items[:LOCAL_DIR_MAX_ENTRIES]
+        truncated = True
+    for name, full, is_dir, st in raw_items:
+        entries.append({
+            "name": name,
+            "path": full,
+            "is_dir": is_dir,
+            "size": 0 if is_dir or not st else st.st_size,
+            "modified": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(st.st_mtime)) if st else "",
+            "mime": "inode/directory" if is_dir else (mimetypes.guess_type(name)[0] or "application/octet-stream"),
+        })
+    st_dir = os.stat(path)
+    return {
+        "path": path,
+        "name": os.path.basename(path) or "/",
+        "size": 0,
+        "modified": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(st_dir.st_mtime)),
+        "mime": "inode/directory",
+        "is_dir": True,
+        "binary": False,
+        "truncated": False,
+        "text": "",
+        "entries": entries,
+        "entries_truncated": truncated,
+    }
+
+
+def _count_newlines_before(path, byte_offset):
+    """Counts newlines before `byte_offset` so chunked views display accurate 1-based line numbers
+    for files up to 64 MB; larger files fall back to None."""
+    if byte_offset <= 0:
+        return 1
+    if byte_offset > 64 * 1024 * 1024:
+        return None
+    count = 1
+    remaining = byte_offset
+    with open(path, "rb") as f:
+        while remaining > 0:
+            chunk = f.read(min(1024 * 1024, remaining))
+            if not chunk:
+                break
+            count += chunk.count(b"\n")
+            remaining -= len(chunk)
+    return count
+
+
+def local_file(raw, offset=0, limit=None, tail=False):
+    """A file or directory anywhere on this machine, read for a `file://` link: directory entries,
+    text (with optional chunked offset/limit/tail), or metadata for binary/archive files."""
+    path = _normalize_local_path(raw)
+    if os.path.isdir(path):
+        return _dir_listing(path)
     if not os.path.isfile(path):
         raise KeyError(path)
     size = os.path.getsize(path)
+    lim = LOCAL_FILE_MAX if limit is None else max(4096, min(int(limit), LOCAL_FILE_LIMIT_CAP))
+    off = max(0, int(offset or 0))
+    if tail:
+        off = max(0, size - lim)
+    elif off > size:
+        off = size
+
+    meta = {
+        "path": path,
+        "name": os.path.basename(path),
+        "size": size,
+        "modified": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(os.path.getmtime(path))),
+        "mime": mimetypes.guess_type(path)[0] or "application/octet-stream",
+        "is_dir": False,
+        "archive": _is_archive_path(path),
+    }
+
     with open(path, "rb") as f:
-        data = f.read(LOCAL_FILE_MAX + 1)
-    truncated = len(data) > LOCAL_FILE_MAX
-    data = data[:LOCAL_FILE_MAX]
-    meta = {"path": path, "name": os.path.basename(path), "size": size,
-            "modified": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(os.path.getmtime(path))),
-            "mime": mimetypes.guess_type(path)[0] or "application/octet-stream"}
-    if b"\0" in data[:8192]:
-        # Binary: the app shows images and PDFs from /v1/fs and offers the rest to share.
-        return {**meta, "binary": True, "truncated": False, "text": ""}
+        head = f.read(8192)
+        if b"\0" in head:
+            return {**meta, "binary": True, "truncated": False, "text": "", "offset": 0,
+                    "next_offset": 0, "has_prev": False, "has_more": False}
+        f.seek(off)
+        data = f.read(lim + 1)
+
+    has_more = (off + len(data)) < size or len(data) > lim
+    if len(data) > lim:
+        data = data[:lim]
+
+    # When starting mid-file (tail or next chunk), advance past a split first line so lines stay whole.
+    start_off = off
+    if start_off > 0:
+        nl = data.find(b"\n")
+        if 0 <= nl < len(data) - 1:
+            data = data[nl + 1:]
+            start_off += nl + 1
+
+    # When more bytes follow, trim a trailing incomplete line so chunk stitching never splits a line.
+    if has_more:
+        last_nl = data.rfind(b"\n")
+        if last_nl > 0:
+            data = data[:last_nl + 1]
+
+    next_off = min(size, start_off + len(data))
+    has_more = next_off < size
+    has_prev = start_off > 0
+    truncated = has_prev or has_more
     text = data.decode("utf-8", errors="replace")
-    if truncated:
-        text = text[:text.rfind("\n") + 1] or text
-    return {**meta, "binary": False, "truncated": truncated, "text": text}
+    line_start = _count_newlines_before(path, start_off)
+    return {
+        **meta,
+        "binary": False,
+        "truncated": truncated,
+        "text": text,
+        "offset": start_off,
+        "next_offset": next_off,
+        "has_prev": has_prev,
+        "has_more": has_more,
+        "line_start": line_start,
+    }
 
 
-def instructions():
+def _safe_archive_member(name):
+    norm = (name or "").replace("\\", "/").lstrip("/")
+    if not norm:
+        return None
+    parts = [p for p in norm.split("/") if p]
+    if not parts or any(p in (".", "..") for p in parts):
+        return None
+    return "/".join(parts)
+
+
+def archive_info(raw, member=None):
+    """Read-only listing or single-member extraction for .zip / .tar(.gz/.bz2/.xz) archives."""
+    path = _normalize_local_path(raw)
+    if not os.path.isfile(path) or not _is_archive_path(path):
+        raise KeyError(path)
+    low = path.lower()
+    is_zip = low.endswith(".zip")
+
+    if member:
+        target = _safe_archive_member(member)
+        if not target:
+            raise ValueError("invalid archive member")
+        if is_zip:
+            with zipfile.ZipFile(path, "r") as zf:
+                info = next((i for i in zf.infolist() if _safe_archive_member(i.filename) == target and not i.is_dir()), None)
+                if not info:
+                    raise KeyError(target)
+                with zf.open(info, "r") as f:
+                    data = f.read(LOCAL_FILE_MAX + 1)
+                size = info.file_size
+        else:
+            with tarfile.open(path, "r:*") as tf:
+                info = next((m for m in tf.getmembers() if _safe_archive_member(m.name) == target and m.isfile()), None)
+                if not info:
+                    raise KeyError(target)
+                f = tf.extractfile(info)
+                if f is None:
+                    raise KeyError(target)
+                data = f.read(LOCAL_FILE_MAX + 1)
+                size = info.size
+        truncated = len(data) > LOCAL_FILE_MAX
+        data = data[:LOCAL_FILE_MAX]
+        mime = mimetypes.guess_type(target)[0] or "application/octet-stream"
+        binary = b"\0" in data[:8192]
+        text = "" if binary else data.decode("utf-8", errors="replace")
+        if truncated and not binary:
+            text = text[:text.rfind("\n") + 1] or text
+        return {
+            "path": "%s!/%s" % (path, target),
+            "archive_path": path,
+            "member": target,
+            "name": os.path.basename(target),
+            "size": size,
+            "mime": mime,
+            "binary": binary,
+            "truncated": truncated,
+            "text": text,
+        }
+
+    entries = []
+    truncated = False
+    if is_zip:
+        with zipfile.ZipFile(path, "r") as zf:
+            for info in zf.infolist():
+                clean = _safe_archive_member(info.filename)
+                if not clean or clean.startswith("__MACOSX/") or os.path.basename(clean) == ".DS_Store":
+                    continue
+                entries.append({
+                    "name": os.path.basename(clean),
+                    "path": clean,
+                    "is_dir": info.is_dir(),
+                    "size": info.file_size,
+                    "compressed_size": info.compress_size,
+                    "mime": "inode/directory" if info.is_dir() else (mimetypes.guess_type(clean)[0] or "application/octet-stream"),
+                })
+    else:
+        with tarfile.open(path, "r:*") as tf:
+            for m in tf.getmembers():
+                clean = _safe_archive_member(m.name)
+                if not clean or os.path.basename(clean) == ".DS_Store":
+                    continue
+                if not (m.isfile() or m.isdir()):
+                    continue
+                entries.append({
+                    "name": os.path.basename(clean),
+                    "path": clean,
+                    "is_dir": m.isdir(),
+                    "size": 0 if m.isdir() else m.size,
+                    "mime": "inode/directory" if m.isdir() else (mimetypes.guess_type(clean)[0] or "application/octet-stream"),
+                })
+    entries.sort(key=lambda e: (0 if e["is_dir"] else 1, e["path"].lower()))
+    if len(entries) > ARCHIVE_MAX_ENTRIES:
+        entries = entries[:ARCHIVE_MAX_ENTRIES]
+        truncated = True
+    return {
+        "path": path,
+        "name": os.path.basename(path),
+        "size": os.path.getsize(path),
+        "archive": True,
+        "entries": entries,
+        "entries_truncated": truncated,
+    }
+
+
+def _instruction_file(target=None):
+    name = (target or "gemini").strip().lower()
+    if name == "gemini":
+        return INSTRUCTIONS_FILE
+    if name == "agentix":
+        return AGENTIX_INSTRUCTIONS_FILE
+    if name == "claude":
+        return CLAUDE_INSTRUCTIONS_FILE
+    raise ValueError("unknown instructions target: %s (expected agentix, gemini, or claude)" % name)
+
+
+def _instruction_record(target="gemini"):
+    name = (target or "gemini").strip().lower()
+    path = _instruction_file(name)
     try:
-        with open(INSTRUCTIONS_FILE, encoding="utf-8") as f:
+        with open(path, encoding="utf-8") as f:
             text = f.read()
     except OSError:
         text = ""
-    return {"text": text, "path": INSTRUCTIONS_FILE, "max": INSTRUCTIONS_MAX}
+    return {"target": name, "text": text, "path": path, "max": INSTRUCTIONS_MAX}
 
 
-def write_instructions(body):
+def instructions(target=None):
+    if target:
+        return _instruction_record(target)
+    # Default (no target) stays backward-compatible with older apps expecting Gemini's {text, path, max}
+    # while also exposing all three targets under `items`.
+    items = {name: _instruction_record(name) for name in INSTRUCTION_TARGETS}
+    return {**items["gemini"], "items": items}
+
+
+def write_instructions(body, target=None):
+    if not isinstance(body, dict):
+        raise ValueError("body must be a JSON object")
+    raw_target = target if target is not None else body.get("target")
+    if raw_target is not None and not isinstance(raw_target, str):
+        raise ValueError("target must be a string")
+    name = (raw_target or "gemini").strip().lower()
+    path = _instruction_file(name)
     text = body.get("text")
     if not isinstance(text, str):
         raise ValueError("text must be a string")
@@ -7732,17 +9911,19 @@ def write_instructions(body):
         raise ValueError("instructions are longer than %d bytes" % INSTRUCTIONS_MAX)
     if not text.strip():
         try:
-            os.unlink(INSTRUCTIONS_FILE)
+            os.unlink(path)
         except FileNotFoundError:
             pass
     else:
-        os.makedirs(os.path.dirname(INSTRUCTIONS_FILE), exist_ok=True)
-        tmp = "%s.%d.%s.tmp" % (INSTRUCTIONS_FILE, os.getpid(), uuid.uuid4().hex[:8])
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = "%s.%d.%s.tmp" % (path, os.getpid(), uuid.uuid4().hex[:8])
         with open(tmp, "w", encoding="utf-8") as f:
             f.write(text)
-        os.replace(tmp, INSTRUCTIONS_FILE)
-    log("instructions written", len(text))
-    return instructions()
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+    shared.NUDGE.set()
+    log("instructions written", name, len(text))
+    return _instruction_record(name)
 
 
 # Rule files: agy also reads ~/.gemini/config/rules/*.md, but only those whose frontmatter says
@@ -7875,10 +10056,11 @@ def delete_rule(name):
 LS_PORT = {}
 
 
-def language_server(method, body, timeout=20, sid=None):
+def language_server(method, body, timeout=20, sid=None, account=None):
     """One call to the language server inside an agy process (Connect JSON over a local port): the
-    one serving conversation `sid`, else the home folder's."""
-    acp = ACP.for_session(sid) if sid else ACP.get(HOME)
+    one serving conversation `sid`, else the home folder's process of `account`. Each account's
+    process answers for its own Google account, so quota comes out per account."""
+    acp = ACP.for_session(sid) if sid else ACP.get(HOME, account=account)
     pid = acp.pid
     if not acp.alive():
         raise AcpError("agy is not running")
@@ -7906,9 +10088,9 @@ def language_server(method, body, timeout=20, sid=None):
     raise AcpError("agy did not answer %s" % method)
 
 
-def agy_usage():
-    """Quota as agy's /usage panel shows it."""
-    data = language_server("RetrieveUserQuotaSummary", {}).get("response") or {}
+def agy_usage(account=None):
+    """Quota as agy's /usage panel shows it, for one Antigravity account."""
+    data = language_server("RetrieveUserQuotaSummary", {}, account=account).get("response") or {}
     groups = []
     for g in data.get("groups") or []:
         buckets = []
@@ -7927,8 +10109,20 @@ def agy_usage():
 WINDOW_TITLES = {"weekly": "Week", "5h": "5 Hours"}
 
 
-def antigravity_account(groups):
-    """agy's groups as one account. Only the Gemini weekly limit ever runs out:
+def agy_plan(account=None):
+    """The Antigravity account's subscription tier from GetUserStatus (e.g. 'Google AI Ultra')."""
+    try:
+        user = language_server("GetUserStatus", {}, timeout=10, account=account).get("userStatus") or {}
+    except (AcpError, KeyError, OSError):
+        return None
+    tier = (user.get("userTier") or {}).get("name")
+    if tier:
+        return tier
+    return ((user.get("planStatus") or {}).get("planInfo") or {}).get("planName") or None
+
+
+def antigravity_account(groups, plan=None, name="Antigravity", email=""):
+    """agy's groups as one account. Only the Gemini weekly limit ever runs out (the user, 2026-12-02):
     it is the key limit; the 5-hour windows and the Claude and GPT group are folded."""
     limits, note = [], ""
     for g in groups:
@@ -7941,26 +10135,88 @@ def antigravity_account(groups):
             if key:
                 note = ", ".join(m.strip() for m in g["models"].split(",") if not m.strip().startswith("Orchestrator"))
     limits.sort(key=lambda l: not l["key"])
-    return {"name": "Antigravity", "plan": None, "limits": limits, "note": note}
+    # The footnote names the account first, as the Claude sections do, then the models the key limit covers.
+    return {"name": name, "kind": "antigravity", "email": email, "plan": plan, "limits": limits,
+            "note": " · ".join(p for p in (email, note) if p)}
 
 
-CLAUDE_USAGE = {"at": 0, "data": None}
+CLAUDE_USAGE = {}
+CLAUDE_USAGE_CACHE = os.path.join(STATE, "claude-usage.json")
+CLAUDE_USAGE_TTL = 300
+CLAUDE_USAGE_429_MIN = 300
+CLAUDE_USAGE_429_MAX = 3600
+CLAUDE_USAGE_LOCK = threading.Lock()
+_CLAUDE_USAGE_LOADED_PATH = None
 CLAUDE_PLANS = {"default_claude_max_20x": "Max 20x", "default_claude_max_5x": "Max 5x"}
 
 
-def claude_credentials():
+def _retry_after_seconds(headers):
+    if not headers:
+        return None
+    raw = headers.get("Retry-After")
+    if not raw:
+        return None
+    raw = str(raw).strip()
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        pass
+    try:
+        dt = email.utils.parsedate_to_datetime(raw)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        return max(0.0, dt.timestamp() - time.time())
+    except (TypeError, ValueError):
+        return None
+
+
+def _load_claude_usage_locked():
+    global _CLAUDE_USAGE_LOADED_PATH
+    if _CLAUDE_USAGE_LOADED_PATH == CLAUDE_USAGE_CACHE:
+        return
+    _CLAUDE_USAGE_LOADED_PATH = CLAUDE_USAGE_CACHE
+    try:
+        with open(CLAUDE_USAGE_CACHE, encoding="utf-8") as f:
+            raw = json.load(f)
+        if isinstance(raw, dict):
+            for k, v in raw.items():
+                if isinstance(v, dict) and k not in CLAUDE_USAGE:
+                    CLAUDE_USAGE[k] = v
+    except (OSError, ValueError):
+        pass
+
+
+def _save_claude_usage_locked():
+    try:
+        parent = os.path.dirname(CLAUDE_USAGE_CACHE)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=parent or ".")
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(CLAUDE_USAGE, f)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, CLAUDE_USAGE_CACHE)
+    except OSError:
+        pass
+
+
+def claude_credentials(secure_dir=None):
     """Claude Code's own OAuth login: the macOS keychain item, or ~/.claude/.credentials.json on Linux.
+    When `secure_dir` is set (CLAUDE_SECURESTORAGE_CONFIG_DIR), reads that isolated slot instead.
     Claude Code refreshes it whenever it runs, so it is read again on every fetch."""
     raw = None
     if sys.platform == "darwin":
         try:
-            raw = subprocess.run(["security", "find-generic-password", "-s", "Claude Code-credentials", "-w"],
+            svc = claude_keychain_service(secure_dir)
+            raw = subprocess.run(["security", "find-generic-password", "-s", svc, "-w"],
                                  capture_output=True, text=True, timeout=10).stdout.strip()
         except (OSError, subprocess.SubprocessError):
             raw = None
     if not raw:
+        cred_path = (os.path.join(os.path.expanduser(secure_dir), ".credentials.json")
+                     if secure_dir else os.path.expanduser("~/.claude/.credentials.json"))
         try:
-            with open(os.path.expanduser("~/.claude/.credentials.json")) as f:
+            with open(cred_path) as f:
                 raw = f.read()
         except OSError:
             return {}
@@ -7972,7 +10228,7 @@ def claude_credentials():
 
 def claude_limits(data):
     """The Claude account's limits from /api/oauth/usage, in percent left. The weekly limit and the
-    weekly Fable limit are the ones that run out; the rest is folded."""
+    weekly Fable limit are the ones that run out (the user, 2026-12-02); the rest is folded."""
     limits = []
     for l in data.get("limits") or []:
         kind = l.get("kind") or ""
@@ -7980,7 +10236,7 @@ def claude_limits(data):
         if used is None:
             continue
         model = ((l.get("scope") or {}).get("model") or {}).get("display_name")
-        window = "5 Hours" if l.get("group") == "five_hour" or kind.startswith("five_hour") else "Week"
+        window = "5 Hours" if l.get("group") in ("five_hour", "session") or kind.startswith("five_hour") or kind == "session" else "Week"
         title = "%s, %s" % (model, window) if model else window
         key = kind == "weekly_all" or (kind == "weekly_scoped" and (model or "").lower() == "fable")
         limits.append({"id": kind + (":" + model if model else ""), "title": title,
@@ -8005,41 +10261,227 @@ def iso_time(text):
         return None
 
 
-def claude_account():
-    """The Claude Code account's plan limits, as its own /usage panel reads them (kept 60 s)."""
-    if CLAUDE_USAGE["data"] and time.time() - CLAUDE_USAGE["at"] < 60:
-        return CLAUDE_USAGE["data"]
-    creds = claude_credentials()
-    out = {"name": "Claude", "plan": CLAUDE_PLANS.get(creds.get("rateLimitTier") or "") or
-           (creds.get("subscriptionType") or "").title() or None, "limits": [], "note": ""}
-    if not creds.get("accessToken"):
-        out["error"] = "Claude Code is not signed in"
-        return out
-    req = urllib.request.Request("https://api.anthropic.com/api/oauth/usage", headers={
-        "Authorization": "Bearer " + creds["accessToken"], "anthropic-beta": "oauth-2025-04-20",
-        "User-Agent": "claude-code/agentix-runner"})
+CLAUDE_RENEW_COOLDOWN = 600  # one renewal attempt per account per 10 min, whatever its outcome
+CLAUDE_RENEW_WAIT = 5  # swarmd gives a runner 8 s for /v1/usage; a renewal takes ~11 s on the work Mac
+CLAUDE_RENEW = {}
+CLAUDE_RENEW_LOCK = threading.Lock()
+CLAUDE_RENEWING = "Claude usage unavailable while Claude Code renews its login"
+CLAUDE_RENEW_FAILED = "Claude Code login expired and could not be renewed: sign in again (claude auth login)"
+
+
+def claude_login_expired(creds):
+    """The stored access token is past its expiresAt (ms). Claude Code renews it only when it runs, so an
+    account nobody used for 8 hours answers /api/oauth/usage with 401 (usage-401, 2026-12-04)."""
+    exp = creds.get("expiresAt")
     try:
-        with urllib.request.urlopen(req, timeout=15) as r:
-            out["limits"] = claude_limits(json.loads(r.read()))
-    except urllib.error.HTTPError as e:
-        out["error"] = "Claude usage answered %d" % e.code
-        return out
-    except (OSError, ValueError) as e:
-        out["error"] = "Claude usage unreachable: %s" % e
-        return out
-    CLAUDE_USAGE.update(at=time.time(), data=out)
+        return bool(exp) and float(exp) / 1000.0 <= time.time()
+    except (TypeError, ValueError):
+        return False
+
+
+def claude_renew_login(acc, stale_access):
+    """Has Claude Code itself renew an account's OAuth login. Anthropic rotates the refresh token on every
+    renewal, so the runner never posts it: a renewal whose new tokens were not written back would sign the
+    account out. `claude -p /usage` is a local command (no model call, no tokens spent) that renews first,
+    under Claude Code's own credential-store lock, and writes access token, refresh token and expiry back to
+    the keychain slot or .credentials.json. True when the stored access token changed."""
+    cmd = [CLAUDE_ENV["CLAUDE_CODE_EXECUTABLE"], "-p", "/usage", "--no-session-persistence",
+           "--strict-mcp-config", "--output-format", "json"]
+    env = dict(claude_env(acc), ENABLE_CLAUDEAI_MCP_SERVERS="false")
+    try:
+        r = subprocess.run(cmd, env=env, cwd=HOME, stdin=subprocess.DEVNULL, capture_output=True,
+                           text=True, timeout=90)
+        detail = "exit %d" % r.returncode
+    except (OSError, subprocess.SubprocessError) as e:
+        detail = str(e)
+    fresh = claude_credentials(acc.get("dir")).get("accessToken") or ""
+    ok = bool(fresh) and fresh != stale_access
+    log("claude login renewal", acc["id"], "renewed" if ok else "unchanged", detail)
+    if ok and r2state.ENABLED and acc.get("dir"):
+        threading.Thread(target=r2state.save_folder, args=(acc["dir"],), daemon=True).start()
+    return ok
+
+
+def _save_claude_oauth_dirs():
+    """Persist any isolated Claude OAuth credential directories to R2 so rotated refresh tokens survive rebuilds."""
+    if not r2state.ENABLED:
+        return
+    for acc in claude_accounts():
+        if not acc.get("token_file") and acc.get("dir") and os.path.isdir(acc["dir"]):
+            try:
+                r2state.save_folder(acc["dir"])
+            except Exception as e:
+                log("claude oauth save failed", acc["id"], e)
+
+
+def _claude_oauth_keepalive():
+    """Periodically renew expired interactive OAuth Claude slots and sync them to R2 so refresh tokens never lapse."""
+    time.sleep(60)
+    while True:
+        try:
+            for acc in claude_accounts():
+                if acc.get("token_file"):
+                    continue
+                creds = claude_credentials(acc.get("dir"))
+                access = creds.get("accessToken") or ""
+                if access and creds.get("refreshToken") and claude_login_expired(creds):
+                    claude_renew(acc, access)
+            _save_claude_oauth_dirs()
+        except Exception as e:
+            log("claude oauth keepalive failed", e)
+        time.sleep(6 * 3600)
+
+
+def claude_renew(acc, stale_access):
+    """Starts a renewal of `acc`'s login unless one is running or one was tried in the last
+    CLAUDE_RENEW_COOLDOWN seconds, and waits up to CLAUDE_RENEW_WAIT seconds for it.
+    True: renewed. False: failed, or tried recently. None: still running."""
+    with CLAUDE_RENEW_LOCK:
+        st = CLAUDE_RENEW.get(acc["id"])
+        if st and st["thread"].is_alive():
+            pass
+        elif st and time.time() - st["at"] < CLAUDE_RENEW_COOLDOWN:
+            return st["ok"]
+        else:
+            st = {"at": time.time(), "ok": None}
+            def run(st=st):
+                st["ok"] = claude_renew_login(acc, stale_access)
+            st["thread"] = threading.Thread(target=run, daemon=True, name="claude-renew-%s" % acc["id"])
+            CLAUDE_RENEW[acc["id"]] = st
+            st["thread"].start()
+    st["thread"].join(CLAUDE_RENEW_WAIT)
+    return st["ok"]
+
+
+def claude_account(account=None):
+    """One Claude Code account's plan limits, as its own /usage panel reads them.
+    An expired login (or a 401) is renewed through Claude Code itself (claude_renew) and fetched again."""
+    acc = account or claude_accounts()[0]
+    token = claude_token(acc)
+    if token:  # a setup-token: nothing to renew
+        return claude_usage_fetch(acc, {"accessToken": token})
+    creds = claude_credentials(acc.get("dir"))
+    access = creds.get("accessToken") or ""
+    renewable = bool(access and creds.get("refreshToken"))
+    if renewable and claude_login_expired(creds):
+        renewed = claude_renew(acc, access)
+        creds = claude_credentials(acc.get("dir"))
+        if claude_login_expired(creds):
+            return claude_usage_fetch(acc, creds, error=CLAUDE_RENEWING if renewed is None else CLAUDE_RENEW_FAILED)
+        access = creds.get("accessToken") or ""
+    out = claude_usage_fetch(acc, creds)
+    if out.get("error") == "Claude usage answered 401" and renewable:
+        renewed = claude_renew(acc, access)
+        fresh = claude_credentials(acc.get("dir"))
+        if (fresh.get("accessToken") or "") not in ("", access):
+            return claude_usage_fetch(acc, fresh)
+        return claude_usage_fetch(acc, fresh, error=CLAUDE_RENEWING if renewed is None else CLAUDE_RENEW_FAILED)
     return out
 
 
+def claude_usage_fetch(acc, creds, error=None):
+    """/api/oauth/usage for one account's credentials (or `error` without asking Anthropic).
+    Cached 5 min and persisted across restarts; respects Retry-After on 429 and falls back to the
+    last valid snapshot for the same token when Anthropic rate-limits or errors transiently."""
+    aid = acc["id"]
+    access = creds.get("accessToken") or ""
+    plan = (CLAUDE_PLANS.get(creds.get("rateLimitTier") or "") or
+            (creds.get("subscriptionType") or "").title() or None)
+    base = {"name": acc.get("usage_name") or acc.get("name") or "Claude", "kind": "claude",
+            "email": acc.get("email") or "",
+            "plan": plan, "limits": [], "note": acc.get("email") or ""}
+    if not access:
+        return dict(base, error="Claude Code is not signed in")
+    if error:
+        return dict(base, error=error)
+    fp = hashlib.sha256(access.encode("utf-8")).hexdigest()[:12]
+
+    def snapshot(data, updated, stale=False):
+        out = dict(data)
+        out["name"] = base["name"]
+        out["plan"] = base["plan"] or data.get("plan")
+        out["note"] = base["note"] or data.get("note") or ""
+        out.pop("error", None)
+        out["updated"] = updated
+        if stale:
+            out["stale"] = True
+        else:
+            out.pop("stale", None)
+        return out
+
+    with CLAUDE_USAGE_LOCK:
+        _load_claude_usage_locked()
+        now = time.time()
+        cached = CLAUDE_USAGE.get(aid)
+        if not isinstance(cached, dict) or cached.get("token_fp") != fp:
+            cached = None
+        last_good = cached.get("data") if cached and isinstance(cached.get("data"), dict) and cached["data"].get("limits") else None
+        last_at = float(cached.get("at") or 0) if last_good else 0.0
+        if last_good and now - last_at < CLAUDE_USAGE_TTL:
+            return snapshot(last_good, last_at)
+        if cached and now < float(cached.get("retry_at") or 0):
+            if last_good and cached.get("transient"):
+                return snapshot(last_good, last_at, stale=True)
+            return dict(base, error=cached.get("error") or "Claude usage unavailable")
+
+        req = urllib.request.Request("https://api.anthropic.com/api/oauth/usage", headers={
+            "Authorization": "Bearer " + access, "anthropic-beta": "oauth-2025-04-20",
+            "User-Agent": "claude-code/agentix-runner"})
+        try:
+            with urllib.request.urlopen(req, timeout=15) as r:
+                limits = claude_limits(json.loads(r.read()))
+        except urllib.error.HTTPError as e:
+            now = time.time()
+            err = "Claude usage answered %d" % e.code
+            if e.code == 429:
+                ra = _retry_after_seconds(e.headers)
+                wait = max(CLAUDE_USAGE_429_MIN, min(ra if ra is not None else CLAUDE_USAGE_429_MIN, CLAUDE_USAGE_429_MAX))
+                transient = True
+            elif e.code == 403:
+                wait, transient = CLAUDE_USAGE_429_MAX, False
+            elif e.code == 401:
+                wait, transient = 60, False
+            elif e.code >= 500:
+                wait, transient = 120, True
+            else:
+                wait, transient = 300, False
+            CLAUDE_USAGE[aid] = {"token_fp": fp, "at": last_at, "data": last_good,
+                                 "retry_at": now + wait, "error": err, "transient": transient}
+            _save_claude_usage_locked()
+            if transient and last_good:
+                return snapshot(last_good, last_at, stale=True)
+            return dict(base, error=err)
+        except (OSError, ValueError) as e:
+            now = time.time()
+            err = "Claude usage unreachable: %s" % e
+            CLAUDE_USAGE[aid] = {"token_fp": fp, "at": last_at, "data": last_good,
+                                 "retry_at": now + 120, "error": err, "transient": True}
+            _save_claude_usage_locked()
+            if last_good:
+                return snapshot(last_good, last_at, stale=True)
+            return dict(base, error=err)
+
+        now = time.time()
+        data = dict(base, limits=limits)
+        CLAUDE_USAGE[aid] = {"token_fp": fp, "at": now, "data": data, "retry_at": 0, "error": None, "transient": False}
+        _save_claude_usage_locked()
+        return snapshot(data, now)
+
+
 def usage():
-    """Every plan's limits, one account each (Claude Code, Antigravity). `groups` stays for older apps."""
-    try:
-        agy = agy_usage()
-        ag = antigravity_account(agy["groups"])
-    except (AcpError, KeyError, OSError) as e:
-        agy = {"groups": [], "note": ""}
-        ag = {"name": "Antigravity", "plan": None, "limits": [], "note": "", "error": "Antigravity quota unavailable: %s" % e}
-    return dict(agy, accounts=[claude_account(), ag])
+    """Every plan's limits, one account each (each Claude Code account, then each Antigravity account).
+    An Antigravity account's quota comes from its own agy process, which is signed in with that Google
+    account, so the two never report each other's numbers."""
+    out = [claude_account(a) for a in claude_accounts()]
+    for acc in agyaccount.accounts():
+        name, email = acc["usage_name"], acc["email"]
+        try:
+            agy = agy_usage(acc["id"])
+            out.append(antigravity_account(agy["groups"], plan=agy_plan(acc["id"]), name=name, email=email))
+        except (AcpError, KeyError, OSError) as e:
+            out.append({"name": name, "kind": "antigravity", "email": email, "plan": None,
+                        "limits": [], "note": email, "error": "Antigravity quota unavailable: %s" % e})
+    return {"accounts": out}
 
 
 def seconds(text):
@@ -8047,6 +10489,120 @@ def seconds(text):
         return float((text or "0s").rstrip("s"))
     except ValueError:
         return 0.0
+
+
+# What a million tokens costs at the vendors' public list prices, in USD, per model family:
+# (input, 5-minute cache write, 1-hour cache write, cache read, output). Both engines run on
+# subscriptions (Claude Max, Google AI Ultra), so nothing here is a bill: it is what the same tokens
+# would have cost on the metered API. Checked 2026-12-04 against
+# https://platform.claude.com/docs/en/about-claude/pricing and https://aistudio.google.com/docs/pricing.
+# Gemini 4 caches implicitly and is not charged for the write, so its write prices are its input price.
+PRICES = {
+    "claude-opus-5-5": (4.0, 5.0, 8.0, 0.20, 20.0),
+    "claude-opus-5": (5.0, 6.25, 10.0, 0.50, 25.0),
+    "claude-sonnet-5-5": (2.0, 2.50, 4.0, 0.10, 10.0),
+    "claude-haiku-5-5": (0.10, 0.125, 0.20, 0.01, 0.50),
+    "claude-fable-5-2": (8.0, 10.0, 16.0, 0.20, 40.0),
+    "gemini-4-neon": (3.0, 3.0, 3.0, 0.15, 15.0),
+    "gemini-4-carbon": (4.0, 4.0, 4.0, 0.20, 20.0),
+    "gemini-4-hydrogen": (1.5, 1.5, 1.5, 0.075, 7.5),
+    "gemini-4-argon": (4.0, 4.0, 4.0, 0.20, 20.0),
+}
+# Claude Haiku 5.5 is priced by prompt length: a call whose whole prompt (new input, cache writes and
+# cache reads together) passes 100K tokens pays five times as much, for that call only.
+HAIKU_LONG = (0.50, 0.625, 1.0, 0.05, 2.50)
+HAIKU_LONG_FROM = 100_000
+# Fast mode (Claude Code's /fast) is twice the standard price on every model that offers it; the cache
+# multipliers ride on top, which is what doubling the whole row does.
+FAST_FACTOR = 2.0
+# What a model calls itself, to the family that is priced: Claude Code's short names, and the Gemini
+# Pro models Antigravity orchestrates with (unversioned "gemini-pro-orchestrator" is the current Pro,
+# which is Carbon). Effort suffixes (-high, @low) and the [1m] context marker are stripped first.
+PRICE_ALIASES = {
+    "sonnet": "claude-sonnet-5-5", "opus": "claude-opus-5-5", "haiku": "claude-haiku-5-5",
+    "fable": "claude-fable-5-2", "claude-sonnet": "claude-sonnet-5-5", "claude-opus": "claude-opus-5-5",
+    "claude-haiku": "claude-haiku-5-5", "claude-fable": "claude-fable-5-2",
+    "gemini-pro-orchestrator": "gemini-4-carbon",
+    "gemini-pro-orchestrator-neon": "gemini-4-neon",
+    "gemini-pro-orchestrator-argon": "gemini-4-argon",
+}
+PRICE_NAMES = {
+    "claude-opus-5-5": "Claude Opus 5.5", "claude-opus-5": "Claude Opus 5",
+    "claude-sonnet-5-5": "Claude Sonnet 5.5", "claude-haiku-5-5": "Claude Haiku 5.5",
+    "claude-fable-5-2": "Claude Fable 5.2", "gemini-4-neon": "Gemini 4 Neon",
+    "gemini-4-carbon": "Gemini 4 Carbon", "gemini-4-hydrogen": "Gemini 4 Hydrogen",
+    "gemini-4-argon": "Gemini 4 Argon",
+}
+COST_NAMES = {"input": "New Input", "cache_write": "Cache Write", "cache_read": "Cache Read", "output": "Output"}
+
+
+def price_key(model):
+    """The priced family a model id or display name belongs to: lowercased and hyphenated, without the
+    engine prefix ("antigravity/"), the effort suffix ("-high", "@low") or the [1m] context marker, so
+    "Gemini 4 Neon (High)", "gemini-4-neon-high" and "antigravity/gemini-4-neon-xhigh" are one key."""
+    s = str(model or "").lower().replace("[1m]", "")
+    s = s.split("/")[-1].split("@")[0]
+    s = re.sub(r"[^a-z0-9.]+", "-", s).replace(".", "-")
+    s = re.sub(r"-+", "-", s).strip("-")
+    s = re.sub(r"-(low|medium|high|xhigh|max)$", "", s)
+    s = PRICE_ALIASES.get(s, s)
+    return s
+
+
+class Cost:
+    """What a conversation's tokens would cost on the metered API, added up call by call. A session
+    that changed model midway is priced per call, so each family pays its own rates. A model that is
+    not in the table is priced at `fallback` (its engine's default model) and the whole figure is
+    marked estimated, so an unknown id reads as about right rather than silently costing nothing."""
+
+    def __init__(self, fallback):
+        self.fallback = fallback
+        self.by_model = {}
+        self.by_kind = dict.fromkeys(COST_NAMES, 0.0)
+        self.estimated = False
+        self.calls = 0
+
+    def add(self, model, *, input=0, cache_write=0, cache_write_1h=0, cache_read=0, output=0, fast=False):
+        """One model call. `cache_write` is the 5-minute cache, `cache_write_1h` the 1-hour one."""
+        key = price_key(model)
+        known = key in PRICES
+        # An unknown id keeps its own row, under the name the engine gave it, so it is visible.
+        name = PRICE_NAMES.get(key, key) if known else (str(model).strip() or "Unknown model")
+        if not known:
+            self.estimated = True
+            key = self.fallback
+        rates = PRICES[key]
+        if key == "claude-haiku-5-5" and input + cache_write + cache_write_1h + cache_read > HAIKU_LONG_FROM:
+            rates = HAIKU_LONG
+        if fast:
+            rates = tuple(r * FAST_FACTOR for r in rates)
+        rate_in, rate_5m, rate_1h, rate_read, rate_out = rates
+        parts = {
+            "input": input * rate_in,
+            "cache_write": cache_write * rate_5m + cache_write_1h * rate_1h,
+            "cache_read": cache_read * rate_read,
+            "output": output * rate_out,
+        }
+        spent = sum(parts.values()) / 1_000_000
+        if spent <= 0:
+            return
+        self.calls += 1
+        row = self.by_model.setdefault(name, {"name": name, "amount": 0.0, "estimated": not known})
+        row["amount"] += spent
+        for k, v in parts.items():
+            self.by_kind[k] += v / 1_000_000
+
+    def result(self):
+        """None when nothing was priced, so the app shows a dash instead of a confident $0.00."""
+        if not self.calls:
+            return None
+        models = sorted(self.by_model.values(), key=lambda m: -m["amount"])
+        return {"total": round(sum(m["amount"] for m in models), 6),
+                "estimated": self.estimated,
+                "models": [{"name": m["name"], "amount": round(m["amount"], 6), "estimated": m["estimated"]}
+                           for m in models if m["amount"] > 0],
+                "groups": [{"key": k, "name": COST_NAMES[k], "amount": round(self.by_kind[k], 6)}
+                           for k in COST_NAMES if self.by_kind[k] > 0]}
 
 
 def session_info(s):
@@ -8083,6 +10639,9 @@ def session_info(s):
         return out
     total = {"input": 0, "cached": 0, "output": 0, "thinking": 0}
     name = None
+    # Gemini bills thinking as output and caches implicitly (no charge for the write), so inputTokens
+    # is what was not read from the cache and outputTokens is everything written, thinking included.
+    cost = Cost("gemini-4-neon")
     for c in calls:
         m = c.get("chatModel") or {}
         u = m.get("usage") or {}
@@ -8095,7 +10654,10 @@ def session_info(s):
         total["output"] += reply
         total["thinking"] += thinking
         name = m.get("modelDisplayName") or name
-    out.update(calls=len(calls), tokens=total, model_name=name, context=context_parts(calls))
+        cost.add(m.get("modelDisplayName"), input=int(u.get("inputTokens") or 0),
+                 cache_read=int(u.get("cacheReadTokens") or 0), output=max(out_tokens, reply + thinking))
+    out.update(calls=len(calls), tokens=total, model_name=name, cost=cost.result(),
+               context=context_parts(calls))
     try:
         steps = language_server("GetCascadeTrajectorySteps", {"cascadeId": s.id}, timeout=40,
                                 sid=s.id).get("steps") or []
@@ -8155,12 +10717,23 @@ def claude_info(path, model=None):
     if not calls:
         return {}
     total = {"input": 0, "cached": 0, "output": 0, "thinking": 0}
+    # The cost splits the cache apart (a write costs 1.25x or 2x an input token, a read a tenth of
+    # one or less); `tokens` keeps counting a write as new input, which is what Cache Hit reads.
+    cost = Cost("claude-opus-5-5")
     for mid in order:
         c = calls[mid]
         u = c["usage"]
         total["input"] += int(u.get("input_tokens") or 0) + int(u.get("cache_creation_input_tokens") or 0)
         total["cached"] += int(u.get("cache_read_input_tokens") or 0)
         total["output"] += int(u.get("output_tokens") or 0)
+        wrote = u.get("cache_creation") or {}
+        write_1h = int(wrote.get("ephemeral_1h_input_tokens") or 0)
+        write_5m = int(wrote.get("ephemeral_5m_input_tokens") or 0)
+        if not wrote:
+            write_5m = int(u.get("cache_creation_input_tokens") or 0)
+        cost.add(c.get("model"), input=int(u.get("input_tokens") or 0), cache_write=write_5m,
+                 cache_write_1h=write_1h, cache_read=int(u.get("cache_read_input_tokens") or 0),
+                 output=int(u.get("output_tokens") or 0), fast=u.get("speed") == "fast")
         if c["start"] and c["first"] and 0 <= c["first"] - c["start"] < 1800:
             parts["first_token"] += c["first"] - c["start"]
         if c["first"] and c["last"]:
@@ -8170,6 +10743,7 @@ def claude_info(path, model=None):
     window = 1_000_000 if "[1m]" in (model or "") or used > 200_000 else 200_000
     spent = sum(parts.values())
     return {"calls": len(order), "tokens": total, "model_name": calls[order[-1]].get("model"),
+            "cost": cost.result(),
             "context": {"used": used, "max": window, "groups": claude_context(lines, used)},
             "time": {"total": spent, "runs": runs,
                      "groups": [{"key": k, "name": TIME_NAMES[k], "seconds": round(v, 1)} for k, v in parts.items() if v >= 0.05]}}
@@ -8419,7 +10993,8 @@ class Handler(BaseHTTPRequestHandler):
         body = json.dumps(obj, ensure_ascii=False).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
-        # No gzip: reverse proxies may drop Content-Encoding, so responses are sent uncompressed.
+        # No gzip: the Tools port proxy forwards Accept-Encoding but drops Content-Encoding,
+        # so a compressed body reaches the app as unreadable bytes.
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -8431,7 +11006,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Cache-Control", cache)
         if etag:
             self.send_header("ETag", etag)
-        # No gzip: responses are sent uncompressed for proxy compatibility.
+        # No gzip: the Tools port proxy drops Content-Encoding.
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
@@ -8446,16 +11021,68 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
+        total = st.st_size
+        range_hdr = "" if thumb else (self.headers.get("Range") or "").strip()
+        if range_hdr.startswith("bytes="):
+            spec = range_hdr[6:].split(",", 1)[0].strip()
+            start_s, _, end_s = spec.partition("-")
+            try:
+                if start_s == "" and end_s:
+                    suffix = int(end_s)
+                    start = max(0, total - suffix)
+                    end = total - 1
+                else:
+                    start = int(start_s)
+                    end = int(end_s) if end_s else total - 1
+                if total == 0 or start < 0 or start >= total or end < start:
+                    self.send_response(416)
+                    self.send_header("Content-Range", "bytes */%d" % total)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                end = min(end, total - 1)
+                length = end - start + 1
+                with open(safe_path, "rb") as f:
+                    f.seek(start)
+                    data = f.read(length)
+                self.send_response(206)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Content-Range", "bytes %d-%d/%d" % (start, start + len(data) - 1, total))
+                if cache:
+                    self.send_header("Cache-Control", cache)
+                if etag:
+                    self.send_header("ETag", etag)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+                return
+            except ValueError:
+                pass
         with open(safe_path, "rb") as f:
             data = f.read()
         if thumb:
             data, content_type = _make_thumbnail(safe_path, st, data, content_type)
-        return self._bytes(200, data, content_type, cache=cache, etag=etag)
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Accept-Ranges", "bytes")
+        if cache:
+            self.send_header("Cache-Control", cache)
+        if etag:
+            self.send_header("ETag", etag)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
 
     def _fs(self, raw):
         """GET /v1/fs/<absolute path>: a file on this Mac as it is, so a static page opened in the
-        app loads its scripts, styles and images by relative path."""
-        path = os.path.realpath(unquote(raw[len("/v1/fs"):]) or "/")
+        app (through ports.example.com) loads its scripts, styles and images by relative path."""
+        raw_path = unquote(raw[len("/v1/fs"):]) or "/"
+        path = os.path.realpath(raw_path)
+        if not os.path.exists(path):
+            alt = _legacy_durable_to_artifacts(raw_path)
+            if alt and os.path.exists(alt):
+                path = os.path.realpath(alt)
         if os.path.isdir(path):
             if not raw.endswith("/"):
                 self.send_response(301)
@@ -8581,20 +11208,13 @@ class Handler(BaseHTTPRequestHandler):
             if parts == ["v1", "board"]:
                 # The board agents' conversations at work now (link.py tells swarmd of the turns it did not start), and
                 # the titles their engines or the user gave them.
-                board = [(sid, STORE.sessions.get(sid)) for sid in list(STORE.board)]
-                return self._json(200, {"working": [sid for sid, s in board if getattr(s, "busy", False)],
-                                        "titles": {sid: s.mine.get("title") or s.meta.get("title") for sid, s in board
-                                                   if s and (s.mine.get("title") or s.meta.get("title"))}})
+                return self._json(200, STORE.board_state())
             if parts == ["v1", "sessions"]:
-                prefs = app_prefs()
                 return self._json(200, {"boot": EVENTS.boot, "seq": EVENTS.seq, "sessions": STORE.list(),
                                         "archived": STORE.archived_list(), "sections": STORE.org["sections"],
-                                        # `prefs` stays switches only: apps before build 316 decode it as
-                                        # [String: Bool] and fail the whole list on a number or a word.
-                                        "prefs": {k: v for k, v in prefs.items() if isinstance(v, bool)}, "appPrefs": prefs})
+                                        "asking": STORE.asking_here(), "appPrefs": app_prefs()})
             if len(parts) == 3 and parts[:2] == ["v1", "sessions"]:
                 s = STORE.get(unquote(parts[2]))
-                slim = (q.get("slim") or [""])[0].lower() in ("1", "true", "yes")
                 limit_raw = (q.get("limit") or [""])[0].strip()
                 limit = None
                 if limit_raw:
@@ -8602,18 +11222,10 @@ class Handler(BaseHTTPRequestHandler):
                     if limit <= 0:
                         raise ValueError("limit must be positive")
                 before = (q.get("before") or [""])[0].strip() or None
-                inc_raw = (q.get("include_swarm") or [""])[0].strip().lower()
-                if inc_raw in ("1", "true", "yes"):
-                    include_swarm = True
-                elif inc_raw in ("0", "false", "no"):
-                    include_swarm = False
-                else:
-                    include_swarm = None
+                include_swarm = (q.get("include_swarm") or [""])[0].strip().lower() in ("1", "true", "yes")
                 with STORE.lock:
                     s.read_db()
-                    detail, has_older, oldest_id = s.page(
-                        slim=slim, limit=limit, before=before, include_swarm=include_swarm
-                    )
+                    detail, has_older, oldest_id = s.page(limit=limit, before=before, include_swarm=include_swarm)
                     return self._json(200, {
                         "boot": EVENTS.boot,
                         "seq": EVENTS.seq,
@@ -8644,6 +11256,8 @@ class Handler(BaseHTTPRequestHandler):
                 if not valid_sid(coord):
                     raise KeyError(coord)
                 with STORE.lock:
+                    if coord not in STORE.swarms and coord in STORE.swarm_of:
+                        coord = STORE.swarm_of[coord]
                     cs = STORE.sessions.get(coord)
                     if coord not in STORE.swarms and coord not in STORE.children and \
                             not (isinstance(cs, ClaudeSession) and cs.has_subagents):
@@ -8668,7 +11282,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(200, session_info(STORE.get(unquote(parts[2]))))
             if len(parts) == 4 and parts[:2] == ["v1", "sessions"] and parts[3] == "artifacts":
                 sid = unquote(parts[2])
-                STORE._brain_dir_for(sid)
+                if not valid_sid(sid):
+                    raise KeyError(sid)
                 arts = STORE.session_artifacts(sid, refresh=True)
                 return self._json(200, {"boot": EVENTS.boot, "seq": EVENTS.seq, "session": sid, "artifacts": arts})
             if len(parts) >= 5 and parts[:2] == ["v1", "sessions"] and parts[3] == "artifacts":
@@ -8710,8 +11325,10 @@ class Handler(BaseHTTPRequestHandler):
             if parts == ["v1", "telemetry", "summary"]:
                 return self._json(200, TELEMETRY.summary(float((q.get("hours") or ["24"])[0])))
             if parts == ["v1", "meta"]:
-                return self._json(200, {"models": STORE.models or [], "model": STORE.default_model, "folders": folders(),
+                return self._json(200, {"models": STORE.models or [], "model": STORE.default_model,
                                         "claudeModels": STORE.claude_models or [], "claudeModel": STORE.claude_default,
+                                        "claudeEngines": claude_engines_meta(),
+                                        "agyEngines": agy_engines_meta(),
                                         "steering": steering()})
             if parts == ["v1", "control"]:
                 return self._json(200, control())
@@ -8720,17 +11337,22 @@ class Handler(BaseHTTPRequestHandler):
             if parts == ["v1", "settings"]:
                 return self._json(200, settings())
             if parts == ["v1", "instructions"]:
-                return self._json(200, instructions())
+                return self._json(200, instructions((q.get("target") or [""])[0].strip() or None))
             if parts == ["v1", "rules"]:
                 return self._json(200, rules())
             if len(parts) == 3 and parts[:2] == ["v1", "rules"]:
                 return self._json(200, rule(unquote(parts[2])))
             if parts == ["v1", "file"]:
-                return self._json(200, local_file((q.get("path") or [""])[0]))
+                off = int((q.get("offset") or ["0"])[0] or 0)
+                lim_raw = (q.get("limit") or [""])[0].strip()
+                lim = int(lim_raw) if lim_raw else None
+                tail = (q.get("tail") or ["0"])[0].strip().lower() in ("1", "true", "yes")
+                return self._json(200, local_file((q.get("path") or [""])[0], offset=off, limit=lim, tail=tail))
+            if parts == ["v1", "archive"]:
+                member = (q.get("member") or [""])[0].strip() or None
+                return self._json(200, archive_info((q.get("path") or [""])[0], member=member))
             if parts == ["v1", "events"]:
-                v_raw = (q.get("v") or ["1"])[0].strip()
-                version = int(v_raw) if v_raw else 1
-                return self._events(int((q.get("since") or ["0"])[0]), (q.get("boot") or [""])[0], version=version)
+                return self._events(int((q.get("since") or ["0"])[0]), (q.get("boot") or [""])[0])
         except ForbiddenError as e:
             return self._json(403, {"error": str(e)})
         except BodyTooLarge as e:
@@ -8753,9 +11375,195 @@ class Handler(BaseHTTPRequestHandler):
         try:
             body = self._body()
             if parts == ["v1", "sessions"]:
+                return self._json(200, {"boot": EVENTS.boot, "seq": EVENTS.seq, "sessions": STORE.list(),
+                                        "archived": STORE.archived_list(), "sections": STORE.org["sections"],
+                                        "asking": STORE.asking_here(), "appPrefs": app_prefs()})
+            if len(parts) == 3 and parts[:2] == ["v1", "sessions"]:
+                s = STORE.get(unquote(parts[2]))
+                limit_raw = (q.get("limit") or [""])[0].strip()
+                limit = None
+                if limit_raw:
+                    limit = int(limit_raw)
+                    if limit <= 0:
+                        raise ValueError("limit must be positive")
+                before = (q.get("before") or [""])[0].strip() or None
+                include_swarm = (q.get("include_swarm") or [""])[0].strip().lower() in ("1", "true", "yes")
+                with STORE.lock:
+                    s.read_db()
+                    detail, has_older, oldest_id = s.page(limit=limit, before=before, include_swarm=include_swarm)
+                    return self._json(200, {
+                        "boot": EVENTS.boot,
+                        "seq": EVENTS.seq,
+                        "has_older": has_older,
+                        "oldest_id": oldest_id,
+                        "session": detail,
+                    })
+            if parts == ["v1", "plugins", "overview"]:
+                return self._json(200, {"plugins": PLUGIN_STATS.overview()})
+            if len(parts) == 3 and parts[:2] == ["v1", "plugins"]:
+                days = int((q.get("days") or ["7"])[0])
+                return self._json(200, PLUGIN_STATS.detail(unquote(parts[2]), max(1, min(days, 90))))
+            if len(parts) == 4 and parts[:2] == ["v1", "plugins"] and parts[3] == "calls":
+                return self._json(200, {"calls": PLUGIN_STATS.calls(
+                    unquote(parts[2]), tool=(q.get("tool") or [""])[0] or None, limit=(q.get("limit") or ["50"])[0],
+                    failed=(q.get("failed") or [""])[0] in ("1", "true"))})
+            if len(parts) == 4 and parts[:2] == ["v1", "plugins"] and parts[3] == "icon":
+                icon = pluginstats.icon_path(unquote(parts[2]))
+                if not icon:
+                    raise KeyError(parts[2])
+                return self._serve_file(icon, os.stat(icon), "image/png", cache="private, max-age=86400")
+            if parts == ["v1", "complete", "commands"]:
+                sid = (q.get("session") or [""])[0].strip() or None
+                folder = (q.get("folder") or [""])[0].strip() or None
+                return self._json(200, {"commands": agy_commands(sid, folder)})
+            if len(parts) == 3 and parts[:2] == ["v1", "swarms"]:
+                coord = unquote(parts[2])
+                if not valid_sid(coord):
+                    raise KeyError(coord)
+                with STORE.lock:
+                    if coord not in STORE.swarms and coord in STORE.swarm_of:
+                        coord = STORE.swarm_of[coord]
+                    cs = STORE.sessions.get(coord)
+                    if coord not in STORE.swarms and coord not in STORE.children and \
+                            not (isinstance(cs, ClaudeSession) and cs.has_subagents):
+                        raise KeyError(coord)
+                    sw_detail = STORE.swarm_detail(coord)
+                    return self._json(200, {
+                        "boot": EVENTS.boot,
+                        "seq": EVENTS.seq,
+                        "board_has_older": sw_detail["board_has_older"],
+                        "board_oldest_seq": sw_detail.get("board_oldest_seq"),
+                        "swarm": sw_detail,
+                    })
+            if len(parts) == 5 and parts[:2] == ["v1", "swarms"] and parts[3] == "frames":
+                coord = unquote(parts[2])
+                frame_id = unquote(parts[4])
+                thumb = (q.get("thumb") or [""])[0].lower() in ("1", "true", "yes")
+                safe_path, st, content_type = STORE.swarm_frame_file(coord, frame_id)
+                return self._serve_file(safe_path, st, content_type, thumb=thumb, cache="private, max-age=3600")
+            if len(parts) == 4 and parts[:2] == ["v1", "sessions"] and parts[3] == "turn":
+                return self._json(200, turn_stats(STORE.get(unquote(parts[2])), int((q.get("step") or ["0"])[0])))
+            if len(parts) == 4 and parts[:2] == ["v1", "sessions"] and parts[3] == "info":
+                return self._json(200, session_info(STORE.get(unquote(parts[2]))))
+            if len(parts) == 4 and parts[:2] == ["v1", "sessions"] and parts[3] == "artifacts":
+                sid = unquote(parts[2])
+                if not valid_sid(sid):
+                    raise KeyError(sid)
+                arts = STORE.session_artifacts(sid, refresh=True)
+                return self._json(200, {"boot": EVENTS.boot, "seq": EVENTS.seq, "session": sid, "artifacts": arts})
+            if len(parts) >= 5 and parts[:2] == ["v1", "sessions"] and parts[3] == "artifacts":
+                sid = unquote(parts[2])
+                return self._json(200, STORE.artifact_detail(sid, parts[4:]))
+            if len(parts) >= 5 and parts[:2] == ["v1", "sessions"] and parts[3] == "brain":
+                sid = unquote(parts[2])
+                thumb = (q.get("thumb") or [""])[0].lower() in ("1", "true", "yes")
+                _, safe_path, st, content_type, _ = STORE.resolve_brain_file(sid, parts[4:])
+                return self._serve_file(safe_path, st, content_type, thumb=thumb, cache="private, max-age=3600")
+            if len(parts) == 5 and parts[:2] == ["v1", "sessions"] and parts[3] == "items":
+                item = STORE.get(unquote(parts[2])).full_item(unquote(parts[4]))
+                return self._json(200 if item else 404, {"item": item})
+            if len(parts) == 6 and parts[:2] == ["v1", "sessions"] and parts[3] == "media":
+                s = STORE.get(unquote(parts[2]))
+                step_m = re.fullmatch(r"s?(\d+)", unquote(parts[4]))
+                idx_s = unquote(parts[5])
+                if not step_m or not re.fullmatch(r"\d+", idx_s):
+                    return self._json(400, {"error": "invalid media path"})
+                thumb = (q.get("thumb") or [""])[0].lower() in ("1", "true", "yes")
+                data, mime = s.media_bytes(int(step_m.group(1)), int(idx_s), thumb=thumb)
+                return self._bytes(200, data, mime, cache="private, max-age=86400, immutable")
+            if len(parts) == 5 and parts[:2] == ["v1", "sessions"] and parts[3] == "uploads":
+                s = STORE.get(unquote(parts[2]))
+                filename = unquote(parts[4])
+                if (not filename or "/" in filename or "\\" in filename or "\x00" in filename
+                        or filename in (".", "..") or os.path.basename(filename) != filename):
+                    return self._json(400, {"error": "invalid filename"})
+                folder = os.path.join(UPLOADS, s.id)
+                safe_path = within_dir(folder, os.path.join(folder, filename))
+                if not safe_path or not os.path.isfile(safe_path):
+                    return self._json(404, {"error": "not found"})
+                with open(safe_path, "rb") as f:
+                    data = f.read()
+                mime = sniff_mime(data, "") or mimetypes.guess_type(filename)[0] or "application/octet-stream"
+                return self._bytes(200, data, mime, cache="private, max-age=86400, immutable")
+            if parts == ["v1", "telemetry"]:
+                return self._json(200, {"events": TELEMETRY.query(q)})
+            if parts == ["v1", "telemetry", "summary"]:
+                return self._json(200, TELEMETRY.summary(float((q.get("hours") or ["24"])[0])))
+            if parts == ["v1", "meta"]:
+                return self._json(200, {"models": STORE.models or [], "model": STORE.default_model,
+                                        "claudeModels": STORE.claude_models or [], "claudeModel": STORE.claude_default,
+                                        "claudeEngines": claude_engines_meta(),
+                                        "agyEngines": agy_engines_meta(),
+                                        "steering": steering()})
+            if parts == ["v1", "control"]:
+                return self._json(200, control())
+            if parts == ["v1", "usage"]:
+                return self._json(200, usage())
+            if parts == ["v1", "settings"]:
+                return self._json(200, settings())
+            if parts == ["v1", "instructions"]:
+                return self._json(200, instructions((q.get("target") or [""])[0].strip() or None))
+            if parts == ["v1", "rules"]:
+                return self._json(200, rules())
+            if len(parts) == 3 and parts[:2] == ["v1", "rules"]:
+                return self._json(200, rule(unquote(parts[2])))
+            if parts == ["v1", "file"]:
+                off = int((q.get("offset") or ["0"])[0] or 0)
+                lim_raw = (q.get("limit") or [""])[0].strip()
+                lim = int(lim_raw) if lim_raw else None
+                tail = (q.get("tail") or ["0"])[0].strip().lower() in ("1", "true", "yes")
+                return self._json(200, local_file((q.get("path") or [""])[0], offset=off, limit=lim, tail=tail))
+            if parts == ["v1", "archive"]:
+                member = (q.get("member") or [""])[0].strip() or None
+                return self._json(200, archive_info((q.get("path") or [""])[0], member=member))
+            if parts == ["v1", "events"]:
+                return self._events(int((q.get("since") or ["0"])[0]), (q.get("boot") or [""])[0])
+        except ForbiddenError as e:
+            return self._json(403, {"error": str(e)})
+        except BodyTooLarge as e:
+            return self._json(413, {"error": str(e)})
+        except KeyError:
+            return self._json(404, {"error": "not found"})
+        except ValueError as e:
+            return self._json(400, {"error": str(e)})
+        except AcpError as e:
+            return self._json(502, {"error": str(e)})
+        except Exception as e:
+            log("GET failed", traceback.format_exc())
+            return self._json(500, {"error": str(e)})
+        self._json(404, {"error": "not found"})
+
+    def _post(self):
+        url = urlparse(self.path)
+        q = parse_qs(url.query)
+        parts = [p for p in url.path.split("/") if p]
+        try:
+            body = self._body()
+            if parts == ["v1", "asr", "sessions"]:
+                sid = body.get("session_id")
+                sr = body.get("sample_rate", body.get("rate", 16000))
+                ch = body.get("channels", body.get("channel", 1))
+                fmt = str(body.get("format") or "pcm_s16le").strip().lower()
+                if fmt not in ("pcm_s16le", "pcm", "raw"):
+                    raise ValueError("unsupported audio format: %s" % fmt)
+                hotwords = build_asr_hotwords(sid)
+                mock_text = _decode_header_text(self.headers.get("X-ASR-Mock-Text"))
+                res = ASR.create_session(
+                    session_id=sid,
+                    hotwords=hotwords,
+                    context=build_asr_context(sid),
+                    sample_rate=sr,
+                    channels=ch,
+                    mock_text=mock_text,
+                    recording_dir=asr_recording_dir(),
+                )
+                return self._json(200, res)
+            if parts == ["v1", "sessions"]:
                 s = STORE.new_session((body.get("text") or "").strip(), body.get("cwd"), body.get("model"),
                                       body.get("attachments"), body.get("engine"), body.get("agent"),
-                                      body.get("by"))
+                                      body.get("by"), swarm=body.get("swarm"), worker=bool(body.get("worker")),
+                                      title=body.get("title"), pinned=bool(body.get("pinned")),
+                                      repo=body.get("repo"))
                 return self._json(200, {"session": s.summary()})
             if parts == ["v1", "sections"]:
                 if body.get("rename"):
@@ -8775,6 +11583,10 @@ class Handler(BaseHTTPRequestHandler):
                 s = STORE.get(unquote(parts[2]))
                 if parts[3] == "messages":
                     STORE.mark_board(s.id, body.get("agent"))
+                    if (not body.get("agent") and s.id not in STORE.board and s.source in ("cli", "claude")
+                            and s.role != "worker" and not s.subagent_of and not os.environ.get("RUNNER_NO_AGY")):
+                        eng = getattr(s, "account", "claude-code") if s.source == "claude" else STORE.agy_account_of(s.id)
+                        threading.Thread(target=STORE.on_board, args=(s, eng), daemon=True).start()
                     text = (body.get("text") or "").strip()
                     if not text and not body.get("attachments"):
                         return self._json(400, {"error": "text is empty"})
@@ -8782,6 +11594,12 @@ class Handler(BaseHTTPRequestHandler):
                         STORE.organize(s, {"archived": False})
                     item = STORE.send(s, text, body.get("attachments"), bool(body.get("invert")), by=body.get("by"))
                     return self._json(202, {"ok": True, "item": item})
+                if parts[3] == "error":
+                    text = (body.get("text") or "").strip()
+                    if not text:
+                        return self._json(400, {"error": "text is empty"})
+                    STORE.record_error(s, text)
+                    return self._json(200, {"ok": True})
                 if parts[3] == "read":
                     res = STORE.mark_read(s, device_id=body.get("device_id"))
                     return self._json(200, res)
@@ -8792,11 +11610,13 @@ class Handler(BaseHTTPRequestHandler):
                     STORE.cancel(s)
                     return self._json(200, {"ok": True})
                 if parts[3] == "model":
-                    STORE.set_model(s, body.get("model"))
+                    STORE.set_model(s, body.get("model"), engine=body.get("engine"), lazy=bool(body.get("lazy")))
                     return self._json(200, {"ok": True})
             if parts == ["v1", "board"]:
                 STORE.show_group(body)
                 return self._json(200, {"ok": True})
+            if parts == ["v1", "archived"]:
+                return self._json(200, {"ok": True, "archived": STORE.archive_known(body.get("sessions"))})
             if parts == ["v1", "board", "names"]:
                 STORE.board_directory(body)
                 return self._json(200, {"ok": True})
@@ -8808,10 +11628,10 @@ class Handler(BaseHTTPRequestHandler):
                     body.get("device_id"),
                     body.get("active_session"),
                     bool(body.get("active")),
+                    live_visible=body.get("live_visible"),
+                    live_sessions=body.get("live_sessions"),
                 )
                 return self._json(200, res)
-            if parts == ["v1", "telemetry"]:
-                return self._json(200, {"stored": TELEMETRY.from_client(body)})
             if parts == ["v1", "reports"]:
                 return self._json(200, save_report(body))
             if parts == ["v1", "prefs"]:
@@ -8822,15 +11642,15 @@ class Handler(BaseHTTPRequestHandler):
                 write_settings(body)
                 return self._json(200, settings())
             if parts == ["v1", "instructions"]:
-                return self._json(200, write_instructions(body))
+                return self._json(200, write_instructions(body, target=(q.get("target") or [""])[0].strip() or None))
             if len(parts) == 3 and parts[:2] == ["v1", "rules"]:
                 return self._json(200, write_rule(unquote(parts[2]), body))
             if len(parts) == 4 and parts[:2] == ["v1", "plugins"] and parts[3] == "check":
                 r = PLUGIN_STATS.check(unquote(parts[2]))
                 return self._json(200, {"check": r or PLUGIN_STATS.last_check(unquote(parts[2]))})
             if len(parts) == 3 and parts[:2] == ["v1", "plugins"]:
-                set_plugin(parts[2], bool(body.get("enabled")))
-                return self._json(200, settings())
+                set_plugin(unquote(parts[2]), bool(body.get("enabled")))
+                return self._json(200, {"plugin": PLUGIN_STATS.row(unquote(parts[2]))})
             if len(parts) == 3 and parts[:2] == ["v1", "requests"]:
                 STORE.answer(parts[2], body)
                 return self._json(200, {"ok": True})
@@ -8846,7 +11666,11 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError as e:
             return self._json(400, {"error": str(e)})
         except ReadOnly:
-            return self._json(409, {"error": "这个对话来自 Antigravity App，只能查看"})
+            return self._json(409, {"error": "这个对话是只读的"})
+        except Busy as e:
+            return self._json(503, {"error": str(e)})
+        except ConflictError as e:
+            return self._json(409, {"error": str(e)})
         except AcpError as e:
             return self._json(502, {"error": str(e)})
         except Exception as e:
@@ -8868,65 +11692,168 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(500, {"error": str(e)})
         self._json(404, {"error": "not found"})
 
-    def _events(self, since, boot, version=1):
+    def _events(self, since, boot):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Cache-Control", "no-cache")
         self.end_headers()
-        if boot and boot != EVENTS.boot:
+        # A client ahead of this log holds another boot's number, whatever boot it names: it reloads.
+        if (boot and boot != EVENTS.boot) or since > EVENTS.seq:
             since = -1
         start = now()
         sent, ended = 0, "rotated"
-        with EVENTS.subscribe(version):
-            try:
-                self.wfile.write(("retry: 2000\n: %s\n\n" % (" " * 2048)).encode())  # push past proxy buffers
+        try:
+            self.wfile.write(("retry: 2000\n: %s\n\n" % (" " * 2048)).encode())  # push past proxy buffers
+            self.wfile.flush()
+            while now() - start < 600:
+                if since < 0:
+                    batch, head_seq = None, EVENTS.seq
+                else:
+                    batch, head_seq = EVENTS.since_v(since, 15)
+                if batch is None:
+                    reset_ev = {"type": "reset", "boot": EVENTS.boot, "seq": EVENTS.seq}
+                    if STORE.models:
+                        reset_ev["models"] = STORE.models
+                    self.wfile.write(("data: %s\n\n" % json.dumps(reset_ev, ensure_ascii=False)).encode())
+                    since = head_seq
+                elif not batch:
+                    self.wfile.write(b": ping\n\n")
+                    since = head_seq
+                else:
+                    for ev in batch:
+                        self.wfile.write(("data: %s\n\n" % json.dumps(ev, ensure_ascii=False)).encode())
+                    sent += len(batch)
+                    since = head_seq
                 self.wfile.flush()
-                while now() - start < 600:
-                    if since < 0:
-                        batch, head_seq = None, EVENTS.seq
-                    else:
-                        batch, head_seq = EVENTS.since_v(since, 15, version=version)
-                    if batch is None:
-                        reset_ev = {"type": "reset", "boot": EVENTS.boot, "seq": EVENTS.seq}
-                        if STORE.models:
-                            reset_ev["models"] = STORE.models
-                        self.wfile.write(("data: %s\n\n" % json.dumps(reset_ev, ensure_ascii=False)).encode())
-                        since = head_seq
-                    elif not batch:
-                        self.wfile.write(b": ping\n\n")
-                        since = head_seq
-                    else:
-                        for ev in batch:
-                            self.wfile.write(("data: %s\n\n" % json.dumps(ev, ensure_ascii=False)).encode())
-                        sent += len(batch)
-                        since = head_seq
-                    self.wfile.flush()
-            except (BrokenPipeError, ConnectionResetError, socket.timeout, TimeoutError, OSError) as e:
-                ended = type(e).__name__
-        TELEMETRY.record("sse_end", ms=(now() - start) * 1000, ended=ended, events=sent, version=version)
+        except (BrokenPipeError, ConnectionResetError, socket.timeout, TimeoutError, OSError) as e:
+            ended = type(e).__name__
+        TELEMETRY.record("sse_end", ms=(now() - start) * 1000, ended=ended, events=sent)
 
 
-def main():
-    log("runner starting on", "%s:%d" % (HOST, PORT))
-    if not os.environ.get("RUNNER_NO_AGY"):  # a second copy for reading only, when testing
-        settle_queued_messages()
-        ACP.start()
-        ACP.get(HOME)  # warm: new chats without a folder and the quota come from here
-        CLAUDE.start()
-        AGY_LOG.start()
-        AGY_UPDATER.start()
+def raise_open_files():
+    """Lift the soft limit on open files to the hard one. launchd starts the runner on a Mac with 256, which every
+    open stream, socket, ACP pipe and conversation file shares; on 2026-12-03 an app reconnecting in a loop used them
+    up for 25 minutes, and with no file left the runner could not say whose a board call was, so new agents' first
+    calls went to stray outside agents (posas). macOS refuses more than OPEN_MAX (10240) per process."""
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    want = min(hard if hard != resource.RLIM_INFINITY else 1 << 20, 10240 if sys.platform == "darwin" else 1 << 20)
+    if soft < want:
+        with contextlib.suppress(ValueError, OSError):
+            resource.setrlimit(resource.RLIMIT_NOFILE, (want, hard))
+
+
+_SHUTDOWN_LOCK = threading.Lock()
+_SHUTDOWN_STARTED = False
+_RUNNER_LOCK_FD = None
+
+
+def _acquire_runner_lock(timeout=3.0):
+    """Hold an exclusive lock for this runner port before touching agyhost sockets, R2 state, or swarmd.
+    Opened with Python's default O_CLOEXEC so child agyhost and service processes never inherit it."""
+    if os.environ.get("RUNNER_NO_AGY"):
+        return None
     os.makedirs(STATE, exist_ok=True)
-    threading.Thread(target=STORE.pump, daemon=True).start()
-    PLUGIN_STATS.start()
-    if not os.environ.get("RUNNER_NO_AGY"):
-        link.start()
-        shared.start()
+    name = "runner.lock" if PORT == 41120 else "runner-%d.lock" % PORT
+    lock_path = os.path.join(STATE, name)
+    fd = open(lock_path, "a+")
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            fcntl.flock(fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fd.seek(0)
+            fd.truncate()
+            fd.write("%d\n" % os.getpid())
+            fd.flush()
+            return fd
+        except OSError:
+            if time.monotonic() >= deadline:
+                fd.close()
+                return False
+            time.sleep(0.2)
+
+
+def _bind_http_server(timeout=3.0):
+    """Bind 127.0.0.1:PORT before touching engine hosts, retrying briefly if an exiting runner is finishing."""
     ThreadingHTTPServer.daemon_threads = True
     # The default listen queue is 5. On macOS a connect beyond a full queue is answered with a reset at once, so a
     # moment where the accept loop waits for the GIL while a dozen turns poll at once killed link turns with
     # ECONNRESET (2026-12-02). 128 is the system's cap (kern.ipc.somaxconn).
     ThreadingHTTPServer.request_queue_size = 128
-    ThreadingHTTPServer((HOST, PORT), Handler).serve_forever()
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            return ThreadingHTTPServer((HOST, PORT), Handler)
+        except OSError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.2)
+
+
+def _begin_shutdown(reason, full):
+    """Gracefully exit the runner while keeping agyhost and running engine turns alive.
+    `full=False` (SIGUSR1, in-place restart via install.sh) leaves services running;
+    `full=True` (SIGTERM, container stop) stops services and flushes state."""
+    global _SHUTDOWN_STARTED
+    with _SHUTDOWN_LOCK:
+        if _SHUTDOWN_STARTED:
+            return
+        _SHUTDOWN_STARTED = True
+
+    def run():
+        log(reason + ": detaching engine hosts" + (" and flushing state" if full else " (in-place restart)"))
+        ACP.detach_all()
+        CLAUDE.detach_all()
+        with contextlib.suppress(Exception):
+            TELEMETRY.flush()
+        if r2state.ENABLED:
+            if full:
+                r2state.run_before_exit()
+                r2state.flush(90)
+            else:
+                r2state.abort_waits()
+                r2state.flush(8)
+        os._exit(0)
+
+    threading.Thread(target=run, daemon=False).start()
+
+
+def main():
+    global _RUNNER_LOCK_FD
+    log("runner starting on", "%s:%d" % (HOST, PORT))
+    raise_open_files()
+    os.makedirs(STATE, exist_ok=True)
+    # Acquire single-instance ownership and bind our HTTP port BEFORE touching agyhost sockets, R2 state,
+    # or swarmd so an overlapping start can never displace a live runner or disturb running engine hosts.
+    lock_fd = _acquire_runner_lock()
+    if lock_fd is False:
+        log("another runner holds the runner lock for port %d; exiting before touching engine hosts" % PORT)
+        sys.exit(1)
+    _RUNNER_LOCK_FD = lock_fd
+    try:
+        server = _bind_http_server()
+    except OSError as e:
+        log("could not bind %s:%d (%s); exiting before touching engine hosts" % (HOST, PORT, e))
+        sys.exit(1)
+    signal.signal(signal.SIGTERM, lambda *_: _begin_shutdown("SIGTERM", full=True))
+    if hasattr(signal, "SIGUSR1"):
+        signal.signal(signal.SIGUSR1, lambda *_: _begin_shutdown("SIGUSR1", full=False))
+    if not os.environ.get("RUNNER_NO_AGY"):  # a second copy for reading only, when testing
+        settle_queued_messages()
+        ACP.start()
+        ACP.get(HOME)  # warm: new chats without a folder and the quota come from here
+        CLAUDE.start()
+        threading.Thread(target=STORE._release_loop, daemon=True).start()
+        AGY_LOG.start()
+        AGY_UPDATER.start()
+    threading.Thread(target=STORE.pump, daemon=True).start()
+    PLUGIN_STATS.start()
+    if not os.environ.get("RUNNER_NO_AGY"):
+        r2state.BEFORE_EXIT.append(_save_claude_oauth_dirs)
+        r2state.start(STORE, register_signal=False)
+        link.start()
+        shared.start()
+        threading.Thread(target=_claude_oauth_keepalive, daemon=True, name="claude-oauth-keepalive").start()
+    server.serve_forever()
 
 
 if __name__ == "__main__":

@@ -20,11 +20,6 @@ class StampTest(unittest.TestCase):
             open(db + "-wal", "w").write("frames")
             self.assertNotEqual(uplink.stamp_of(s), bare)
 
-    def test_old_stamps_with_an_empty_wal_still_match(self):
-        self.assertTrue(uplink.same_stamp("10:5|11:0|-|[]", "10:5|-|-|[]"))
-        self.assertFalse(uplink.same_stamp("10:5|11:7|-|[]", "10:5|-|-|[]"))
-        self.assertFalse(uplink.same_stamp(None, "10:5|-|-|[]"))
-
 
 class ToSendTest(unittest.TestCase):
     items = [({"id": 1}, 11), ({"id": 2}, 22), ({"id": 3}, 33)]

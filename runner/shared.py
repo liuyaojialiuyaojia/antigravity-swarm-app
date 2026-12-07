@@ -19,6 +19,8 @@ import urllib.request
 
 HOME = os.path.expanduser("~")
 STATE = os.path.join(HOME, ".local", "share", "agentix")
+
+
 def swarmd_url():
     """HTTP base URL of swarmd, from AGENTIX_SWARMD / AGENTIX_SWARMD_HTTP or ~/.config/agentix/swarmd."""
     raw = (os.environ.get("AGENTIX_SWARMD_HTTP") or os.environ.get("AGENTIX_SWARMD") or "").strip()
@@ -40,16 +42,44 @@ TOKEN = b"{{HOME}}"
 LIMIT = 1_000_000  # bytes of one file; swarmd keeps a file in one row
 # Folders end with a slash. Everything is relative to the home folder.
 ROOTS = (
+    "AGENTS.md",
     ".gemini/AGENTS.md", ".gemini/antigravity-cli/settings.json", ".gemini/bin/",
     ".gemini/config/config.json", ".gemini/config/hooks.json", ".gemini/config/mcp_config.json", ".gemini/config/skills.json",
     ".gemini/config/rules/", ".gemini/config/skills/", ".gemini/config/agents/", ".gemini/config/plugins/",
     ".claude/CLAUDE.md", ".claude/settings.json", ".claude/keybindings.json", ".claude/hooks/", ".claude/skills/", ".claude/agents/",
     ".claude/commands/",
 )
+# In containers (AGENTIX_INSTANCE set), bootstrap.py reconciles Antigravity plugins, their hooks,
+# skills.json, config.json plugin switches and CLIs from the `environment` config. Non-container machines
+# (such as the work Mac) do not run bootstrap.py and continue syncing these through shared.py.
+CONTAINER_ENV_ROOTS = (
+    ".gemini/config/plugins/",
+    ".gemini/config/hooks.json",
+    ".gemini/config/skills.json",
+    ".gemini/config/config.json",
+    ".gemini/bin/",
+)
 # Claude Code fetches `synced` from the account.
 SKIP = (".claude/skills/synced/", "/node_modules/", "/__pycache__/",
         "/.git/", "/.trash/", ".DS_Store")
 NUDGE = threading.Event()  # swarmd said another machine changed something
+
+
+def _in_container():
+    return bool(os.environ.get("AGENTIX_INSTANCE"))
+
+
+def is_excluded(path):
+    """True when `path` is owned by `environment`/bootstrap.py on this machine rather than shared.py."""
+    if not _in_container():
+        return False
+    return any(path.startswith(root) if root.endswith("/") else path == root for root in CONTAINER_ENV_ROOTS)
+
+
+def active_roots():
+    if not _in_container():
+        return ROOTS
+    return tuple(root for root in ROOTS if root not in CONTAINER_ENV_ROOTS)
 
 
 def log(*args):
@@ -90,13 +120,15 @@ def files():
     found = {}
 
     def add(path):
+        if is_excluded(path):
+            return
         full = os.path.join(HOME, path)
         if any(part in "/" + path for part in SKIP) or os.path.islink(full) or not os.path.isfile(full):
             return
         st = os.stat(full)
         if st.st_size <= LIMIT:
             found[path] = (st.st_mtime, st.st_size)
-    for root in ROOTS:
+    for root in active_roots():
         if not root.endswith("/"):
             add(root)
             continue
@@ -172,16 +204,20 @@ class Shared:
 
     def changed(self):
         here = self.here()
-        return here.keys() != self.state.keys() or any(here[path] != self.state[path]["hash"] for path in here)
+        tracked = {path: info for path, info in self.state.items() if not is_excluded(path)}
+        return here.keys() != tracked.keys() or any(here[path] != tracked[path]["hash"] for path in here)
 
     def agree(self, path, digest):
         st = os.stat(os.path.join(HOME, path))
         self.state[path] = {"hash": digest, "mtime": st.st_mtime, "size": st.st_size}
 
     def sync(self):
-        remote = call()["files"]
-        if not remote:
+        raw_remote = call()["files"]
+        if not raw_remote:
             self.state = {}  # swarmd has nothing (the first machine, or its store was emptied): this machine's files go up
+        remote = {path: digest for path, digest in raw_remote.items() if not is_excluded(path)}
+        for path in [p for p in self.state if is_excluded(p)]:
+            self.state.pop(path, None)
         here = self.here()
         put, gone, fetch, drop = [], [], [], []
         for path in set(here) | set(remote) | set(self.state):
@@ -239,5 +275,5 @@ class Shared:
 
 
 def start():
-    if (SWARMD or swarmd_url()) and os.path.exists(os.path.join(HOME, ".config", "agentix", "runner.key")) and os.path.exists(os.path.join(HOME, ".config", "agentix", "machine")):
+    if os.path.exists(os.path.join(HOME, ".config", "agentix", "runner.key")) and os.path.exists(os.path.join(HOME, ".config", "agentix", "machine")):
         threading.Thread(target=Shared().run, daemon=True).start()

@@ -5,7 +5,7 @@
 
 Reads every conversation the way the runner does (it imports the runner for that, without starting it, so
 the running the runner is left alone) and pushes each one's summary and slim transcript items to
-your swarmd /sync endpoint. A conversation whose files have not changed since it was pushed
+https://agentix.example.com/sync. A conversation whose files have not changed since it was pushed
 is skipped, and of one that changed only the items that are new or different are sent (SENT remembers a
 digest of each item pushed); the whole conversation goes again only when swarmd's copy does not match what
 SENT says it holds. `--dry` only counts.
@@ -46,16 +46,6 @@ def stamp_of(s):
     return "|".join(parts) + "|" + mine
 
 
-def same_stamp(old, new):
-    """Stamps written before empty -wal files were ignored read "<mtime>:0" where they now read "-"."""
-    if old is None:
-        return False
-    parts = old.split("|")
-    if len(parts) > 1 and parts[1].endswith(":0"):
-        parts[1] = "-"
-    return "|".join(parts) == new
-
-
 def load_sent():
     try:
         with open(SENT) as f:
@@ -91,19 +81,17 @@ def main():
     have, counts = manifest["stamps"], manifest.get("counts") or {}
     sent = load_sent()
     sessions = sorted(store.sessions.values(), key=lambda s: -(s.updated or 0))
-    if not dry:
-        call("POST", "meta", {"sections": store.org["sections"], "prefs": runner.app_prefs()})
     print(len(sessions), "conversations here,", len(have), "in swarmd", flush=True)
     total = {"pushed": 0, "whole": 0, "skipped": 0, "items": 0, "characters": 0, "cut": 0, "failed": 0}
     for n, s in enumerate(sessions):
         try:
             stamp = stamp_of(s)
-            if same_stamp(have.get(s.id), stamp):
+            if have.get(s.id) == stamp:
                 total["skipped"] += 1
                 continue
             with store.lock:
                 s.read_db()
-                detail = s.detail(slim=True, include_swarm=False)
+                detail = s.detail()
                 summary = s.summary()
                 worker = s.role == "worker"
             items = detail.pop("items")

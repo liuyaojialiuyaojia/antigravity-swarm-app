@@ -1,4 +1,4 @@
-// Pure helpers: names, channels, mentions, the machine:path and engine/model spellings, plain-text helpers.
+// Pure helpers: names, channels, mentions, engine/model spellings, plain-text helpers.
 
 export const RESERVED = new Set(["user", "all", "agentix", "system"]);
 
@@ -34,24 +34,6 @@ export function mentions(text: string): string[] {
   return out;
 }
 
-export interface Place { machine: string; path: string }
-
-/** "path", "machine:path" or "machine:" against the caller's own place. */
-export function parseCwd(input: string | undefined, own: Place | null, machines: Record<string, { home: string }>): Place | string {
-  const text = (input ?? "").trim();
-  if (!text) return own ?? "cwd is required: write machine:path";
-  const colon = text.indexOf(":");
-  if (colon > 0 && text.slice(0, colon) in machines) {
-    const machine = text.slice(0, colon);
-    return { machine, path: text.slice(colon + 1).trim() || machines[machine].home || "~" };
-  }
-  if (colon > 0 && /^[a-z0-9][a-z0-9-]*$/i.test(text.slice(0, colon)) && !text.slice(colon + 1).startsWith("\\")) {
-    return `unknown machine "${text.slice(0, colon)}"`;
-  }
-  if (!own) return "cwd needs a machine: write machine:path";
-  return { machine: own.machine, path: text };
-}
-
 export interface EngineInfo { models: string[]; default: string }
 export interface Model { engine: string; model: string }
 
@@ -72,6 +54,19 @@ export function parseModel(input: string | undefined, own: Model | null, engines
   return { engine: own.engine, model: text };
 }
 
+/** Two engines belong to the same family when they share transcripts on disk and can resume in place:
+ *  the accounts of one engine (`claude-code` / `claude-code-2`, `antigravity` / `antigravity-2`).
+ *  Switching within a family keeps the agent's conversation; across families it gets a new one. */
+export function sameEngineFamily(a: string, b: string): boolean {
+  if (a === b) return true;
+  const family = (e: string) => {
+    if (e === "claude-code" || e.startsWith("claude-code-")) return "claude-code";
+    if (e === "antigravity" || e.startsWith("antigravity-")) return "antigravity";
+    return e;
+  };
+  return family(a) === family(b);
+}
+
 export function cut(text: string, limit: number): string {
   const flat = text.replace(/\s+/g, " ").trim();
   return flat.length <= limit ? flat : `${flat.slice(0, limit)} … (cut, ${text.length} characters in full)`;
@@ -79,4 +74,15 @@ export function cut(text: string, limit: number): string {
 
 export function stamp(ts: number): string {
   return new Date(ts + 8 * 3600_000).toISOString().slice(0, 16).replace("T", " ");
+}
+
+/** `find`'s answer, asked again after each of `delays` (ms) while it has none. */
+export async function retried<T>(find: () => Promise<T | undefined>, delays: number[], sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))): Promise<T | undefined> {
+  let found = await find();
+  for (const ms of delays) {
+    if (found) break;
+    await sleep(ms);
+    found = await find();
+  }
+  return found;
 }

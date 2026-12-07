@@ -43,9 +43,6 @@ struct ChatView: View {
 
     @State private var showInfo = UserDefaults.standard.bool(forKey: "info")
     @State private var shown = 80
-    /// A member this chat's next message goes to instead (⇧⌘2).
-    @State private var target: Member?
-    @State private var picking = false
     @State private var selectedStep: Item?
     @State private var selectedBoard: BoardMessage?
     @State private var reasoningFrom: ReasoningTurn?
@@ -108,7 +105,6 @@ struct ChatView: View {
         var readOnlyText: String
         var model: String?
         var models: [ModelInfo]
-        var target: Member?
         var members: [Member]
         /// Each member's state from `AppModel.agentState`, by conversation.
         var memberStates: [String: AgentState]
@@ -116,11 +112,15 @@ struct ChatView: View {
         var memberLooks: [String: Look]
         var artifacts: [ArtifactSummary]
         var progress: WorkProgress?
+        var liveSummary: LiveSummary?
         var hasOlder: Bool
         var refreshing: Bool
         var connection: String
         var look: Look
         var lookState: AgentState?
+        var nextWake: Double?
+        var nextWakeTitle: String?
+        var backgroundTasks: [BackgroundTask]
     }
 
     private var syncToken: Int {
@@ -138,10 +138,10 @@ struct ChatView: View {
         h.combine(model.isRefreshing(sessionID))
         h.combine(model.artifacts(for: sessionID))
         h.combine(model.progress(for: sessionID))
+        h.combine(model.liveSummary(for: sessionID))
         h.combine(swarm?.members)
         h.combine(swarm?.members.map { model.agentState($0) })
         h.combine(member?.model)
-        h.combine(target)
         h.combine(title)
         h.combine(summary?.model)
         h.combine(model.meta?.models)
@@ -209,13 +209,11 @@ struct ChatView: View {
     private var headerState: AgentState? { model.agentState(sessionID) }
 
 #if targetEnvironment(macCatalyst)
-    /// On the Mac the header capsule sits centred in the toolbar's row, laid out from the top of the
+    /// On the Mac the header label sits centred in the toolbar's row, laid out from the top of the
     /// safe area (the bottom of the toolbar), between the bar's round buttons on either side. On
-    /// iPhone and iPad it is the toolbar's principal item instead (`toolbar`): a view laid over the
-    /// bar from below never gets the tap, the navigation bar above it takes it and scrolls the
-    /// transcript to the top.
+    /// iPhone and iPad it is the toolbar's principal item instead (`toolbar`).
     private var header: some View {
-        ChatHeader(title: title, id: sessionID)
+        ChatHeader(title: title)
             .frame(maxWidth: 360)
             // Clear of the bar's round buttons (16 + 44.7 pt) by the gap the bar itself leaves
             // between two buttons.
@@ -223,7 +221,7 @@ struct ChatView: View {
             .padding(.top, -ChatHeader.lift)
             .frame(maxWidth: .infinity)
             // A chat list tap opens the chat inside the drawer's animation: without this the old and
-            // new names cross-fade in the capsule for a few frames.
+            // new names cross-fade for a few frames ("Team" over "Iris").
             .transaction(value: sessionID) { $0.animation = nil }
     }
 #endif
@@ -277,15 +275,6 @@ struct ChatView: View {
                     handle(signal.value)
                 }
             }
-            .confirmationDialog("Message", isPresented: $picking) {
-                ForEach(targets) { m in
-                    Button(m.label) {
-                        target = m
-                        host.sendCommand("setTarget", payload: ChatWebHost.serializeTarget(m, look: model.look(of: m.conversation ?? m.id)))
-                        host.sendCommand("focus")
-                    }
-                }
-            }
             .onAppear {
                 updateVisibleSession(to: sessionID)
                 shown = model.shownItems[sessionID] ?? 80
@@ -308,12 +297,10 @@ struct ChatView: View {
                 host.releaseOwner(hostOwnerID, hide: inPane)
                 updateVisibleSession(to: nil)
                 if inPane { nav.keys.paneFocused = false }
-                target = nil
             }
             .onChange(of: sessionID) { _, newID in
                 updateVisibleSession(to: newID)
                 shown = model.shownItems[newID] ?? 80
-                target = nil
                 host.claimOwner(hostOwnerID)
                 bindHost()
                 syncHost(forceFull: true)
@@ -393,27 +380,11 @@ struct ChatView: View {
         return "claude"
     }
 
-    /// The folder a conversation runs in, as the composer's location shows it: the last path part,
-    /// or the machine's name for another machine's home ("<machine>:~").
-    private static func folderLabel(_ cwd: String?) -> String {
-        guard let cwd, !cwd.isEmpty else { return "" }
-        var path = cwd
-        if !cwd.hasPrefix("/"), !cwd.hasPrefix("~"), let colon = cwd.firstIndex(of: ":") {
-            path = String(cwd[cwd.index(after: colon)...])
-            if path.isEmpty || path == "~" { return String(cwd[..<colon]) }
-        }
-        return (path as NSString).lastPathComponent
-    }
-
     private static func filteredTransientItems(_ transient: [Item], against committed: [Item]) -> [Item] {
         guard !transient.isEmpty else { return [] }
         let liveTail = transient.filter { $0.local == nil && $0.live == true && ($0.kind == "agent" || $0.kind == "thought") }
-        // A real live model response stays within the runner's 4-item tail cap. A burst of 5+ live
-        // thought/agent items (e.g. from an older runner during async `session/load` history replay)
-        // must be dropped so it never floods or evicts the real transcript.
-        let suppressAllLiveTail = liveTail.count > 4
         let committedByKind: [String: [String]] = {
-            guard !suppressAllLiveTail, !liveTail.isEmpty else { return [:] }
+            guard !liveTail.isEmpty else { return [:] }
             var map: [String: [String]] = [:]
             for item in committed where item.kind == "agent" || item.kind == "thought" {
                 let text = item.body.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -427,7 +398,6 @@ struct ChatView: View {
             guard item.local == nil && item.live == true && (item.kind == "agent" || item.kind == "thought") else {
                 return true
             }
-            if suppressAllLiveTail { return false }
             let text = item.body.trimmingCharacters(in: .whitespacesAndNewlines)
             if text.count >= 24, let existing = committedByKind[item.kind],
                existing.contains(where: { $0.hasPrefix(text) || ($0.count >= 80 && text.hasPrefix($0)) }) {
@@ -476,17 +446,20 @@ struct ChatView: View {
             readOnlyText: readOnlyText,
             model: currentModel,
             models: models,
-            target: target,
             members: members,
             memberStates: memberStates,
             memberLooks: memberLooks,
             artifacts: artifacts,
             progress: model.progress(for: sessionID),
+            liveSummary: model.liveSummary(for: sessionID),
             hasOlder: hasOlder,
             refreshing: model.isRefreshing(sessionID),
             connection: connection ?? "",
             look: look,
-            lookState: headerState
+            lookState: headerState,
+            nextWake: detail?.state.nextWake,
+            nextWakeTitle: detail?.state.nextWakeTitle,
+            backgroundTasks: detail?.state.backgroundTasks ?? []
         )
 
         let hasDetail = detail != nil
@@ -508,7 +481,7 @@ struct ChatView: View {
 
         if needsFull {
             let isWorker = (summary?.isWorker ?? false) || member != nil
-            let placeholder = target.map { _ in "Message" } ?? (isWorker && !title.isEmpty ? "Message \(title)" : "Reply")
+            let placeholder = isWorker && !title.isEmpty ? "Message \(title)" : "Reply"
             host.setSession(
                 sessionId: sessionID,
                 title: title,
@@ -523,20 +496,22 @@ struct ChatView: View {
                 isWorker: isWorker,
                 model: currentModel,
                 models: models,
-                engine: Self.engine(of: currentModel, claudeModels: model.meta?.claudeModels ?? []),
-                folder: Self.folderLabel(summary?.cwd),
-                target: target,
+                engine: Self.engine(of: currentModel, claudeModels: model.meta?.claudeEngines?.flatMap(\.models) ?? []),
                 items: visible,
                 members: members,
                 memberStates: memberStates,
                 memberLooks: memberLooks,
                 artifacts: artifacts,
                 progress: snapshot.progress,
+                liveSummary: snapshot.liveSummary,
                 hasOlder: hasOlder,
                 refreshing: snapshot.refreshing,
                 connection: snapshot.connection,
                 draft: model.drafts[sessionID] ?? "",
-                look: ChatWebHost.serializeLook(snapshot.look, state: snapshot.lookState)
+                look: ChatWebHost.serializeLook(snapshot.look, state: snapshot.lookState),
+                nextWake: snapshot.nextWake,
+                nextWakeTitle: snapshot.nextWakeTitle,
+                backgroundTasks: snapshot.backgroundTasks
             )
             lastSessionID = sessionID
             lastHadDetail = hasDetail
@@ -566,9 +541,6 @@ struct ChatView: View {
             if prev.models != snapshot.models {
                 fields["models"] = snapshot.models.map { ["id": $0.id, "name": $0.label] }
             }
-            if prev.target != snapshot.target {
-                fields["target"] = snapshot.target.map { ChatWebHost.serializeTarget($0, look: snapshot.memberLooks[$0.name] ?? Looks.member($0)) } ?? NSNull()
-            }
             if prev.members != snapshot.members || prev.memberStates != snapshot.memberStates || prev.memberLooks != snapshot.memberLooks {
                 let states = snapshot.memberStates
                 fields["members"] = ChatWebHost.serializeMembers(snapshot.members, looks: snapshot.memberLooks) { states[$0.id] ?? .idle }
@@ -577,11 +549,21 @@ struct ChatView: View {
                 fields["artifacts"] = ChatWebHost.serializeArtifacts(snapshot.artifacts)
             }
             if prev.progress != snapshot.progress { fields["progress"] = snapshot.progress?.json ?? NSNull() }
+            if prev.liveSummary != snapshot.liveSummary { fields["liveSummary"] = snapshot.liveSummary?.json ?? NSNull() }
             if prev.hasOlder != snapshot.hasOlder { fields["hasOlder"] = snapshot.hasOlder }
             if prev.refreshing != snapshot.refreshing { fields["refreshing"] = snapshot.refreshing }
             if prev.connection != snapshot.connection { fields["connection"] = snapshot.connection }
             if prev.look != snapshot.look || prev.lookState != snapshot.lookState {
                 fields["look"] = ChatWebHost.serializeLook(snapshot.look, state: snapshot.lookState)
+            }
+            if prev.nextWake != snapshot.nextWake {
+                fields["nextWake"] = snapshot.nextWake ?? NSNull()
+            }
+            if prev.nextWakeTitle != snapshot.nextWakeTitle {
+                fields["nextWakeTitle"] = snapshot.nextWakeTitle ?? NSNull()
+            }
+            if prev.backgroundTasks != snapshot.backgroundTasks {
+                fields["backgroundTasks"] = ChatWebHost.serializeBackgroundTasks(snapshot.backgroundTasks)
             }
         }
 
@@ -602,17 +584,14 @@ struct ChatView: View {
     private func handleWebAction(_ action: WebAction) {
         NotificationManager.shared.recordInteraction()
         switch action {
-        case .send(let rawText, let mode, let targetId, let incoming):
+        case .send(let rawText, let mode, let incoming):
             let text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
             let files = incoming.compactMap { $0.resolve() }
             guard !text.isEmpty || !files.isEmpty else { return }
-            // The member is the "@name " tag the draft starts with; deleting the tag sends here.
-            let to = targetId ?? sessionID
-            target = nil
             model.drafts[sessionID] = ""
             // Enter = steer (invert: false), Cmd+Enter = queue (invert: true).
             let invert = (mode == "queue")
-            Task { await model.send(to, text: text, attachments: files, invert: invert) }
+            Task { await model.send(sessionID, text: text, attachments: files, invert: invert) }
 
         case .createSession:
             break
@@ -640,7 +619,7 @@ struct ChatView: View {
             guard !m.isEmpty else { return }
             Task { await model.setModel(sessionID, model: m) }
 
-        case .setMode, .setFolder:
+        case .setMode:
             break
 
         case .openSession(let sid):
@@ -748,7 +727,11 @@ struct ChatView: View {
             }
             nav.openFile(FileRef(path: path, lineStart: lineStart, lineEnd: lineEnd), in: nav.active ?? sessionID)
 
-        case .mapSelect:
+        case .openAgentMenu(let sid, let rect):
+            let target = (sid?.isEmpty == false ? sid! : sessionID)
+            AgentMenu.present(id: target, in: host.webView, rect: rect, model: model, nav: nav)
+
+        case .fileState, .loadFileChunk, .openArchiveMember:
             break
         }
     }
@@ -775,7 +758,7 @@ struct ChatView: View {
     private var toolbar: some ToolbarContent {
 #if !targetEnvironment(macCatalyst)
         ToolbarItem(placement: .principal) {
-            ChatHeader(title: title, id: sessionID)
+            ChatHeader(title: title)
                 .frame(maxWidth: 360)
                 .transaction(value: sessionID) { $0.animation = nil }
         }
@@ -783,7 +766,7 @@ struct ChatView: View {
 #endif
         if nav.hasDrawer {
             ToolbarItem(placement: .topBarLeading) {
-                Button { nav.toggle() } label: { RoundIcon(symbol: RoundIcon.chats) }
+                Button { nav.toggle() } label: { RoundIcon(glyph: .chats) }
                     .buttonBorderShape(.circle)
                     .accessibilityLabel("Chats")
             }
@@ -791,10 +774,10 @@ struct ChatView: View {
         if !nav.split {
             ToolbarItem(placement: .primaryAction) {
                 Button { toggleMembers() } label: {
-                    RoundIcon(symbol: PaneSafariBar.sidebarSymbol)
+                    RoundIcon(glyph: .pane)
                         .overlay(alignment: .topTrailing) {
-                            if let swarm, swarm.members.contains(where: { model.agentState($0).isBusy || model.agentState($0) == .asking }) {
-                                Circle().fill(swarm.members.contains { model.agentState($0) == .asking } ? Color.orange : .green)
+                            if let swarm, model.hasAskingWorker(in: swarm.id) || swarm.members.contains(where: { model.agentState($0).isBusy }) {
+                                Circle().fill(model.hasAskingWorker(in: swarm.id) ? Color.orange : .green)
                                     .frame(width: 8, height: 8)
                                     .offset(x: 4, y: -4)
                             }
@@ -812,13 +795,6 @@ struct ChatView: View {
         model.connectionTrouble && model.loadedOnce ? "Reconnecting" : nil
     }
 
-    /// Who ⇧⌘2 can message from here: the swarm's live members other than this chat.
-    private var targets: [Member] {
-        (swarm?.members ?? []).filter {
-            $0.conversation != nil && $0.conversation != sessionID && !$0.isSubagent && !["stopped", "killed"].contains($0.state)
-        }
-    }
-
     private func handle(_ command: ChatCommand) {
         switch command {
         case .members: toggleMembers()
@@ -827,7 +803,6 @@ struct ChatView: View {
         case .attach: showFiles = true
         case .queue: host.sendCommand("submitQueue")
         case .stop: host.sendCommand("stop")  // through the page, which shows it at once
-        case .messageMember: if !targets.isEmpty { picking = true }
         }
     }
 }

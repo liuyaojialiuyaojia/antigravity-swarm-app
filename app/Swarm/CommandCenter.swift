@@ -1,6 +1,9 @@
+#if targetEnvironment(macCatalyst)
+import ObjectiveC.runtime
+#endif
 import SwiftUI
 
-/// ⌘K: one field for every agent and every command (VS Code's command palette). Without a prefix it
+/// ⌘P / ⇧⌘P / ⌘O: one field for every agent and every command (VS Code's command palette). Without a prefix it
 /// mixes agents and commands; ">" keeps to commands, "@" to agents. Commands act on the agent shown
 /// at the left of the field: the conversation the keyboard was in, or an agent picked with ⇥. A
 /// command that needs more (a name, a model, a section) carries on in the same field.
@@ -9,11 +12,15 @@ struct CommandCenter: View {
     @Environment(Nav.self) private var nav
     @Environment(\.openWindow) private var openWindow
     let request: PaletteRequest
-    /// The step a key opened it in (⌥⌘R): Esc there closes it instead of going back.
+    /// The step a key opened it in (⇧⌘R): Esc there closes it instead of going back.
     let step: CommandStep?
 
     @State private var query: String
+    @State private var selection: TextSelection?
+    @State private var keepPrefixCaret: Bool
     @State private var picked = 0
+    @State private var moveStep = 0
+    @State private var moveSignal = 0
     @State private var target: String?
     @State private var stack: [CommandStep]
     @State private var queries: [String] = []
@@ -28,8 +35,13 @@ struct CommandCenter: View {
         _stack = State(initialValue: step.map { [$0] } ?? [])
         if case .input(_, _, let initial, _)? = step {
             _query = State(initialValue: initial)
+            _selection = State(initialValue: nil)
+            _keepPrefixCaret = State(initialValue: false)
         } else {
-            _query = State(initialValue: step == nil ? request.prefix : "")
+            let initial = step == nil ? request.prefix : ""
+            _query = State(initialValue: initial)
+            _selection = State(initialValue: initial.isEmpty ? nil : TextSelection(insertionPoint: initial.endIndex))
+            _keepPrefixCaret = State(initialValue: !initial.isEmpty)
         }
     }
 
@@ -168,9 +180,34 @@ struct CommandCenter: View {
             if let q = nav.keys.paletteQuery { query += q; nav.keys.paletteQuery = nil }
             if case .pick(_, let choices)? = stack.last { picked = choices.firstIndex(where: \.checked) ?? 0 }
             focused = true
+            if keepPrefixCaret { collapseCaretToEndSoon() }
+#if targetEnvironment(macCatalyst)
+            MacPaletteKeyMonitor.shared.start(owner: request.id) { delta in
+                moveStep = delta
+                moveSignal &+= 1
+            }
+#endif
         }
-        .onChange(of: query) { _, _ in
-            if case .pick? = stack.last, query.isEmpty { return }
+#if targetEnvironment(macCatalyst)
+        .onDisappear {
+            MacPaletteKeyMonitor.shared.stop(owner: request.id)
+        }
+        .onChange(of: moveSignal) { _, _ in
+            if moveStep != 0 { move(moveStep, rows) }
+        }
+#endif
+        .onChange(of: focused) { _, isFocused in
+            if isFocused, keepPrefixCaret { collapseCaretToEndSoon() }
+        }
+        .onChange(of: selection) { _, next in
+            guard keepPrefixCaret, stack.isEmpty, query == ">" || query == "@",
+                  let next, !next.isInsertion else { return }
+            keepPrefixCaret = false
+            selection = TextSelection(insertionPoint: query.endIndex)
+        }
+        .onChange(of: query) { _, next in
+            if keepPrefixCaret, next != ">" && next != "@" { keepPrefixCaret = false }
+            if case .pick? = stack.last, next.isEmpty { return }
             picked = 0
         }
     }
@@ -179,7 +216,7 @@ struct CommandCenter: View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
                 lead
-                TextField(placeholder, text: $query)
+                TextField(placeholder, text: $query, selection: $selection)
                     .font(.ui(size: 18))
                     .textFieldStyle(.plain)
                     .autocorrectionDisabled()
@@ -188,15 +225,6 @@ struct CommandCenter: View {
                     .onSubmit { submit(rows) }
                     .onKeyPress(.downArrow) { move(1, rows); return .handled }
                     .onKeyPress(.upArrow) { move(-1, rows); return .handled }
-                    // ⌃N and ⌃P, as ↓ and ↑ (the user moves through every list with them).
-                    .onKeyPress(phases: .down) { press in
-                        guard press.modifiers.contains(.control), !press.modifiers.contains(.command) else { return .ignored }
-                        switch press.key.character {
-                        case "n", "\u{0E}": move(1, rows); return .handled
-                        case "p", "\u{10}": move(-1, rows); return .handled
-                        default: return .ignored
-                        }
-                    }
                     .onKeyPress(.tab) { retarget(rows) ? .handled : .ignored }
                     .onKeyPress(.escape) { back(closing: true); return .handled }
                     .onKeyPress(.delete) {
@@ -225,6 +253,13 @@ struct CommandCenter: View {
         .background {
             // Esc closes it wherever the focus is.
             Button("Close") { back(closing: true) }.keyboardShortcut(.cancelAction).hidden()
+#if !targetEnvironment(macCatalyst)
+            // ⌃N and ⌃P move through every Command Center list on iPadOS/iOS external keyboards.
+            if !rows.isEmpty {
+                Button("Next") { move(1, rows) }.keyboardShortcut("n", modifiers: .control).hidden()
+                Button("Previous") { move(-1, rows) }.keyboardShortcut("p", modifiers: .control).hidden()
+            }
+#endif
         }
     }
 
@@ -240,15 +275,8 @@ struct CommandCenter: View {
                 .fixedSize()
         } else if let target, query.first != "@" {
             let agent = AgentFacts(id: target, model: model)
-            HStack(spacing: 5) {
-                AgentIcon(look: agent.look, size: 16)
-                Text(agent.name).font(.ui(size: 14, weight: .medium)).lineLimit(1)
-            }
-            .padding(.leading, 5)
-            .padding(.trailing, 9)
-            .padding(.vertical, 4)
-            .background(Color.primary.opacity(0.07), in: Capsule())
-            .frame(maxWidth: 180, alignment: .leading)
+            AgentSpan(look: agent.look, name: agent.name, size: 14, height: 26)
+                .frame(maxWidth: 180, alignment: .leading)
             .fixedSize(horizontal: true, vertical: false)
         }
     }
@@ -284,7 +312,7 @@ struct CommandCenter: View {
             .frame(width: 22, height: 22)
             Text(row.title).font(.ui(size: 15)).lineLimit(1)
             if let detail = row.detail {
-                model.agentText(detail, size: 13).font(.ui(size: 13)).foregroundStyle(Color.ink2).lineLimit(1)
+                model.agentText(detail, size: 13).font(.ui(size: 13)).foregroundStyle(Color.ink2).lineLimit(1).agentSpans()
             }
             Spacer(minLength: 8)
             if row.checked {
@@ -384,7 +412,21 @@ struct CommandCenter: View {
         guard stack.isEmpty, picked < rows.count, case .agent = rows[picked].kind else { return false }
         target = rows[picked].id
         query = ">"
+        keepPrefixCaret = true
+        collapseCaretToEndSoon()
         return true
+    }
+
+    /// Places the caret after a mode prefix (`>` / `@`) so initial auto-select never swallows it.
+    private func collapseCaretToEndSoon() {
+        selection = TextSelection(insertionPoint: query.endIndex)
+        DispatchQueue.main.async {
+            guard keepPrefixCaret, stack.isEmpty, query == ">" || query == "@" else { return }
+            selection = TextSelection(insertionPoint: query.endIndex)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+            keepPrefixCaret = false
+        }
     }
 
     private func close() {
@@ -392,3 +434,80 @@ struct CommandCenter: View {
         nav.keys.paletteStep = nil
     }
 }
+
+#if targetEnvironment(macCatalyst)
+/// Catches ⌃N and ⌃P at AppKit's local keyDown monitor while CommandCenter is open on Mac Catalyst:
+/// UITextField / Cocoa standard keybindings (`moveDown:` / `moveUp:`) otherwise consume ⌃N and ⌃P
+/// before SwiftUI `.onKeyPress` or `.keyboardShortcut` ever sees them (app-bugs#78). Allows key
+/// repeat so holding ⌃N / ⌃P steps smoothly through results and sub-step pickers.
+@MainActor
+private final class MacPaletteKeyMonitor {
+    static let shared = MacPaletteKeyMonitor()
+    private var token: AnyObject?
+    private var activeOwner: UUID?
+    private var onMove: ((Int) -> Void)?
+
+    func start(owner: UUID, _ action: @escaping (Int) -> Void) {
+        activeOwner = owner
+        onMove = action
+        guard token == nil,
+              let cls: AnyClass = NSClassFromString("NSEvent") else { return }
+        let addSel = NSSelectorFromString("addLocalMonitorForEventsMatchingMask:handler:")
+        guard let method = class_getClassMethod(cls, addSel) else { return }
+        typealias AddMonitorIMP = @convention(c) (AnyClass, Selector, UInt64, @escaping @convention(block) (AnyObject) -> AnyObject?) -> AnyObject?
+        let imp = unsafeBitCast(method_getImplementation(method), to: AddMonitorIMP.self)
+        let keyDownMask: UInt64 = 1 << 10 // NSEventMaskKeyDown
+        let block: @convention(block) (AnyObject) -> AnyObject? = { event in
+            // Do not intercept while a modal sheet is attached over the key window.
+            if let app = MacApp.shared,
+               let keyWin = app.value(forKey: "keyWindow") as? NSObject,
+               keyWin.value(forKey: "sheetParent") != nil {
+                return event
+            }
+            let code = Self.uint16(event, "keyCode")
+            let mods = Self.uint64(event, "modifierFlags")
+            let chars = (event as? NSObject)?.value(forKey: "charactersIgnoringModifiers") as? String
+            guard let delta = SwarmRouting.paletteControlMove(
+                modifierFlags: mods,
+                charactersIgnoringModifiers: chars,
+                keyCode: code
+            ) else {
+                return event
+            }
+            MainActor.assumeIsolated {
+                Self.shared.onMove?(delta)
+            }
+            return nil
+        }
+        token = imp(cls, addSel, keyDownMask, block)
+    }
+
+    func stop(owner: UUID) {
+        guard activeOwner == owner else { return }
+        activeOwner = nil
+        onMove = nil
+        guard let existing = token,
+              let cls: AnyClass = NSClassFromString("NSEvent") else { return }
+        token = nil
+        let remSel = NSSelectorFromString("removeMonitor:")
+        guard let method = class_getClassMethod(cls, remSel) else { return }
+        typealias RemoveMonitorIMP = @convention(c) (AnyClass, Selector, AnyObject) -> Void
+        let imp = unsafeBitCast(method_getImplementation(method), to: RemoveMonitorIMP.self)
+        imp(cls, remSel, existing)
+    }
+
+    private static func uint16(_ obj: AnyObject, _ name: String) -> UInt16 {
+        let sel = NSSelectorFromString(name)
+        guard let cls: AnyClass = object_getClass(obj), let m = class_getInstanceMethod(cls, sel) else { return 0 }
+        typealias F = @convention(c) (AnyObject, Selector) -> UInt16
+        return unsafeBitCast(method_getImplementation(m), to: F.self)(obj, sel)
+    }
+
+    private static func uint64(_ obj: AnyObject, _ name: String) -> UInt64 {
+        let sel = NSSelectorFromString(name)
+        guard let cls: AnyClass = object_getClass(obj), let m = class_getInstanceMethod(cls, sel) else { return 0 }
+        typealias F = @convention(c) (AnyObject, Selector) -> UInt64
+        return unsafeBitCast(method_getImplementation(m), to: F.self)(obj, sel)
+    }
+}
+#endif

@@ -11,6 +11,7 @@ enum NotificationConstants {
     static let markReadAction = "SWARM_MARK_READ"
 
     static let deviceIDKey = "swarm.deviceID"
+    static let pushTokenKey = "swarm.pushTokenHex"
     static let pendingDraftsKey = "swarm.pendingNotificationDrafts"
 
     static let presenceHeartbeatSeconds: TimeInterval = 45
@@ -38,8 +39,11 @@ private struct NotificationPayload: Sendable {
     var sessionID: String?
     var workerID: String?
     var requestID: String?
+    var stepID: String?
     var answerKey: String?
     var title: String?
+    var clearSessionIDs: [String]
+    var badge: Int?
 
     static func parse(_ userInfo: [AnyHashable: Any], fallbackTitle: String? = nil) -> NotificationPayload {
         func str(_ key: String) -> String? {
@@ -47,33 +51,54 @@ private struct NotificationPayload: Sendable {
             let trimmed = v.trimmingCharacters(in: .whitespacesAndNewlines)
             return trimmed.isEmpty ? nil : trimmed
         }
-        let answerKey = str("question_other") ?? str("answer_key") ?? str("question_key")
+        var clears: [String] = []
+        if let one = str("swarm_clear") {
+            clears.append(one)
+        } else if let many = userInfo["swarm_clear"] as? [String] {
+            clears.append(contentsOf: many.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })
+        }
+        var badge: Int?
+        if let n = userInfo["swarm_badge"] as? Int {
+            badge = n
+        } else if let n = userInfo["swarm_badge"] as? NSNumber {
+            badge = n.intValue
+        } else if let aps = userInfo["aps"] as? [AnyHashable: Any] {
+            if let n = aps["badge"] as? Int {
+                badge = n
+            } else if let n = aps["badge"] as? NSNumber {
+                badge = n.intValue
+            }
+        }
+        let answerKey = str("question_other") ?? str("question_key")
         return NotificationPayload(
             kind: str("kind"),
             sessionID: str("session_id"),
             workerID: str("worker_id"),
             requestID: str("request_id"),
+            stepID: str("step_id"),
             answerKey: answerKey,
-            title: fallbackTitle
+            title: fallbackTitle,
+            clearSessionIDs: clears,
+            badge: badge
         )
     }
 }
 
-/// Sets up the notification center before launch finishes, so a tapped notification is delivered.
+/// Bridges UIApplicationDelegate lifecycle callbacks (synchronous delegate setup).
 final class SwarmAppDelegate: NSObject, UIApplicationDelegate {
     func application(
         _ application: UIApplication,
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
         NotificationManager.shared.configureAtLaunch()
+        // Set again here: UIKit reads the default back in during launch, after `SwarmApp.init` ran.
         application.applicationSupportsShakeToEdit = false
         return true
     }
 }
 
-/// Local notifications for conversations that turn unread while the app runs (posted from the event
-/// stream; there is no push service), their Reply / Mark as Read actions and deep links, the app
-/// icon badge, delivered-notification cleanup, and the runner's presence leases.
+/// Coordinates push registration, interactive Reply / Mark as Read actions, deep links,
+/// cross-device delivered notification cleanup, and server-side presence leases.
 @MainActor
 @Observable
 final class NotificationManager: NSObject, UNUserNotificationCenterDelegate {
@@ -98,8 +123,10 @@ final class NotificationManager: NSObject, UNUserNotificationCenterDelegate {
     @ObservationIgnored private var isIdle = false
     @ObservationIgnored private var lastInteractionAt = Date()
     @ObservationIgnored private var activeSessionID: String?
+    @ObservationIgnored private var liveAvatarVisibleBySession: [String: Bool] = [:]
     @ObservationIgnored private var lastReportedActive: Bool?
     @ObservationIgnored private var lastReportedSession: String?
+    @ObservationIgnored private var lastReportedLiveSessions: [String]?
     @ObservationIgnored private var lastPresenceSentAt: Date = .distantPast
     @ObservationIgnored private var presenceTask: Task<Void, Never>?
     @ObservationIgnored private nonisolated(unsafe) var appObservers: [NSObjectProtocol] = []
@@ -114,6 +141,14 @@ final class NotificationManager: NSObject, UNUserNotificationCenterDelegate {
         let created = UUID().uuidString.lowercased()
         d.set(created, forKey: NotificationConstants.deviceIDKey)
         return created
+    }
+
+    static var platformName: String {
+#if targetEnvironment(macCatalyst)
+        "macos"
+#else
+        UIDevice.current.userInterfaceIdiom == .pad ? "ipados" : "ios"
+#endif
     }
 
     private override init() {
@@ -188,7 +223,7 @@ final class NotificationManager: NSObject, UNUserNotificationCenterDelegate {
 
     // MARK: Authorization
 
-    func requestAuthorization() {
+    func requestAuthorizationAndRegister() {
         configureAtLaunch()
         Task {
             let center = UNUserNotificationCenter.current()
@@ -209,14 +244,15 @@ final class NotificationManager: NSObject, UNUserNotificationCenterDelegate {
 
     func refreshAuthorizationStatus() {
         Task {
-            authorizationStatus = await UNUserNotificationCenter.current().notificationSettings().authorizationStatus
+            let status = await UNUserNotificationCenter.current().notificationSettings().authorizationStatus
+            authorizationStatus = status
         }
     }
 
     func handleSettingsAction() {
         if authorizationStatus == .notDetermined {
             didRequestAuth = false
-            requestAuthorization()
+            requestAuthorizationAndRegister()
             return
         }
         let target = URL(string: UIApplication.openNotificationSettingsURLString)
@@ -237,25 +273,9 @@ final class NotificationManager: NSObject, UNUserNotificationCenterDelegate {
         }
     }
 
-    // MARK: Local notifications
+    func syncPushRegistrationIfNeeded() {}
 
-    /// A conversation turned unread while it is not on screen: say so, with its last words. One
-    /// notification per conversation; a newer one replaces it.
-    func notifyUnread(_ s: SessionSummary, question: Question?) {
-        guard isAuthorizedForDisplay, !s.isWorker else { return }
-        let content = UNMutableNotificationContent()
-        content.title = s.title.isEmpty ? "Agentix" : s.title
-        if question != nil { content.subtitle = "Needs your answer" }
-        content.body = s.preview
-        content.sound = .default
-        content.threadIdentifier = s.id
-        content.categoryIdentifier = question != nil ? NotificationConstants.questionCategory : NotificationConstants.replyCategory
-        var info: [String: Any] = ["kind": "unread", "session_id": s.id]
-        if let id = question?.id, !id.isEmpty { info["request_id"] = id }
-        content.userInfo = info
-        let req = UNNotificationRequest(identifier: "unread-\(s.id)", content: content, trigger: nil)
-        Task { try? await UNUserNotificationCenter.current().add(req) }
-    }
+    func unregisterPushDevice() async {}
 
     // MARK: Deep-link routing
 
@@ -276,7 +296,7 @@ final class NotificationManager: NSObject, UNUserNotificationCenterDelegate {
         }
     }
 
-    /// Drops the cached badge value when a notification or notification action may have changed
+    /// Drops the cached badge value when an external alert or notification action may have changed
     /// the OS icon badge outside `updateBadge`, ensuring the next sync writes through to `UNUserNotificationCenter`.
     func invalidateBadgeCache() {
         lastBadgeCount = nil
@@ -392,6 +412,41 @@ final class NotificationManager: NSObject, UNUserNotificationCenterDelegate {
                 center.removeDeliveredNotifications(withIdentifiers: Array(toRemove))
             }
         }
+    }
+
+    // MARK: Silent remote push (swarm_clear + swarm_badge)
+
+    fileprivate func handleSilentRemoteNotification(_ payload: NotificationPayload) async -> UIBackgroundFetchResult {
+        var handled = false
+        var removedCount = 0
+        if !payload.clearSessionIDs.isEmpty {
+            let targets = expandedClearTargets(for: Set(payload.clearSessionIDs))
+            let center = UNUserNotificationCenter.current()
+            let delivered = await center.deliveredNotifications()
+            let matching = matchingDeliveredIdentifiers(in: delivered, targets: targets)
+            removedCount = matching.count
+            if !matching.isEmpty {
+                center.removeDeliveredNotifications(withIdentifiers: matching)
+            }
+            handled = true
+        }
+        if let badge = payload.badge {
+            lastBadgeCount = max(0, badge)
+            try? await UNUserNotificationCenter.current().setBadgeCount(max(0, badge))
+            handled = true
+        }
+        if handled {
+            Telemetry.log(
+                "push_silent_clear",
+                session: payload.clearSessionIDs.first,
+                [
+                    "targets": payload.clearSessionIDs.count,
+                    "removed": removedCount,
+                    "badge": payload.badge ?? -1,
+                ]
+            )
+        }
+        return handled ? .newData : .noData
     }
 
     // MARK: UNUserNotificationCenterDelegate
@@ -724,6 +779,17 @@ final class NotificationManager: NSObject, UNUserNotificationCenterDelegate {
         sceneActive && macAppActive && !screenLocked && !isIdle
     }
 
+    func updateLiveAvatarVisibility(sessionID: String, visible: Bool) {
+        let prev = liveAvatarVisibleBySession[sessionID] ?? false
+        guard prev != visible else { return }
+        if visible {
+            liveAvatarVisibleBySession[sessionID] = true
+        } else {
+            liveAvatarVisibleBySession.removeValue(forKey: sessionID)
+        }
+        recomputePresence(immediate: true)
+    }
+
     private func recomputePresence(immediate: Bool) {
         let nextActive = computedActive
         if isAppActive != nextActive {
@@ -731,9 +797,19 @@ final class NotificationManager: NSObject, UNUserNotificationCenterDelegate {
         }
 
         let nextSession = nextActive ? activeSessionID : nil
-        let changed = (lastReportedActive != nextActive) || (lastReportedSession != nextSession)
+        let nextLiveSessions = nextActive ? liveAvatarVisibleBySession.compactMap { $0.value ? $0.key : nil }.sorted() : []
+        let nextLiveVisible = nextActive && (nextSession.map { liveAvatarVisibleBySession[$0] == true } ?? false)
+        let changed = (lastReportedActive != nextActive)
+            || (lastReportedSession != nextSession)
+            || (lastReportedLiveSessions != nextLiveSessions)
         if immediate || changed {
-            sendPresence(active: nextActive, sessionID: nextSession, useBackgroundTask: !nextActive)
+            sendPresence(
+                active: nextActive,
+                sessionID: nextSession,
+                liveVisible: nextLiveVisible,
+                liveSessions: nextLiveSessions,
+                useBackgroundTask: !nextActive
+            )
         }
 
         if nextActive {
@@ -759,15 +835,24 @@ final class NotificationManager: NSObject, UNUserNotificationCenterDelegate {
                 }
                 if self.computedActive,
                    Date().timeIntervalSince(self.lastPresenceSentAt) >= NotificationConstants.presenceHeartbeatSeconds {
-                    self.sendPresence(active: true, sessionID: self.activeSessionID, useBackgroundTask: false)
+                    let liveSessions = self.liveAvatarVisibleBySession.compactMap { $0.value ? $0.key : nil }.sorted()
+                    let liveVisible = self.activeSessionID.map { self.liveAvatarVisibleBySession[$0] == true } ?? false
+                    self.sendPresence(
+                        active: true,
+                        sessionID: self.activeSessionID,
+                        liveVisible: liveVisible,
+                        liveSessions: liveSessions,
+                        useBackgroundTask: false
+                    )
                 }
             }
         }
     }
 
-    private func sendPresence(active: Bool, sessionID: String?, useBackgroundTask: Bool) {
+    private func sendPresence(active: Bool, sessionID: String?, liveVisible: Bool, liveSessions: [String], useBackgroundTask: Bool) {
         lastReportedActive = active
         lastReportedSession = sessionID
+        lastReportedLiveSessions = liveSessions
         lastPresenceSentAt = Date()
         let deviceID = Self.deviceID
         Task {
@@ -775,9 +860,21 @@ final class NotificationManager: NSObject, UNUserNotificationCenterDelegate {
             defer { if bgID != .invalid { self.endBackgroundTask(bgID) } }
             do {
                 if let model = self.model {
-                    try await model.api.updatePresence(deviceID: deviceID, activeSession: sessionID, active: active)
+                    try await model.api.updatePresence(
+                        deviceID: deviceID,
+                        activeSession: sessionID,
+                        active: active,
+                        liveVisible: liveVisible,
+                        liveSessions: liveSessions
+                    )
                 } else {
-                    try await API.updateBackgroundPresence(deviceID: deviceID, activeSession: sessionID, active: active)
+                    try await API.updateBackgroundPresence(
+                        deviceID: deviceID,
+                        activeSession: sessionID,
+                        active: active,
+                        liveVisible: liveVisible,
+                        liveSessions: liveSessions
+                    )
                 }
             } catch {
                 // Presence is best-effort and leases expire automatically on the server.

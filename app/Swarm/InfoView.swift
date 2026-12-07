@@ -1,6 +1,7 @@
 import SwiftUI
 
-/// An agent's Details: what fills its context, what it has cost (tokens, cache hits), when it ran.
+/// An agent's Details: what fills its context, what it has cost (tokens, cache hits, the equivalent
+/// API cost of those tokens at list price), when it ran.
 /// Only figures: what can be done to an agent is in its menu (`AgentMenu`).
 struct InfoView: View {
     @Environment(AppModel.self) private var model
@@ -61,13 +62,30 @@ struct InfoView: View {
                             ].filter { $0.value > 0 })
                     }
                 }
+                if let c = info?.cost, c.total > 0 {
+                    Section {
+                        UsageBar(
+                            total: money(c.total, estimated: c.estimated),
+                            trailing: c.models.count > 1 ? "\(c.models.count) models" : "",
+                            parts: c.groups.map {
+                                .init(name: $0.name, value: $0.amount, text: money($0.amount), color: Self.costColor($0.key))
+                            })
+                        ForEach(c.models, id: \.name) { m in
+                            LabeledContent(m.name, value: money(m.amount, estimated: m.estimated))
+                        }
+                    } header: {
+                        Text("Cost")
+                    } footer: {
+                        Text("What these tokens would cost on the metered API at list price, priced per call. Claude Max and Google AI Ultra are subscriptions, so this is not a bill.")
+                    }
+                }
                 Section {
                     if let m = info?.modelName ?? model.modelName(info?.model ?? summary?.model ?? member?.model) {
                         LabeledContent("Model", value: m)
                     }
                     if let cwd = effectiveCwd { LabeledContent("Folder", value: cwd) }
                     if let s = info?.source ?? summary?.source {
-                        LabeledContent("Source", value: s == "app" ? "Antigravity App" : "Antigravity CLI")
+                        LabeledContent("Source", value: s == "claude" ? "Claude Code" : "Antigravity CLI")
                     }
                     if let ts = info?.created { LabeledContent("Started", value: stamp(ts)) }
                     if let ts = info?.updated ?? summary?.updated { LabeledContent("Last Activity", value: stamp(ts)) }
@@ -100,6 +118,11 @@ struct InfoView: View {
             }
             .refreshable { await load() }
             .task { await load() }
+            .background {
+                Button("Close Details") { dismiss() }
+                    .keyboardShortcut("i", modifiers: [.command, .shift])
+                    .hidden()
+            }
         }
         .presentationDetents([.large])
     }
@@ -114,6 +137,11 @@ struct InfoView: View {
             "system": .gray, "tools": .green, "skills": .mint, "rules": .pink, "summary": .yellow,
             "user": .indigo, "thinking": .purple, "replies": .blue, "results": .orange, "notices": .brown,
         ][key ?? ""] ?? Color(.systemGray3)
+    }
+
+    /// One color per kind of charge, matched to Tokens where they mean the same.
+    static func costColor(_ key: String) -> Color {
+        ["input": .blue, "cache_write": .mint, "cache_read": .cyan, "output": .orange][key] ?? Color(.systemGray3)
     }
 
     static func timeColor(_ key: String) -> Color {

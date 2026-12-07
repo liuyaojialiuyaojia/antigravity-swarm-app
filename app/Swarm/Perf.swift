@@ -7,7 +7,7 @@ import UIKit
 /// ran past a frame. Every 10 s it appends one JSON line to `Documents/perf.jsonl` and logs it
 /// (`PERF {...}`). In a Release build every call is an empty inline function.
 ///
-/// Read it with `xcrun simctl get_app_container <device> com.example.agentix data`, then
+/// Read it with `xcrun simctl get_app_container <device> com.agentix.app data`, then
 /// `Documents/perf.jsonl`. docs/notes/swarm.md ("Performance pass") has the scenarios.
 @MainActor
 enum Perf {

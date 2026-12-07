@@ -1,6 +1,6 @@
 """Text helpers for tool rows (tools.py): telling whether a model-written summary opens with a verb
 ("check skills"), cutting text at a word, quoting, and reading timers and cron schedules as words.
-Rows use the plain verb as written; nothing is inflected.
+Rows use the plain verb as written; nothing is inflected (the user 2026-11-30).
 
 Standard library only, Python 3.9 (the work Mac's system Python).
 """

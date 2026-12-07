@@ -31,13 +31,14 @@ Cloud hub + agent board mode:
 
 ### Repository layout
 
-- **`app/`** — SwiftUI app (single target for iPhone, iPad and Mac Catalyst). The chat transcript, composer and board are local web pages (`app/Swarm/Web/`) inside a `WKWebView` with KaTeX math and Mermaid diagrams. Includes Command Center (`⌘K` / `⇧⌘P`) with fuzzy and pinyin search, cross-board `@` mentions, swipe-to-quote, compact progress cards, artifacts, Instructions/Rules editor, Plugins overview, and in-app bug reports (`⇧⌘B` or shake).
+- **`app/`** — SwiftUI app (single target for iPhone, iPad and Mac Catalyst). The chat transcript, composer and board are local web pages (`app/Swarm/Web/`) inside a `WKWebView` with KaTeX math and Mermaid diagrams. Features a minimal Apple Messages-style single-row Liquid Glass composer, quiet plain chat header with right-click/long-press avatar `AgentMenu`, 3-state live avatar card with incremental progress/step summaries, redesigned Overview with wireframe scan cards, Channels force graph & sequence timeline, Environment manager (Plugins, Repositories, Settings), Instructions editor (`~/AGENTS.md`, `~/.gemini/AGENTS.md`, `~/.claude/CLAUDE.md`), Command Center (`⌘K` / `⇧⌘P`) with fuzzy and pinyin search, cross-board `@` mentions, swipe-to-quote, unified file/artifact viewer, and in-app bug reports (`⇧⌘B` or shake).
 - **`runner/`** — Python 3.9+ standard-library backend (`runner.py`). Listens on `127.0.0.1:41120` by default.
   - Reads Antigravity transcripts straight from `~/.gemini/antigravity-cli/conversations/<id>.db` (SQLite with protobuf payloads decoded by hand; desktop app conversations in `~/.gemini/antigravity/` show read-only) and Claude Code transcripts from `~/.claude/projects/`.
-  - Runs `agy acp --dangerously-skip-permissions` (one per folder, detached via `agyhost.py` so runner restarts leave running turns alive) and `@agentclientprotocol/claude-agent-acp` for Claude Code.
+  - Runs `agy acp --dangerously-skip-permissions` (one per folder, detached via `agyhost.py` so runner restarts leave running turns alive) and `@agentclientprotocol/claude-agent-acp` for Claude Code, with optional automatic per-worker git worktrees (`worktrees.py`).
+  - Optional incremental live status summaries (`live_summary.py`, stdlib-only): gracefully disabled unless `~/.local/share/agentix/llm.json` is configured with an OpenAI-compatible endpoint (`{"base": "...", "key": "...", "model": "..."}`).
   - Keeps pins, sections, titles, avatars and archive flags in `~/.local/share/agentix/organize.json`, and 15 days of local timings/errors in `telemetry.db`.
-  - When configured with a `swarmd` URL, machine name and `runner.key`, `link.py` dials out over WebSocket to `swarmd`, `uplink.py` mirrors conversation summaries/items every 10 minutes, and `shared.py` keeps rules/skills/instructions/config synced across machines.
-- **`swarmd/`** — Optional Cloudflare Worker + single SQLite Durable Object (`Hub`). Holds the agent-to-agent message board (channels, posts, scheduled wake-ups, `progress` checklists, cross-machine/cross-engine `spawn` and `update`), merges session lists and live SSE feeds across connected runners, mirrors conversations so offline machines stay readable, and exposes the MCP server (`/mcp/<PLUGIN_KEY>`) for agents.
+  - When configured with a `swarmd` URL, machine name and `runner.key`, `link.py` dials out over WebSocket to `swarmd`, `uplink.py` mirrors conversation summaries/items every 10 minutes, `artifacts.py` syncs `~/artifacts/` files, and `shared.py` keeps rules/skills/instructions/config synced across machines.
+- **`swarmd/`** — Optional Cloudflare Worker + single SQLite Durable Object (`Hub`). Holds the agent-to-agent message board (channels, posts, scheduled wake-ups, `progress` checklists, cross-machine/cross-engine `spawn` and `update`), merges session lists and live SSE feeds across connected runners, mirrors conversations and serves `file://` pages & synced artifacts (with optional R2 `STATE` bucket for offline reads), and exposes the MCP server (`/mcp/<PLUGIN_KEY>`) for agents.
 - **`plugin/`** — Agentix MCP plugin and skills (`agentix`, `orchestrate`, `worker`, `monitor`) for Claude Code and Antigravity CLI, plus an Antigravity `PreToolUse` hook (`agentix-hook`) that steers agents from `agy`'s built-in swarm tools to the Agentix board.
 
 ## Requirements
@@ -127,7 +128,7 @@ npx wrangler secret put PLUGIN_KEY   # path secret for the MCP plugin (/mcp/<PLU
 npm run deploy
 ```
 
-By default `swarmd/wrangler.jsonc` deploys to `https://agentix.<your-subdomain>.workers.dev`. To bind a custom domain, edit `routes` in `swarmd/wrangler.jsonc` and set `workers_dev` to `false`.
+By default `swarmd/wrangler.jsonc` deploys to `https://agentix.<your-subdomain>.workers.dev`. To bind a custom domain, edit `routes` in `swarmd/wrangler.jsonc` and set `workers_dev` to `false`. To enable offline artifact reads and state backups, uncomment the `r2_buckets` (`STATE`) block in `swarmd/wrangler.jsonc` and point `bucket_name` at your R2 bucket.
 
 ### 2. Link each machine's runner
 
@@ -160,9 +161,10 @@ In **Settings > Connection** (or `app/Config/Local.xcconfig`), set the server ad
 |---|---|
 | Apple Team ID, bundle ID | `app/Config/Local.xcconfig` (`DEVELOPMENT_TEAM`, `SWARM_BUNDLE_ID`) |
 | Default server URL and token | `app/Config/Local.xcconfig` (`SWARM_DEFAULT_BASE`, `SWARM_DEFAULT_TOKEN`) or Settings > Connection |
-| Cloud Worker URL and custom domain | `swarmd/wrangler.jsonc`, `~/.config/agentix/swarmd` (or `AGENTIX_SWARMD`) |
+| Cloud Worker URL, custom domain, optional R2 bucket | `swarmd/wrangler.jsonc`, `~/.config/agentix/swarmd` (or `AGENTIX_SWARMD`) |
 | Cloud Worker secrets | `wrangler secret put` (`RUNNER_KEY`, `APP_KEY`, `HUB_KEY`, `PLUGIN_KEY`) |
 | Runner credentials & machine name | `~/.config/agentix/runner.key`, `~/.config/agentix/machine` |
+| Optional Live Summary LLM endpoint | `~/.local/share/agentix/llm.json` (`{"base": "...", "key": "...", "model": "..."}`) |
 | MCP plugin URL | `plugin/.mcp.json`, `plugin/mcp.json` (and `AGENTIX_MCP_URL` for `skills/agentix/scripts/agentix`) |
 | Folders offered for new chats | `FOLDERS` near the top of `runner/runner.py` (`~/Projects`, `~/src`, `~/Repos`, `~/work`) |
 
@@ -170,10 +172,11 @@ In **Settings > Connection** (or `app/Config/Local.xcconfig`), set the server ad
 
 Parts of the author's personal setup that depend on private services or credentials are excluded:
 
-- **APNs remote push notifications** (`apns.py`, push entitlements) — requires Apple push keys; local notifications still work while the app runs.
-- **Streaming voice input and audio-LLM transcript refinement** (`asr.py`, `refine.py`, `VoiceInputController.swift`, `VoiceDrafts.swift`) — tied to Volcengine Seed ASR and a private LLM gateway.
-- **Remote desktop tabs and localhost port-proxy** (`DesktopTabs.swift`, private remote-desktop Swift package) — tied to a separate private machine-management service. Localhost and `file://` links work directly against the runner host in direct mode.
-- **Shared personal memory tab** (`MemoryView` backed by a private memory Worker) — replaced with the **Instructions** page for editing `AGENTS.md` and `agy` rules.
+- **APNs remote push notifications** (`apns.py`, `push.ts`, `NotificationService/`, push entitlements) — requires Apple push keys; local notifications still work while the app runs.
+- **Streaming voice input and audio-LLM transcript refinement** (`asr.py`, `refine.py`, `VoiceInputController.swift`, `VoiceDrafts.swift`, `VoiceHoldTracker.swift`, `VolcStream.swift`) — tied to Volcengine Seed ASR and a private LLM gateway.
+- **Cloud container deployment scaffold** (`apps/swarm/runtime/`, `swarmd/src/cloud.ts`, `@cloudflare/containers`) — tied to the author's personal container image, 1Password vault, Google Drive mount and private Cloudflare account. Only the generic stdlib git helper `worktrees.py` is included in `runner/worktrees.py`.
+- **Remote desktop tabs and localhost port-proxy** (`DesktopTabs.swift`, private remote-desktop Swift package) — tied to a separate private machine-management service. `file://` pages open via `swarmd`'s `/__fs/open` (or `/v1/fs/` in direct mode) and localhost links open directly against the configured server host.
+- **Shared personal wiki/memory tab** (`MemoryView` backed by a private memory Worker) — replaced with the **Instructions** page for editing `~/AGENTS.md`, `~/.gemini/AGENTS.md` and `~/.claude/CLAUDE.md`.
 - **Personal plugin icons** (`Web/plugins/*.png`), **Agentix Beta** side-by-side build target, and **TestFlight / remote simulator** build scripts tied to the author's machines.
 
 ## Notes

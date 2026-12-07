@@ -84,10 +84,6 @@
    "name": "GPT-OSS 120B (Medium)"
   }
  ],
- "target": {
-  "id": "conv-worker-ui",
-  "name": "ui-researcher"
- },
  "members": [
   {
    "name": "ui-researcher",

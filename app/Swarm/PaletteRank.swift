@@ -72,7 +72,7 @@ enum PaletteRank {
     /// Commands that act on the target agent, or on its group.
     static let agentActions: Set<String> = [
         "pin", "rename", "move", "archive", "avatar", "changeModel", "stop", "copyID", "details",
-        "coordinator", "goToMember", "nextMember", "previousMember", "messageMember", "overview", "board", "reel", "artifact",
+        "coordinator", "goToMember", "nextMember", "previousMember", "overview", "board", "reel", "artifact",
     ]
     /// Commands about the pane's pages.
     static let pageActions: Set<String> = ["newTab", "desktop", "closeTab"]

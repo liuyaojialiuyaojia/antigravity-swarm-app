@@ -208,6 +208,7 @@ struct ReasoningView: View {
             Text("\(model.agentText(line, size: 15, all: Self.boardTools.contains(t?.name ?? "")).fontWeight(.medium))\(model.agentText(detail.isEmpty ? "" : "  " + detail, size: 15, all: Self.boardTools.contains(t?.name ?? "")).foregroundColor(Color.ink2))")
                 .font(.ui(size: 15))
                 .lineLimit(2)
+                .agentSpans()
                 .frame(maxWidth: .infinity, alignment: .leading)
             if running {
                 ProgressView().controlSize(.small)

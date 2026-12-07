@@ -10,8 +10,10 @@ struct BoardAgent: Decodable, Sendable {
     /// The agent that started it: its group's lead. Nil for a lead.
     var parent: String?
     var archived: Bool
+    /// The conversations it left behind (a move to another engine, machine or directory), newest first.
+    var retired: [String]
 
-    enum CodingKeys: String, CodingKey { case name, displayName, briefTitle, sessionId, parent, archived }
+    enum CodingKeys: String, CodingKey { case name, displayName, briefTitle, sessionId, parent, archived, retired }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -23,6 +25,7 @@ struct BoardAgent: Decodable, Sendable {
         parent = ((try? c.decodeIfPresent(String.self, forKey: .parent)) ?? nil).flatMap { $0.isEmpty ? nil : $0 }
         if let n = try? c.decodeIfPresent(Int.self, forKey: .archived) { archived = n != 0 }
         else { archived = ((try? c.decodeIfPresent(Bool.self, forKey: .archived)) ?? nil) ?? false }
+        retired = (((try? c.decodeIfPresent([String].self, forKey: .retired)) ?? nil) ?? []).filter { !$0.isEmpty }
     }
 }
 
@@ -62,6 +65,8 @@ enum Mentions {
         loadedAt = Date()
         model.setBoardLabels(Dictionary(agents.map { ($0.name, BoardLabel(label: $0.label, session: $0.session)) },
                                         uniquingKeysWith: { a, _ in a }))
+        model.setBoardRetired(Dictionary(agents.flatMap { a in a.retired.map { ($0, a.name) } },
+                                         uniquingKeysWith: { a, _ in a }))
         // A worker's mark is its place in its lead's swarm: load the swarms not loaded yet, so the
         // menu and the page's chips draw the mark the chat list draws (`AppModel.look(of:)`).
         let sessions = Dictionary(agents.compactMap { a in a.session.map { (a.name, $0) } }, uniquingKeysWith: { a, _ in a })
@@ -100,6 +105,10 @@ enum Mentions {
             var row = ["shape": look.shape, "face": look.face, "color": look.hex, "name": a.name, "label": a.label]
             if let s = a.session { row["conversation"] = s; looks[s] = row }
             looks[a.name] = row
+            // A conversation it left behind still names it in older messages (`[name](conversation://<id>)` the
+            // runner once wrote, or an agent's own link): the chip is this agent, and opens the conversation it
+            // has now, never the retired one (app-bugs#114).
+            for old in a.retired where looks[old] == nil { looks[old] = row }
         }
         // A worker whose lead's swarm is still loading has no mark of its own yet (it would get its
         // summary's round one): the page asks again shortly (the user 2026-12-01, a red disc for a blue hexagon).

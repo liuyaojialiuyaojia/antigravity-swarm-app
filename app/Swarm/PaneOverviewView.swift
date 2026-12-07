@@ -66,7 +66,8 @@ struct PaneOverviewView: View {
 
     /// The focused agent as a member of its swarm; nil for the lead and for a chat of its own.
     private var focusMember: Member? {
-        swarm?.members.first { !$0.isSubagent && $0.conversation == focusID }
+        guard let swarm, focusID != swarm.id else { return nil }
+        return swarm.members.first { !$0.isSubagent && $0.conversation == focusID }
     }
 
     /// The focused agent's own progress (never its parent's: that one shows on the parent's row).
@@ -96,16 +97,7 @@ struct PaneOverviewView: View {
         return leadMember
     }
 
-    /// The agents the focused one started: the workers under it (live ones) and its running subagents.
-    private var startedAgents: [Member] {
-        guard let swarm else { return [] }
-        let mine = focusMember?.name ?? "coordinator"
-        let workers = swarm.members.filter { !$0.isSubagent && model.agentState($0) != .stopped && ($0.parent ?? "coordinator") == mine }
-        return workers + (subagentsByParent[mine] ?? [])
-    }
-
-    /// A worker is the main chat: the pane then lists no other workers, only the way back to the
-    /// coordinator.
+    /// A worker is the main chat: the pane then lists no archived workers of its coordinator.
     private var mainIsWorker: Bool {
         guard let swarm, current != swarm.id else { return false }
         return swarm.members.contains { $0.conversation == current }
@@ -116,36 +108,31 @@ struct PaneOverviewView: View {
         Dictionary(grouping: (swarm?.members ?? []).filter(\.isSubagent), by: { $0.parent ?? "coordinator" })
     }
 
-    /// Under Progress: the parent first, then what the focused agent started that no step names.
-    /// The parent stays first; then pinned workers in pin order (as in the chat list), then the rest
-    /// by `agentRank`, where a member not ranked yet (just started) goes first.
+    /// Under Progress: the parent first, then every regular worker and direct subagent the focused one
+    /// started (the user 2026-12-03 & 2026-12-04, app-bugs#85: one list of all agents). The parent stays
+    /// first; then pinned workers in pin order (as in the chat list), then remaining workers and direct
+    /// subagents by `agentRank`, where a member not ranked yet (just started) goes first.
     private var listedAgents: [Member] {
-        let named = Set((focusProgress?.groups ?? []).flatMap(\.steps).flatMap { $0.involved ?? [] })
-        let started = startedAgents.filter { !$0.isSubagent && !named.contains($0.name) }
-        let pins = (swarm.flatMap { model.pinnedWorkers[$0.id] } ?? []).map(\.id)
-        let pinned = pins.compactMap { id in started.first { $0.conversation == id } }
-        let rank = Dictionary(agentRank.enumerated().map { ($1, $0) }, uniquingKeysWith: { a, _ in a })
-        let rest = started.filter { m in !pinned.contains { $0.id == m.id } }
-            .enumerated()
-            .sorted { a, b in
-                let (ra, rb) = (rank[Self.rankKey(a.element)] ?? -1, rank[Self.rankKey(b.element)] ?? -1)
-                return ra != rb ? ra < rb : a.offset < b.offset
-            }
-            .map(\.element)
-        return (parentAgent.map { [$0] } ?? []) + pinned + rest
+        guard let swarm else { return [] }
+        let mine = focusMember?.name ?? "coordinator"
+        let pins = (model.pinnedWorkers[swarm.id] ?? []).map(\.id)
+        return AgentOrder.overviewList(
+            members: swarm.members,
+            focusName: mine,
+            parent: parentAgent,
+            pinnedIDs: pins,
+            rank: agentRank,
+            isStopped: { model.agentState($0) == .stopped }
+        )
     }
 
-    private static func rankKey(_ m: Member) -> String { m.conversation ?? m.name }
-
-    /// What re-sorts the Agents list: a post, a member coming or going, a change of state.
+    /// What re-sorts the Agents list: a post, a member (worker or subagent) coming or going, a change of state.
     private var agentRankSignature: String {
-        (swarm?.members ?? []).filter { !$0.isSubagent }
-            .map { "\(Self.rankKey($0)):\($0.lastPost?.seq ?? 0):\($0.state)" }
-            .joined(separator: ",")
+        AgentOrder.rankSignature(for: swarm?.members ?? [])
     }
 
     private func rerankAgents() {
-        let rows = (swarm?.members ?? []).filter { !$0.isSubagent }.map { (id: Self.rankKey($0), at: $0.updated ?? 0) }
+        let rows = AgentOrder.rankRows(for: swarm?.members ?? [])
         agentRank = AgentOrder.rank(rows, opens: AgentOrder.recentOpens(), now: Date().timeIntervalSince1970)
     }
 
@@ -175,7 +162,7 @@ struct PaneOverviewView: View {
                             OverviewCard { progressBody(progress) }
                         }
                     }
-                    if swarm != nil, !listedAgents.isEmpty || !stoppedAgents.isEmpty {
+                    if !listedAgents.isEmpty || !stoppedAgents.isEmpty {
                         VStack(alignment: .leading, spacing: 10) {
                             if !listedAgents.isEmpty {
                                 agentsSection
@@ -357,20 +344,15 @@ struct PaneOverviewView: View {
         let summary = model.summary(focusID)
         let look = me.map { looks[$0.name] ?? Looks.member($0) } ?? model.look(of: focusID)
         let name = me?.label ?? (summary?.title).flatMap { $0.isEmpty ? nil : plain($0) } ?? "Agent"
-        let agent = { (m: Member) in AgentScanCard.Agent(member: m, look: looks[m.name] ?? Looks.member(m), label: m.label) }
-        let parentLook = parentAgent.map { p in p.name == "coordinator" ? (sessionLook(of: p) ?? Looks.member(p)) : (looks[p.name] ?? Looks.member(p)) }
         return OverviewCard {
             AgentScanCard(
                 id: focusID,
                 name: name,
                 look: look,
-                state: me.map { model.agentState($0) } ?? model.agentState(focusID) ?? .idle,
-                parent: parentAgent.map { AgentScanCard.Agent(member: $0, look: parentLook ?? Looks.member($0),
-                                                           label: $0.name == "coordinator" ? model.agentLabel("coordinator", in: swarm) : $0.label) },
-                started: startedAgents.map(agent),
-                onOpen: onOpenMember
+                state: me.map { model.agentState($0) } ?? model.agentState(focusID) ?? .idle
             )
         }
+        .contextMenu { AgentMenu(id: focusID) }
     }
 
     private func sessionLook(of m: Member) -> Look? {
@@ -379,22 +361,33 @@ struct PaneOverviewView: View {
 
     // MARK: Progress (the same card as in the conversation)
 
+    /// A step's line in the Overview: taller than in the conversation's live card (a tool line
+    /// there), short of a 38 pt menu row (the user 2026-12-03: 38 "间隙太大", a tool line too tight here).
+    private enum StepRow {
+#if targetEnvironment(macCatalyst)
+        static let height: CGFloat = 28
+#else
+        static let height: CGFloat = 32
+#endif
+    }
+
     /// A progress as one list: a line per top-level step with its state, its output's icon and the
     /// marks of the agents on it. A step opens to what is under it: its figure, the steps set
     /// under it, the agents with what each one does, and its output.
     private func progressBody(_ progress: WorkProgress) -> some View {
         let byName = Dictionary((swarm?.members ?? []).map { ($0.name, $0) }, uniquingKeysWith: { a, _ in a })
         let looks = memberLooks
-        let groups = progress.groups.filter { !$0.steps.isEmpty }
+        let groups = progress.nonEmptyGroups
+        let showHeader = progress.showsGroupHeaders
         return VStack(spacing: 0) {
             ForEach(Array(groups.enumerated()), id: \.offset) { index, group in
                 if index > 0 { Divider() }
-                progressGroup(group, membersByName: byName, looks: looks)
+                progressGroup(group, showHeader: showHeader, membersByName: byName, looks: looks)
             }
         }
     }
 
-    private func progressGroup(_ group: WorkProgress.Group, membersByName: [String: Member], looks: [String: Look]) -> some View {
+    private func progressGroup(_ group: WorkProgress.Group, showHeader: Bool, membersByName: [String: Member], looks: [String: Look]) -> some View {
         let tally = group.tally
         // The steps set under a top-level one go with it.
         var rows: [(step: WorkProgress.Step, subs: [WorkProgress.Step])] = []
@@ -402,28 +395,30 @@ struct PaneOverviewView: View {
             if (step.indent ?? 0) > 0, !rows.isEmpty { rows[rows.count - 1].subs.append(step) } else { rows.append((step, [])) }
         }
         return VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                Text(group.title ?? "")
-                    .lineLimit(1)
-                Spacer(minLength: 8)
-                if tally.total > 0 {
-                    Text("\(tally.done)/\(tally.total)")
-                        .fontWeight(.semibold)
-                        .monospacedDigit()
-                        .contentTransition(.numericText(value: Double(tally.done)))
-                        .animation(Motion.slow, value: tally.done)
+            if showHeader {
+                HStack(spacing: 8) {
+                    Text(group.title ?? "")
+                        .lineLimit(1)
+                    Spacer(minLength: 8)
+                    if tally.total > 0 {
+                        Text("\(tally.done)/\(tally.total)")
+                            .fontWeight(.semibold)
+                            .monospacedDigit()
+                            .contentTransition(.numericText(value: Double(tally.done)))
+                            .animation(Motion.slow, value: tally.done)
+                    }
                 }
+                .font(.ui(size: 15))
+                .foregroundStyle(Color.ink2)
+                .padding(.bottom, 4)
             }
-            .font(.ui(size: 15))
-            .foregroundStyle(Color.ink2)
-            .padding(.bottom, 6)
 
             ForEach(rows, id: \.step.id) { row in
                 progressStepRow(row.step, subs: row.subs, membersByName: membersByName, looks: looks)
             }
         }
         .padding(.horizontal, 14)
-        .padding(.vertical, 12)
+        .padding(.vertical, 10)
     }
 
     private func progressStepRow(_ step: WorkProgress.Step, subs: [WorkProgress.Step], membersByName: [String: Member], looks: [String: Look]) -> some View {
@@ -446,7 +441,7 @@ struct PaneOverviewView: View {
                     stepLine(step, title: title, quiet: quiet, members: members, looks: looks, path: path, hasDetail: hasDetail, open: open, named: true)
                     stepLine(step, title: title, quiet: quiet, members: members, looks: looks, path: path, hasDetail: hasDetail, open: open, named: false)
                 }
-                .frame(minHeight: 38)
+                .frame(minHeight: StepRow.height)
                 .hitArea(.rect)
             }
             .buttonStyle(.plain)
@@ -470,7 +465,7 @@ struct PaneOverviewView: View {
                                 Text(figure).monospacedDigit().foregroundStyle(Color.ink2)
                             }
                         }
-                        .frame(minHeight: 32)
+                        .frame(minHeight: StepRow.height)
                     }
                     ForEach(members) { m in
                         progressMemberRow(m, look: looks[m.name] ?? Looks.member(m))
@@ -478,7 +473,7 @@ struct PaneOverviewView: View {
                     if let path { progressOutputRow(path) }
                 }
                 .font(.ui(size: 15))
-                .padding(.leading, 28)
+                .padding(.leading, 26)
                 .padding(.bottom, 8)
                 .transition(.opacity)
             }
@@ -488,7 +483,7 @@ struct PaneOverviewView: View {
     private func stepLine(_ step: WorkProgress.Step, title: String, quiet: Bool, members: [Member], looks: [String: Look],
                           path: String?, hasDetail: Bool, open: Bool, named: Bool) -> some View {
         HStack(spacing: 10) {
-            StepGlyph(step: step, size: 18)
+            StepGlyph(step: step, size: 16)
             Text(title)
                 .font(.ui(size: 17, weight: quiet ? .regular : .medium))
                 .strikethrough(step.status == "cancelled")
@@ -507,7 +502,7 @@ struct PaneOverviewView: View {
                     }
                     .padding(.leading, 7)
                     .padding(.trailing, 9)
-                    .frame(height: 26)
+                    .frame(height: 20)
                     .background(Color(.tertiarySystemFill), in: Capsule())
                     .fixedSize()
                     .allowsHitTesting(false)
@@ -520,19 +515,10 @@ struct PaneOverviewView: View {
                     ForEach(members.prefix(4)) { m in
                         let look = looks[m.name] ?? Looks.member(m)
                         if named {
-                            HStack(spacing: 5) {
-                                AgentIcon(look: look, size: 18, state: model.agentState(m), spinner: false)
-                                Text(m.label)
-                                    .font(.ui(size: 13, weight: .medium))
-                                    .lineLimit(1)
-                            }
-                            .padding(.leading, 4)
-                            .padding(.trailing, 9)
-                            .frame(height: 26)
-                            .background(Color(.tertiarySystemFill), in: Capsule())
-                            .fixedSize()
+                            AgentSpan(look: look, name: m.label, size: 13, height: 20, state: model.agentState(m))
+                                .fixedSize()
                         } else {
-                            AgentIcon(look: look, size: 20, state: model.agentState(m))
+                            AgentIcon(look: look, size: 18, state: model.agentState(m))
                         }
                     }
                 }
@@ -545,7 +531,7 @@ struct PaneOverviewView: View {
                     .frame(width: 16, height: 16)
             }
         }
-        .frame(minHeight: 38)
+        .frame(minHeight: StepRow.height)
         .hitArea(.rect)
     }
 
@@ -555,7 +541,7 @@ struct PaneOverviewView: View {
             Spacer(minLength: 6)
             Text(value).monospacedDigit().foregroundStyle(Color.primary)
         }
-        .frame(minHeight: 32)
+        .frame(minHeight: StepRow.height)
     }
 
     private func progressOutputParts(_ path: String) -> (url: URL?, file: String, name: String) {
@@ -611,7 +597,7 @@ struct PaneOverviewView: View {
                     .truncationMode(.middle)
                 Spacer(minLength: 0)
             }
-            .frame(minHeight: 32)
+            .frame(minHeight: StepRow.height)
             .hitArea(.rect)
         }
         .buttonStyle(.plain)
@@ -639,17 +625,11 @@ struct PaneOverviewView: View {
                 }
                 Spacer(minLength: 0)
             }
-            .frame(minHeight: 32)
+            .frame(minHeight: StepRow.height)
             .hitArea(.rect)
         }
         .buttonStyle(.plain)
         .disabled(m.conversation == nil)
-    }
-
-    private func statusLine(_ m: Member) -> String? {
-        if model.agentState(m).isBusy, let a = m.activity, !a.isEmpty { return a }
-        if let post = m.lastPost { return post.text.replacingOccurrences(of: "\n", with: " ") }
-        return m.activity
     }
 
     // MARK: 2. Swarm Activity (Board, Progress Reel)
@@ -675,6 +655,7 @@ struct PaneOverviewView: View {
                                         .font(.ui(size: 13.5))
                                         .foregroundStyle(Color.ink2)
                                         .lineLimit(1)
+                                        .agentSpans()
                                 }
                             }
                             Spacer(minLength: 6)
@@ -816,11 +797,10 @@ struct PaneOverviewView: View {
         }
     }
 
-
     // MARK: 3. Agents
 
-    /// The parent, tagged and with the step it gave this agent, then the agents this one started that
-    /// no step of its progress names, each with its subagents hung under it.
+    /// The parent, tagged and with the step it gave this agent, then every agent this one started,
+    /// each with its subagents hung under it.
     private var agentsSection: some View {
         let rows = listedAgents
         let looks = memberLooks
@@ -835,7 +815,7 @@ struct PaneOverviewView: View {
                         let isParent = m.id == parent?.id
                         let look = m.name == "coordinator" ? (sessionLook(of: m) ?? Looks.member(m)) : (looks[m.name] ?? Looks.member(m))
                         agentRow(m, look: look, stopped: false, parentStep: isParent ? parentStep(m) : nil, isParent: isParent)
-                        if !isParent {
+                        if !isParent, !m.isSubagent {
                             let mine = kids[m.name] ?? []
                             ForEach(Array(mine.enumerated()), id: \.element.id) { k, sub in
                                 subagentRow(sub, look: looks[sub.name] ?? Looks.member(sub), last: k == mine.count - 1, stem: 26)
@@ -896,36 +876,40 @@ struct PaneOverviewView: View {
         }
     }
 
-    /// A member: its mark, name and role, then what it is doing. The parent's row carries a Parent tag
-    /// and, in place of its own doings, the step of its progress that is this agent's.
+    /// A member in two lines: its mark and name, then its brief title (or newest step for a direct
+    /// subagent). The parent's row carries a Parent tag and, in place of the brief, the step of its
+    /// progress that is this agent's; a direct subagent carries a Subagent tag and its running duration.
     private func agentRow(_ m: Member, look: Look, stopped: Bool, parentStep: WorkProgress.Step? = nil, isParent: Bool = false) -> some View {
         let isCurrent = m.conversation == current
-        let role = isParent ? nil : m.subtitle
-        let line = isParent ? nil : statusLine(m)
+        let role = (isParent || m.isSubagent) ? nil : m.subtitle
+        let doing = m.isSubagent ? m.activity.flatMap { $0.isEmpty ? nil : $0 } : nil
         let label = m.name == "coordinator" ? model.agentLabel("coordinator", in: swarm) : m.label
+        let badge: String? = isParent ? "Parent" : (m.isSubagent ? "Subagent" : nil)
+        let hasSecondLine = parentStep != nil || role != nil || doing != nil
 
         return Button {
             guard !nav.isIgnoringDrawerTap else { return }
             onOpenMember(m)
         } label: {
-            HStack(alignment: .top, spacing: 11) {
-                AgentIcon(look: look, size: 28, state: model.agentState(m))
-                    .padding(.top, 1)
+            HStack(alignment: hasSecondLine ? .top : .center, spacing: 11) {
+                AgentIcon(look: look, size: 28, state: model.agentState(m), tier: .page)
+                    .padding(.top, hasSecondLine ? 1 : 0)
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 6) {
                         Text(label)
                             .font(.ui(size: 16, weight: .semibold))
                             .foregroundStyle(stopped ? Color.ink2 : Color.primary)
                             .lineLimit(1)
-                        if isParent {
-                            Text("Parent")
+                        if let badge {
+                            Text(badge)
                                 .font(.ui(size: 12, weight: .semibold))
                                 .foregroundStyle(Color.ink2)
                                 .padding(.horizontal, 7)
                                 .padding(.vertical, 1)
                                 .background(Color(.tertiarySystemFill), in: Capsule())
+                                .fixedSize()
                         }
-                        if !stopped, let swarmID = swarm?.id, let conv = m.conversation,
+                        if !stopped, !m.isSubagent, let swarmID = swarm?.id, let conv = m.conversation,
                            model.isPinnedWorker(conv, in: swarmID) {
                             Image(systemName: "pin.fill")
                                 .font(.system(size: ui(11), weight: .semibold))
@@ -947,24 +931,32 @@ struct PaneOverviewView: View {
                             .foregroundStyle(stopped ? Color.ink2 : Color.primary.opacity(0.8))
                             .lineLimit(1)
                     }
-                    if let line, !line.isEmpty {
-                        model.agentText(plain(line), size: role == nil ? 14 : 13.5)
-                            .font(.ui(size: role == nil ? 14 : 13.5))
+                    if let doing {
+                        model.agentText(plain(doing), size: 14)
+                            .font(.ui(size: 14))
                             .foregroundStyle(Color.ink2)
-                            .lineLimit(role == nil ? 2 : 1)
+                            .lineLimit(1)
+                            .agentSpans()
                     }
                 }
                 Spacer(minLength: 6)
                 HStack(spacing: 5) {
-                    if let u = m.updated, u > 0 {
+                    if m.isSubagent, let since = m.since, since > 0 {
+                        Text(Self.ran(since))
+                            .font(.ui(size: 13))
+                            .monospacedDigit()
+                            .foregroundStyle(Color.ink2)
+                    } else if let u = m.updated, u > 0 {
                         Text(ago(u))
                             .font(.ui(size: 13))
                             .monospacedDigit()
                             .foregroundStyle(Color.ink2)
                     }
-                    disclosureChevron
+                    if !m.isSubagent || m.conversation != nil {
+                        disclosureChevron
+                    }
                 }
-                .padding(.top, 2)
+                .padding(.top, hasSecondLine ? 2 : 0)
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 10)
@@ -998,6 +990,7 @@ struct PaneOverviewView: View {
                             .font(.ui(size: 13))
                             .foregroundStyle(Color.ink2)
                             .lineLimit(1)
+                            .agentSpans()
                     }
                 }
                 Spacer(minLength: 6)
@@ -1211,7 +1204,6 @@ private struct OverviewWebpageRow: View {
     }
 }
 
-
 private struct OverviewCard<Content: View>: View {
     @ViewBuilder var content: Content
 
@@ -1250,13 +1242,20 @@ struct StepGlyph: View {
 
     var body: some View {
         // A change of state pops the new mark in (a step ticking off, starting, being cancelled).
-        mark
-            .id(step.status)
-            .transition(.scale(scale: 0.4).combined(with: .opacity))
-            .scaleEffect(size / 16)
-            .frame(width: size, height: size)
-            .animation(Motion.pop, value: step.status)
-            .accessibilityHidden(true)
+        Group {
+            if step.status == "working", step.fraction == nil {
+                NativeSpinner(size: max(10, size * 0.875))
+                    .frame(width: size, height: size)
+            } else {
+                mark
+                    .scaleEffect(size / 16)
+                    .frame(width: size, height: size)
+            }
+        }
+        .id(step.status)
+        .transition(.scale(scale: 0.4).combined(with: .opacity))
+        .animation(Motion.pop, value: step.status)
+        .accessibilityHidden(true)
     }
 
     private var mark: some View {
@@ -1284,29 +1283,9 @@ struct StepGlyph: View {
                             .rotationEffect(.degrees(-90))
                     }
                     .frame(width: 11.8, height: 11.8)
-                } else {
-                    spinner
                 }
             default:
                 Circle().stroke(Color(.tertiaryLabel), lineWidth: 1.5).frame(width: 12.5, height: 12.5)
-            }
-        }
-        .frame(width: 16, height: 16)
-    }
-
-    /// The system spinner's eight spokes, at this mark's size.
-    private var spinner: some View {
-        TimelineView(.periodic(from: .now, by: 0.1)) { context in
-            let turn = Int(context.date.timeIntervalSinceReferenceDate * 10) % 8
-            Canvas { g, size in
-                let c = CGPoint(x: size.width / 2, y: size.height / 2)
-                for k in 0..<8 {
-                    let a = Double((k + turn) % 8) * .pi / 4
-                    var p = Path()
-                    p.move(to: CGPoint(x: c.x + sin(a) * 3.5, y: c.y - cos(a) * 3.5))
-                    p.addLine(to: CGPoint(x: c.x + sin(a) * 6.8, y: c.y - cos(a) * 6.8))
-                    g.stroke(p, with: .color(Color.secondary.opacity(0.25 + 0.75 * Double(k) / 7)), style: StrokeStyle(lineWidth: 1.7, lineCap: .round))
-                }
             }
         }
         .frame(width: 16, height: 16)

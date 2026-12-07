@@ -15,7 +15,7 @@
   --r-menu-item: 9px;
   --r-row: 8px;      /* list rows and small fields */
   --r-small: 6px;    /* small buttons in a block (Copy), file links */
-  --r-mark: 4px;     /* inline code, chips in text, tiny thumbnails, seams between photo tiles */
+  --r-mark: 4px;     /* inline code, tiny thumbnails, seams between photo tiles */
   --r-capsule: 999px;
 
   /* Motion. Short and quiet; animate only a real change of state or position. */
@@ -53,3 +53,74 @@ html[data-platform="mac"] {
 .arrive { animation: arrive var(--t-arrive) ease-out both; }
 /* A placeholder for content still loading: nothing for --t-wait, then it fades in. */
 .waits { animation: arrive var(--t-arrive) ease-out var(--t-wait) both; }
+
+/* System radial activity indicator matched 1:1 to macOS/iOS 8-spoke UIActivityIndicatorView
+   (8 rounded pill spokes, 0.8s in 8 steps). Shared by chat, board, progress, composer, Memory
+   and Plugins pages (the user, 2026-12-03). */
+:root {
+  --spin-ink: light-dark(rgba(0, 0, 0, .56), rgba(255, 255, 255, .72));
+}
+.spinner {
+  width: 16px;
+  height: 16px;
+  display: inline-block;
+  flex: none;
+  background-color: var(--spin-color, var(--spin-ink));
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cg fill='%23000'%3E%3Crect x='10.5' y='0.5' width='3' height='6.8' rx='1.5' opacity='1'/%3E%3Crect x='10.5' y='0.5' width='3' height='6.8' rx='1.5' transform='rotate(315 12 12)' opacity='.87'/%3E%3Crect x='10.5' y='0.5' width='3' height='6.8' rx='1.5' transform='rotate(270 12 12)' opacity='.74'/%3E%3Crect x='10.5' y='0.5' width='3' height='6.8' rx='1.5' transform='rotate(225 12 12)' opacity='.61'/%3E%3Crect x='10.5' y='0.5' width='3' height='6.8' rx='1.5' transform='rotate(180 12 12)' opacity='.48'/%3E%3Crect x='10.5' y='0.5' width='3' height='6.8' rx='1.5' transform='rotate(135 12 12)' opacity='.35'/%3E%3Crect x='10.5' y='0.5' width='3' height='6.8' rx='1.5' transform='rotate(90 12 12)' opacity='.23'/%3E%3Crect x='10.5' y='0.5' width='3' height='6.8' rx='1.5' transform='rotate(45 12 12)' opacity='.12'/%3E%3C/g%3E%3C/svg%3E") center / contain no-repeat;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cg fill='%23000'%3E%3Crect x='10.5' y='0.5' width='3' height='6.8' rx='1.5' opacity='1'/%3E%3Crect x='10.5' y='0.5' width='3' height='6.8' rx='1.5' transform='rotate(315 12 12)' opacity='.87'/%3E%3Crect x='10.5' y='0.5' width='3' height='6.8' rx='1.5' transform='rotate(270 12 12)' opacity='.74'/%3E%3Crect x='10.5' y='0.5' width='3' height='6.8' rx='1.5' transform='rotate(225 12 12)' opacity='.61'/%3E%3Crect x='10.5' y='0.5' width='3' height='6.8' rx='1.5' transform='rotate(180 12 12)' opacity='.48'/%3E%3Crect x='10.5' y='0.5' width='3' height='6.8' rx='1.5' transform='rotate(135 12 12)' opacity='.35'/%3E%3Crect x='10.5' y='0.5' width='3' height='6.8' rx='1.5' transform='rotate(90 12 12)' opacity='.23'/%3E%3Crect x='10.5' y='0.5' width='3' height='6.8' rx='1.5' transform='rotate(45 12 12)' opacity='.12'/%3E%3C/g%3E%3C/svg%3E") center / contain no-repeat;
+  animation: apple-spin 0.8s steps(8, end) infinite;
+}
+.spinner.sm { width: 14px; height: 14px; }
+@keyframes apple-spin {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+
+/* Agent span (DESIGN.md "Agent span", the user picked B, 2026-12-03): every agent named on a page,
+   in running text, a turn's source line, a blue bubble, the live status, a progress step, the board
+   and the Channels page, is this one capsule: the agent's mark and its name, medium, in the
+   tertiary fill (`AgentSpan` / `.agentSpans()` natively). A place may change its size (font-size,
+   height, padding, the mark's size) and its layout, never its shape, fill, weight or ink;
+   design-lint.js fails on that and on a mark and name drawn without it. It is one atomic box
+   (inline-block) so the line never breaks between the mark and the name, and with its own line
+   height (1.2) plus 1px it sits inside the text's line without adding height. */
+:root {
+  --span-fill: light-dark(rgba(118, 118, 128, .12), rgba(118, 118, 128, .24));
+  --span-fill-hover: light-dark(rgba(118, 118, 128, .2), rgba(118, 118, 128, .34));
+}
+.member-ref {
+  display: inline-block;
+  line-height: 1.2;
+  padding: 1px .42em 1px .14em;
+  border-radius: var(--r-capsule);
+  background: var(--span-fill);
+  color: var(--ink);
+  font-weight: 500;
+  white-space: nowrap;
+  text-indent: 0;
+  cursor: pointer;
+  -webkit-user-select: none;
+  user-select: none;
+}
+.member-ref:not([role="link"]) { cursor: inherit; }
+.member-ref[role="link"]:hover { background: var(--span-fill-hover); }
+.member-ref.unknown .member-ref-name { color: var(--ink2); }
+.member-ref .member-ref-icon {
+  display: inline-block;
+  width: 1em;
+  height: 1em;
+  /* room for the corner badge (spinner or dot), which reaches past the mark's right edge */
+  margin-right: .3em;
+  vertical-align: -.14em;
+}
+.member-ref .member-ref-icon .bloub-mark,
+.member-ref .member-ref-icon .bloub-mark > svg,
+.member-ref .member-ref-icon > svg { width: 100% !important; height: 100% !important; }
+/* In the soft mist-blue user bubble (Option A, the user 2026-12-06) the span matches the bubble's
+   ink polarity: subtle dark tint + dark ink in light mode, soft white tint + ice-white ink in dark. */
+:root {
+  --user-span-fill: light-dark(rgba(17, 24, 39, .08), rgba(255, 255, 255, .14));
+  --user-span-fill-hover: light-dark(rgba(17, 24, 39, .14), rgba(255, 255, 255, .22));
+}
+.user-text .member-ref { background: var(--user-span-fill); color: var(--user-ink, var(--ink)); }
+.user-text .member-ref[role="link"]:hover { background: var(--user-span-fill-hover); }

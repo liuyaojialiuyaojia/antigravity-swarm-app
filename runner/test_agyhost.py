@@ -23,6 +23,16 @@ def answer(msg):
         out({"jsonrpc": "2.0", "id": msg["id"], "result": {"stopReason": "end_turn"}})
     elif m == "session/load":
         out({"jsonrpc": "2.0", "id": msg["id"], "result": {"models": {"currentModelId": "m1"}}})
+    elif m == "session/new":
+        out({"jsonrpc": "2.0", "id": msg["id"], "result": {"sessionId": "c1", "configOptions": [{"id": "model", "currentValue": "opus"}]}})
+    elif m == "session/set_config_option":
+        val = (msg.get("params") or {}).get("value")
+        out({"jsonrpc": "2.0", "id": msg["id"], "result": {"configOptions": [{"id": "model", "currentValue": val}]}})
+    elif m == "fallback":
+        out({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": "c1", "update": {"sessionUpdate": "config_option_update",
+                                          "configOptions": [{"id": "model", "currentValue": "claude-opus-5"}]}}})
+        out({"jsonrpc": "2.0", "id": msg["id"], "result": {}})
     elif m == "ask":
         out({"jsonrpc": "2.0", "id": 900, "method": "session/request_permission", "params": {}})
         out({"jsonrpc": "2.0", "id": msg["id"], "result": {}})
@@ -94,13 +104,33 @@ class AgyHost(unittest.TestCase):
         self.assertEqual(b.hello["init"], {"method": "initialize"})
         self.assertEqual(b.hello["sessions"]["s1"]["models"]["currentModelId"], "m2")
         self.assertEqual(b.hello["pid"], self.host.proc.pid)
+        self.assertIn("s1", b.hello["active_prompts"])
         # The new client's id 1 must get its own answer, not the old prompt's (old id 4, dropped).
         b.send({"jsonrpc": "2.0", "id": 4, "method": "other", "params": {}})
         self.assertEqual(b.recv(), {"jsonrpc": "2.0", "id": 4, "result": {"method": "other"}})
-        time.sleep(0.7)
+        # When the inherited session/prompt finishes, agyhost notifies the new client with prompt_done.
+        self.assertEqual(b.recv(), {"agyhost_event": "prompt_done", "sessionId": "s1"})
         b.send({"jsonrpc": "2.0", "id": 5, "method": "other2", "params": {}})
         self.assertEqual(b.recv()["result"], {"method": "other2"})
         self.assertIsNone(self.host.proc.poll())
+        b.close()
+
+    def test_replacing_client_notifies_old_client_without_stopping_engine(self):
+        a = Client(self.path)
+        pid = a.hello["pid"]
+        a.send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+        a.recv()
+        # A second client connects while `a` is still open: `a` gets a replaced event and EOF,
+        # while the underlying engine process stays alive for `b`.
+        b = Client(self.path)
+        self.assertEqual(b.hello["pid"], pid)
+        self.assertEqual(a.recv(), {"agyhost_event": "replaced"})
+        self.assertEqual(a.f.readline(), b"")
+        self.assertIsNone(self.host.proc.poll())
+        b.send({"jsonrpc": "2.0", "id": 1, "method": "ping", "params": {}})
+        self.assertEqual(b.recv(), {"jsonrpc": "2.0", "id": 1, "result": {"method": "ping"}})
+        a.close()
+        b.close()
 
     def test_unanswered_agy_request_goes_to_the_next_client(self):
         a = Client(self.path)
@@ -117,6 +147,26 @@ class AgyHost(unittest.TestCase):
         c = Client(self.path)
         c.send({"jsonrpc": "2.0", "id": 1, "method": "ping", "params": {}})
         self.assertEqual(c.recv()["id"], 1)  # the answered question is not sent again
+
+    def test_tracks_claude_config_options_across_reconnect(self):
+        a = Client(self.path)
+        a.send({"jsonrpc": "2.0", "id": 1, "method": "session/new", "params": {}})
+        self.assertEqual(a.recv()["result"]["sessionId"], "c1")
+        a.send({"jsonrpc": "2.0", "id": 2, "method": "session/set_config_option",
+                "params": {"sessionId": "c1", "configId": "model", "value": "haiku"}})
+        a.recv()
+        a.close()
+
+        b = Client(self.path)
+        self.assertEqual(b.hello["sessions"]["c1"]["configOptions"], [{"id": "model", "currentValue": "haiku"}])
+        b.send({"jsonrpc": "2.0", "id": 1, "method": "fallback", "params": {}})
+        b.recv()
+        b.recv()
+        b.close()
+
+        c = Client(self.path)
+        self.assertEqual(c.hello["sessions"]["c1"]["configOptions"], [{"id": "model", "currentValue": "claude-opus-5"}])
+        c.close()
 
     def test_exits_with_agy(self):
         a = Client(self.path)

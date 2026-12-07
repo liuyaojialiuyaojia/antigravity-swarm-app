@@ -1,15 +1,3 @@
 {
-  "hooks": {
-    "PreToolUse": [
-      {
-        "matcher": "^(swarm|swarm_wait|read_board|post_message)$",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "${CLAUDE_PLUGIN_ROOT}/skills/agentix/scripts/agentix-hook pre-tool --client antigravity"
-          }
-        ]
-      }
-    ]
-  }
+  "hooks": {}
 }

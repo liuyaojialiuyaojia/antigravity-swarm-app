@@ -1,4 +1,4 @@
-// The Memory and Plugins pages. The app hosts this page under its native header and talks to it
+// The Wiki and Environment pages (Environment's sections: Plugins, Repositories, Settings). The app hosts this page under its native header and talks to it
 // through `window.Page` (init, setTheme, setTab, command, reply) and the `page` message handler:
 // {op: "api"} proxies one the runner request, {op: "detail"} tells the header a detail was pushed
 // (narrow windows), {op: "copy"} copies text.
@@ -32,6 +32,12 @@
     copy: '<rect x="8" y="8" width="11.5" height="11.5" rx="2"/><path d="M5 15.5V6a1.5 1.5 0 0 1 1.5-1.5H16"/>',
     x: '<path d="m7 7 10 10M17 7 7 17"/>',
     bolt: '<path d="M13 3.5 5.5 13.5H12l-1 7 7.5-10H12Z"/>',
+    branch: '<circle cx="7" cy="5.5" r="2"/><circle cx="7" cy="18.5" r="2"/><circle cx="17" cy="8" r="2"/><path d="M7 7.5v9M17 10c0 4-10 3-10 6.5"/>',
+    box: '<path d="M12 3 20 7.5v9L12 21l-8-4.5v-9L12 3Z"/><path d="m4 7.5 8 4.5 8-4.5M12 12v9"/>',
+    key: '<circle cx="8" cy="15" r="4"/><path d="m11 12 8-8M16 7l2 2M14 9l2 2"/>',
+    globe: '<circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17M12 3.5c2.5 2.5 3.5 5.5 3.5 8.5s-1 6-3.5 8.5c-2.5-2.5-3.5-5.5-3.5-8.5s1-6 3.5-8.5Z"/>',
+    cpu: '<rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 3v3M15 3v3M9 18v3M15 18v3M3 9h3M3 15h3M18 9h3M18 15h3"/>',
+    minusc: '<circle cx="12" cy="12" r="9" fill="currentColor" stroke="none"/><path d="M7.5 12h9" stroke="#fff"/>',
   };
   const ic = (name, size = 16, color = "currentColor", sw = 1.8) =>
     `<svg aria-hidden="true" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="${color}" stroke-width="${sw}" stroke-linecap="round" stroke-linejoin="round">${P[name]}</svg>`;
@@ -43,21 +49,20 @@
 
   // ---- State ------------------------------------------------------------------------------------
   const S = {
-    page: "memory",
-    tab: "activity",
+    page: "memory",   // the Wiki page; "memory" is its name in the bridge and the runner's /v1/memory routes
     platform: "ios",
     narrow: false,
     pushed: false,
     launch: {},
-    // memory
-    changes: null, stamps: null, files: null, memError: null,
-    filter: "all", query: "", searching: false,
-    change: null, file: null, openFolders: new Set(), editing: null, mdEdit: false, showHistory: false,
-    fileHistory: {}, newFile: null,
-    // instructions
-    global: null, rules: null, ruleMax: 0, rule: null, ruleBodies: {}, insError: null, newRule: null, saveState: "",
+    // wiki
+    tl: null, born: {}, tlTimer: 0, files: null, instr: {}, drafts: {}, memError: null,
+    status: null, statusError: null, statusTimer: 0, dreamTriggering: false,
+    range: null, pick: null, open: new Set(), query: "", searching: false,
+    newFile: null,
     // plugins
     plugins: null, plugError: null, plugin: null, details: {}, calls: {}, callTool: null, openCall: null, checking: new Set(),
+    // environment (the Repositories and Settings sections; Plugins is the above)
+    tab: "plugins", env: null, envStatus: null, envError: null, repo: null, adding: null, field: null, secretsEdit: false,
   };
 
   // ---- Bridge -----------------------------------------------------------------------------------
@@ -91,7 +96,6 @@
 
   // ---- Time and numbers -------------------------------------------------------------------------
   const MON = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-  const DAY = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
   const pad = (n) => String(n).padStart(2, "0");
   const startOfDay = (d) => new Date(d.getFullYear(), d.getMonth(), d.getDate());
   const daysAgo = (d) => Math.round((startOfDay(new Date()) - startOfDay(d)) / 86400000);
@@ -103,42 +107,41 @@
     const d = toDate(v), n = daysAgo(d);
     return n === 0 ? hm(d) : n === 1 ? "Yesterday" : md(d);
   }
-  function long(v) {    // "Today at 14:02", "Yesterday at 9:15", "Nov 26 at 9:15"
-    const d = toDate(v), n = daysAgo(d);
-    return `${n === 0 ? "Today" : n === 1 ? "Yesterday" : md(d)} at ${hm(d)}`;
-  }
-  function dayLabel(d) {
-    const n = daysAgo(d);
-    return n === 0 ? "Today" : n === 1 ? "Yesterday" : `${DAY[d.getDay()]}, ${md(d)}`;
-  }
   const kfmt = (n) => (n == null ? "" : n >= 1000 ? `${(n / 1000).toFixed(n >= 10000 ? 0 : 1)}K` : String(n));
   const secs = (s) => (s == null ? "" : s < 10 ? `${s.toFixed(1)} s` : `${Math.round(s)} s`);
   const tokensOf = (bytes) => Math.round(bytes / 4);
   const utf8 = (s) => new TextEncoder().encode(s || "").length;
 
-  // ---- Writers ----------------------------------------------------------------------------------
-  const WRITERS = {
-    sidecar: { key: "agent", name: "Memory agent", color: "#af52de", icon: "spark" },
-    agentix: { key: "you", name: "You", color: "#007aff", icon: "person" },
-    claude: { key: "claude", name: "claude.ai", color: "#d97757", icon: "chat" },
-    "claude-ai": { key: "claude", name: "claude.ai", color: "#d97757", icon: "chat" },
-    mcp: { key: "chat", name: "Agent", color: "#34c759", icon: "chat" },
-    "claude-code": { key: "claude", name: "Claude Code", color: "#d97757", icon: "terminal" },
-  };
-  // Commits made straight in the repo ("SPEC: …", syncs) have no known surface: they read as Other.
-  const writer = (surface) => WRITERS[surface] || { key: "other", name: "Other", color: "#8e8e93", icon: "doc" };
-  const avatar = (w, size) =>
-    `<span class="av" style="width:${size}px;height:${size}px;background:${w.color}">${ic(w.icon, Math.round(size * 0.55), "#fff", 2)}</span>`;
-
-  // ---- Memory model -----------------------------------------------------------------------------
-  function parseChange(c) {
-    const m = /^([\w-]+):\s*(\S*)/.exec(c.message || "");
-    const surface = m && WRITERS[m[1]] ? m[1] : "";
-    const f = (c.files || [])[0] || { path: "", status: "", patch: "" };
-    const ops = ["write", "edit", "delete", "append", "revert", "create"];
-    const op = surface && ops.includes(m[2]) ? m[2] : f.status === "added" ? "write" : f.status === "removed" ? "delete" : "edit";
-    return { ...c, surface, w: writer(surface), op, path: f.path, at: new Date(c.date) };
+  // ---- Days -------------------------------------------------------------------------------------
+  // The timeline counts Hong Kong days; an entry shows only the day it was added, never the hour.
+  const HK = 8 * 3600000;
+  const WD = ["S", "M", "T", "W", "T", "F", "S"];
+  const todayKey = () => new Date(Date.now() + HK).toISOString().slice(0, 10);
+  const keyDate = (k) => new Date(k + "T12:00:00Z");
+  const addDays = (k, n) => new Date(keyDate(k).getTime() + n * 86400000).toISOString().slice(0, 10);
+  function dayName(k) {
+    const t = todayKey();
+    if (k === t) return "Today";
+    if (k === addDays(t, -1)) return "Yesterday";
+    const d = keyDate(k);
+    return `${MON[d.getUTCMonth()]} ${d.getUTCDate()}`;
   }
+  const rangeName = ([a, b]) => (a === b ? dayName(a) : `${dayName(a)} – ${dayName(b)}`);
+
+  // ---- Wiki model -------------------------------------------------------------------------------
+  // The three instruction files, under Changes in the tree; each is the runner's /v1/instructions target.
+  const INSTR = [
+    { key: "agentix", name: "Instructions for Agentix", file: "~/AGENTS.md", sub: "Loaded into every Claude and Gemini conversation" },
+    { key: "gemini", name: "Instructions for Gemini", file: "~/.gemini/AGENTS.md", sub: "Loaded into every Gemini conversation" },
+    { key: "claude", name: "Instructions for Claude", file: "~/.claude/CLAUDE.md", sub: "Loaded into every Claude conversation" },
+  ];
+  const instrOf = (k) => INSTR.find((x) => x.key === k);
+  const CHANGES = "changes"; // the tree's first row: what changed in the picked days
+  const SIDECAR = "sidecar"; // the tree's second row: live sidecar runner and weekly dream status
+  const counted = (p) => p.endsWith(".md") && p !== "SPEC.md" && p !== "README.md";
+  const isEntry = (l) => /^\s*[-*] /.test(l);
+  const entryText = (l) => l.replace(/^\s*[-*] /, "").replace(/^\[[^\]]+\]\s*/, "").replace(/\s*\(for=\w+\)\s*$/, "");
+  const isNew = (it) => it.kind === "new" || it.kind === "file";
   function prettyName(path) {
     const base = (path.split("/").pop() || path).replace(/\.md$/, "");
     const words = base.replace(/[-_]+/g, " ").trim();
@@ -168,64 +171,133 @@
     if (m) { tag = m[1]; s = s.slice(m[0].length); }
     return { tag, text: s };
   }
-  const plain = (line) => (line.startsWith("- ") ? fact(line).text : line.replace(/^#+\s*/, ""));
-  function patchLines(patch) {
-    return (patch || "").split("\n").filter((l) => l && !l.startsWith("\\ No newline") && !l.startsWith("+++") && !l.startsWith("---"));
-  }
-  function gist(c) {
-    const f = (c.files || [])[0];
-    if (!f) return "";
-    if (f.status === "added") {
-      const file = fileAt(f.path);
-      const desc = file ? frontmatter(file.content).fields.description : "";
-      return `New file${desc ? ": " + desc : ""}`;
-    }
-    if (f.status === "removed") return "Deleted the file";
-    const lines = patchLines(f.patch);
-    const pick = (mark) => {
-      const ch = lines.filter((l) => l[0] === mark && l.length > 3);
-      return ch.find((l) => l.slice(1).startsWith("- ")) || ch.find((l) => !l.slice(1).startsWith("#") && !/^[\w-]+:/.test(l.slice(1))) || ch[0];
-    };
-    const add = pick("+"), del = pick("-");
-    const verb = c.op === "revert" ? "Reverted" : add && del ? "Edited" : add ? "Added" : del ? "Removed" : "Edited";
-    const line = add || del;
-    return line ? `${verb}: ${plain(line.slice(1))}` : verb;
-  }
   const fileAt = (path) => (S.files || []).find((f) => f.path === path);
-  const lastChange = (path) => (S.changes || []).find((c) => c.path === path);
-  function addedToday(path) {   // fact lines a change added today
-    const out = new Set();
-    for (const c of S.changes || []) {
-      if (daysAgo(c.at) !== 0) continue;
-      for (const f of c.files || []) if (f.path === path) for (const l of patchLines(f.patch)) if (l[0] === "+") out.add(l.slice(1));
+  const libraryBytes = () => (S.files || []).reduce((n, f) => n + utf8(f.content), 0);
+
+  function agoShort(tsSec) {
+    if (!tsSec) return "Idle";
+    const diff = Math.max(0, Math.round(Date.now() / 1000 - tsSec));
+    if (diff < 60) return "Just now";
+    if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
+    if (diff < 86400) return `${Math.floor(diff / 3600)}h ago`;
+    return `${Math.floor(diff / 86400)}d ago`;
+  }
+  function durShort(s) {
+    if (s == null) return "";
+    if (s < 60) return `${Math.round(s)}s`;
+    const m = Math.floor(s / 60), r = Math.round(s % 60);
+    return r ? `${m}m ${r}s` : `${m}m`;
+  }
+  function setStatus(st, err) {
+    S.status = st || null;
+    S.statusError = err || null;
+    clearTimeout(S.statusTimer);
+    const active = st && ((st.runner && st.runner.dream && st.runner.dream.running) || st.dream_requested > 0);
+    if (active && S.page === "memory") S.statusTimer = setTimeout(refreshStatus, 5000);
+  }
+  async function refreshStatus() {
+    try { setStatus(await get("/v1/memory/status"), null); }
+    catch (e) { setStatus(S.status, e.status === 404 ? "Runner update required" : e.message); }
+    render();
+  }
+  async function triggerDream() {
+    if (S.dreamTriggering) return;
+    S.dreamTriggering = true;
+    render();
+    try {
+      await api("POST", "/v1/memory/dream", {});
+      toast("Weekly consolidation requested");
+      await refreshStatus();
+    } catch (e) {
+      toast(e.message);
+    } finally {
+      S.dreamTriggering = false;
+      render();
     }
-    return out;
+  }
+
+  async function loadInstructions() {
+    try {
+      const g = await get("/v1/instructions");
+      setInstructions(g);
+      S.memError = null;
+      if (!S.pick || !instrOf(S.pick)) S.pick = INSTR[0].key;
+    } catch (e) { S.memError = e.message; }
+    render();
+  }
+  function renderInstructionsList() {
+    if (!Object.keys(S.instr).length) return S.memError ? empty("Instructions Unavailable", S.memError) : loading();
+    const sel = (v) => (S.pick === v && !S.narrow ? " on" : "");
+    const rows = INSTR.map((x) => {
+      const it = S.instr[x.key] || {};
+      const text = it.draft ?? it.text ?? "";
+      return `<div class="frow${sel(x.key)}" data-act="pick" data-v="${esc(x.key)}"><span class="tw"></span>${instrIcon(x.key)}<span class="n">${esc(x.name)}</span>${it.error ? "" : tokens(utf8(text))}${chevRow()}</div>`;
+    }).join("");
+    return `<div class="list-inner tree-card"><div class="tree grp">${rows}</div></div>`;
+  }
+  function renderInstructionsDetail() {
+    if (!Object.keys(S.instr).length) return S.narrow ? "" : S.memError ? "" : loading();
+    return instrHtml(instrOf(S.pick) ? S.pick : INSTR[0].key);
   }
 
   async function loadMemory() {
     try {
-      const [h, f, a] = await Promise.all([
-        get("/v1/memory/history?limit=100"),
+      const [f, t, g, st] = await Promise.all([
         get("/v1/memory/files"),
-        get("/v1/memory/activity").catch(() => null),
+        // Without the timeline (an older runner) the files still show, with today alone in the strip.
+        get("/v1/memory/timeline?days=60").catch(() => ({ days: [{ day: todayKey(), size: 0, commits: 0, added: 0, changed: 0 }], items: [], born: {}, pending: 0 })),
+        get("/v1/instructions").catch((e) => ({ error: e.message })),
+        get("/v1/memory/status").catch((e) => ({ __err: e.status === 404 ? "Runner update required" : e.message })),
       ]);
-      S.files = (f.files || []).filter((x) => x.path.endsWith(".md") && x.path !== "SPEC.md" && x.path !== "README.md");
-      S.changes = (h.changes || []).map(parseChange);
-      S.stamps = a ? (a.commits || []).map((s) => ({ at: new Date(s.date), w: writer(s.surface) })) : S.changes.map((c) => ({ at: c.at, w: c.w }));
+      S.files = (f.files || []).filter((x) => counted(x.path)).sort((a, b) => a.path.localeCompare(b.path));
+      setInstructions(g);
+      setTimeline(t);
+      if (st && st.__err) setStatus(null, st.__err); else setStatus(st, null);
+      for (const it of rangeItems()) if (it.path.includes("/")) S.open.add(it.path.split("/")[0]);
       S.memError = null;
-      if (S.change) S.change = S.changes.find((c) => c.sha === S.change.sha) || S.change;
-    } catch (e) {
-      S.memError = e.message;
-    }
+    } catch (e) { S.memError = e.message; }
     render();
   }
-
-  async function reloadHistory() {
-    try {
-      const h = await get("/v1/memory/history?limit=100");
-      S.changes = (h.changes || []).map(parseChange);
-      S.fileHistory = {};
-    } catch (_) { /* keep the old list */ }
+  // The day each line was added, by its text, so a line keeps its day while the file is edited here.
+  function setTimeline(t) {
+    S.tl = t;
+    S.born = {};
+    for (const f of S.files || []) {
+      const days = t.born[f.path] || [];
+      const m = new Map();
+      f.content.split("\n").forEach((l, i) => { if (days[i]) m.set(l, days[i]); });
+      S.born[f.path] = m;
+    }
+    const last = t.days.length ? t.days[t.days.length - 1].day : todayKey();
+    if (!S.range || !t.days.some((d) => d.day === S.range[1])) S.range = [last, last];
+    // The worker replays commits it has not cached yet a few at a time: ask again until it caught up.
+    clearTimeout(S.tlTimer);
+    if (t.pending > 0) S.tlTimer = setTimeout(reloadTimeline, 2500);
+  }
+  async function reloadTimeline() {
+    try { setTimeline(await get("/v1/memory/timeline?days=60")); } catch (_) { /* keep the old one */ }
+    const activeId = document.activeElement && document.activeElement.id;
+    if (activeId === "mdtext" || activeId === "instrtext") renderList();
+    else render();
+  }
+  const inRange = (k) => !!S.range && k >= S.range[0] && k <= S.range[1];
+  const rangeItems = () => (S.tl ? S.tl.items.filter((it) => inRange(it.day)) : []);
+  function countsByPath(items) {
+    const by = new Map();
+    for (const it of items) {
+      if (!it.path) continue;
+      const c = by.get(it.path) || { n: 0, c: 0 };
+      if (isNew(it)) c.n++; else c.c++;
+      by.set(it.path, c);
+    }
+    return by;
+  }
+  function sizeDelta() {
+    const days = S.tl.days;
+    const i = days.findIndex((d) => d.day === S.range[0]), j = days.findIndex((d) => d.day === S.range[1]);
+    if (i < 0 || j < 0) return 0;
+    const end = j === days.length - 1 ? libraryBytes() : days[j].size;
+    return end - (i > 0 ? days[i - 1].size : 0);
   }
 
   function applyFile(path, file) {
@@ -233,17 +305,16 @@
     if (file) S.files.push(file);
     S.files.sort((a, b) => a.path.localeCompare(b.path));
   }
-
   async function writeFile(path, content, version) {
     try {
       const r = await api("POST", "/v1/memory/write", { path, content, if_version: version });
       applyFile(path, r && r.file);
-      await reloadHistory();
       render();
+      reloadTimeline();
       return true;
     } catch (e) {
       if (e.status === 409) {
-        try { S.files = ((await get("/v1/memory/files")).files || []).filter((x) => x.path.endsWith(".md")); } catch (_) { /* ignore */ }
+        try { S.files = ((await get("/v1/memory/files")).files || []).filter((x) => counted(x.path)); } catch (_) { /* ignore */ }
         toast("This file changed since it was opened. It has been reloaded.");
       } else toast(e.message);
       render();
@@ -251,161 +322,190 @@
     }
   }
 
-  async function revert(c) {
+  const fileSaveTimers = {};
+  function fileDraft(path) { return S.drafts[path] || { text: null, state: "" }; }
+  function scheduleFileSave(path, text) {
+    const f = fileAt(path);
+    if (!f) return;
+    const d = S.drafts[path] || (S.drafts[path] = { text: null, state: "" });
+    d.text = text;
+    clearTimeout(fileSaveTimers[path]);
+    if (!text.trim()) d.state = "editing";
+    else { d.state = "editing"; fileSaveTimers[path] = setTimeout(() => saveFileDraft(path), 700); }
+    updateFileFoot(path);
+  }
+  async function saveFileDraft(path) {
+    const f = fileAt(path);
+    const d = S.drafts[path];
+    if (!f || !d || d.text == null || !d.text.trim()) return;
+    const text = d.text;
+    if (text === f.content) { d.text = null; d.state = "saved"; updateFileFoot(path); return; }
+    d.state = "saving";
+    updateFileFoot(path);
     try {
-      const r = await api("POST", "/v1/memory/revert", { path: c.path, parent: c.parent });
-      applyFile(c.path, r && r.file);
-      await reloadHistory();
-      S.change = S.changes[0] && S.changes[0].path === c.path ? S.changes[0] : S.change;
-      toast(`Reverted ${prettyName(c.path)}`);
-    } catch (e) { toast(e.message); }
-    render();
-  }
-
-  async function fileHistory(path) {
-    if (S.fileHistory[path]) return;
-    S.fileHistory[path] = (S.changes || []).filter((c) => c.path === path);
-    try {
-      const h = await get(`/v1/memory/history?limit=30&path=${encodeURIComponent(path)}`);
-      S.fileHistory[path] = (h.changes || []).map(parseChange);
-      render();
-    } catch (_) { /* the loaded changes stay */ }
-  }
-
-  // ---- Instructions model -----------------------------------------------------------------------
-  const RULE_COLORS = ["#007aff", "#5ac8fa", "#34c759", "#ff9500", "#af52de", "#ff2d55", "#5856d6", "#a2845e"];
-  const BUDGET = 20000;
-  const rulePath = (name) => "/v1/rules/" + encodeURIComponent(name);
-  const ruleTitle = (name) => name.replace(/\.md$/i, "");
-
-  async function loadInstructions() {
-    try {
-      const [g, r] = await Promise.all([get("/v1/instructions").catch(() => ({ text: "" })), get("/v1/rules")]);
-      S.global = g.text || "";
-      S.rules = r.rules || [];
-      S.ruleMax = r.max || 0;
-      S.insError = null;
-    } catch (e) { S.insError = e.message; }
-    render();
-  }
-
-  async function openRule(name) {
-    S.rule = name;
-    S.saveState = "";
-    if (name !== "AGENTS.md" && S.ruleBodies[name] == null) {
-      render();
-      try { S.ruleBodies[name] = (await get(rulePath(name))).body || ""; } catch (e) { toast(e.message); }
-    }
-    render();
-    pushDetail(name === "AGENTS.md" ? "AGENTS.md" : ruleTitle(name));
-  }
-
-  let saveTimer = null;
-  function scheduleSave(name, text) {
-    S.saveState = "editing";
-    updateFoot();
-    clearTimeout(saveTimer);
-    saveTimer = setTimeout(() => saveRule(name, text), 700);
-  }
-  async function saveRule(name, text) {
-    S.saveState = "saving";
-    updateFoot();
-    try {
-      if (name === "AGENTS.md") {
-        const r = await api("POST", "/v1/instructions", { text });
-        S.global = r.text ?? text;
-      } else {
-        const r = await api("POST", rulePath(name), { body: text });
-        S.ruleBodies[name] = text;
-        S.rules = S.rules.map((x) => (x.name === name ? { ...x, ...r, body: undefined } : x));
+      const r = await api("POST", "/v1/memory/write", { path, content: text, if_version: f.sha });
+      applyFile(path, r && r.file);
+      if (d.text === text) { d.text = null; d.state = "saved"; } else d.state = "editing";
+      updateFileFoot(path);
+      reloadTimeline();
+    } catch (e) {
+      if (e.status === 409) {
+        try { S.files = ((await get("/v1/memory/files")).files || []).filter((x) => counted(x.path)); } catch (_) { /* ignore */ }
+        if (d.text === text) d.state = "error:Changed elsewhere";
+      } else if (d.text === text) {
+        d.state = "error:" + e.message;
       }
-      S.saveState = "saved";
-    } catch (e) { S.saveState = "error:" + e.message; }
-    updateFoot();
-    renderList();
+      updateFileFoot(path);
+    }
   }
-  async function toggleRule(name) {
-    const r = S.rules.find((x) => x.name === name);
-    if (!r) return;
-    const trigger = r.trigger === "always_on" ? "" : "always_on";
-    r.trigger = trigger;
-    render();
-    try {
-      const f = await api("POST", rulePath(name), { trigger });
-      S.rules = S.rules.map((x) => (x.name === name ? { ...x, ...f, body: undefined } : x));
-    } catch (e) { toast(e.message); await loadInstructions(); }
-    render();
-  }
-  async function createRule(name) {
-    name = name.trim();
-    if (!name) return;
-    if (!/\.md$/i.test(name)) name += ".md";
-    try {
-      const f = await api("POST", rulePath(name), { body: "", trigger: "always_on", create: true });
-      S.rules = [...S.rules.filter((x) => x.name !== f.name), { ...f, body: undefined }].sort((a, b) => a.name.localeCompare(b.name));
-      S.ruleBodies[f.name] = "";
-      S.newRule = null;
-      openRule(f.name);
-    } catch (e) { toast(e.message); }
-  }
-  async function deleteRule(name) {
-    try {
-      const r = await api("DELETE", rulePath(name));
-      S.rules = r.rules || S.rules.filter((x) => x.name !== name);
-      if (S.rule === name) { S.rule = null; popDetail(); }
-    } catch (e) { toast(e.message); }
+  function revertFileDraft(path) {
+    clearTimeout(fileSaveTimers[path]);
+    delete S.drafts[path];
     render();
   }
 
-  // ---- Plugins model ----------------------------------------------------------------------------
+  // Instructions: all three come with GET /v1/instructions (`items`). A runner from before the three
+  // targets answers with Gemini's file alone and would write any target there, so the other two stay
+  // unavailable (no editor) until it is updated.
+  const MAX = 24000;
+  function setInstructions(g) {
+    const items = g && g.items ? g.items : g && !g.error ? { gemini: { target: "gemini", ...g } } : {};
+    for (const x of INSTR) {
+      const it = items[x.key], cur = S.instr[x.key];
+      if (cur && cur.draft != null) continue; // never drop what is being typed
+      S.instr[x.key] = it
+        ? { text: it.text || "", max: it.max || MAX, draft: null, state: "", error: null }
+        : { text: "", max: MAX, draft: null, state: "", error: (g && g.error) || "This runner cannot open this file yet." };
+    }
+  }
+  // Opening one reads it again, so an edit made elsewhere (shared.py, an agent) shows.
+  async function refreshInstr(key) {
+    const x = S.instr[key];
+    if (!x || x.draft != null || x.state === "saving") return;
+    try {
+      const r = await get(`/v1/instructions?target=${key}`);
+      if (!r || r.target !== key) return;
+      const now = S.instr[key];
+      if (now.draft != null || now.state === "saving") return;
+      const changed = now.text !== (r.text || "") || !!now.error;
+      S.instr[key] = { ...now, text: r.text || "", max: r.max || MAX, error: null };
+      if (changed && S.pick === key) render();
+    } catch (_) { /* keep what is shown */ }
+  }
+
+  const saveTimers = {};
+  function scheduleSave(key, text) {
+    const x = S.instr[key];
+    if (!x || x.error) return;
+    x.draft = text;
+    clearTimeout(saveTimers[key]);
+    if (utf8(text) > x.max) x.state = `error:Longer than ${kfmt(x.max)} bytes`;
+    else if (!text.trim()) x.state = "editing"; // emptying a file would delete it: never on its own
+    else { x.state = "editing"; saveTimers[key] = setTimeout(() => saveInstr(key), 700); }
+    updateFoot();
+  }
+  async function saveInstr(key) {
+    const x = S.instr[key];
+    const text = x.draft;
+    if (text == null) return;
+    x.state = "saving";
+    updateFoot();
+    try {
+      const r = await api("POST", `/v1/instructions?target=${key}`, { target: key, text });
+      if (r && r.target && r.target !== key) throw new Error("Saved to the wrong file");
+      x.text = r && typeof r.text === "string" ? r.text : text;
+      if (x.draft === text) { x.draft = null; x.state = "saved"; } else x.state = "editing";
+    } catch (e) { if (x.draft === text) x.state = "error:" + e.message; }
+    updateFoot();
+  }
+  // After a failed save: back to the file as the runner last returned it.
+  function revertInstr(key) {
+    const x = S.instr[key];
+    if (!x) return;
+    clearTimeout(saveTimers[key]);
+    x.draft = null; x.state = "";
+    render();
+    refreshInstr(key);
+  }
+
+  // ---- Tools model (the agy plugins) -----------------------------------------------------------
+  // Every change patches only what it touched (one tile, the detail), never a whole reload: the page
+  // lagged while each toggle waited for a full refresh.
   const pluginPath = (name) => "/v1/plugins/" + encodeURIComponent(name);
   const failing = (p) => p.enabled && p.check && !p.check.ok;
+  const pluginOf = (name) => (S.plugins || []).find((x) => x.name === name);
+  const callsKey = (name, tool) => `${name}|${tool || ""}`;
   async function loadPlugins() {
     try {
       S.plugins = (await get("/v1/plugins/overview")).plugins || [];
       S.plugError = null;
+      applyEnvPlugins();
     } catch (e) { S.plugError = e.message; }
+    // Wide windows always show a detail, as Settings does: the first tile (a failing one, if any).
+    if (!S.plugin && !S.narrow && S.plugins && S.plugins.length) S.plugin = (S.plugins.find(failing) || S.plugins.find((p) => p.enabled && p.server) || S.plugins[0]).name;
     render();
     if (S.plugin) loadPlugin(S.plugin, true);
   }
   async function loadPlugin(name, quiet) {
     try {
-      const [d, c] = await Promise.all([get(`${pluginPath(name)}?days=7`), loadCalls(name, S.callTool, true)]);
+      const [d] = await Promise.all([get(`${pluginPath(name)}?days=7`), loadCalls(name, S.callTool)]);
       S.details[name] = d;
-      if (c) S.calls[name] = c;
     } catch (e) { if (!quiet) toast(e.message); }
-    render();
+    if (S.plugin === name) renderDetail();
   }
-  async function loadCalls(name, tool, noRender) {
+  // Calls are kept per plugin and tool; until a new filter's calls arrive the ones shown stay.
+  async function loadCalls(name, tool) {
     try {
       const q = `?limit=30${tool ? "&tool=" + encodeURIComponent(tool) : ""}`;
-      const calls = (await get(`${pluginPath(name)}/calls${q}`)).calls || [];
-      if (noRender) return calls;
-      S.calls[name] = calls;
-      render();
-    } catch (e) { if (!noRender) toast(e.message); }
-    return null;
+      S.calls[callsKey(name, tool)] = (await get(`${pluginPath(name)}/calls${q}`)).calls || [];
+    } catch (e) { toast(e.message); }
+    if (S.plugin === name && S.callTool === tool) renderDetail();
+  }
+  function patchPlugin(name) {
+    const p = pluginOf(name);
+    const el = listEl.querySelector(`[data-act="plugin"][data-v="${CSS.escape(name)}"]`);
+    if (p && el) { el.outerHTML = tileHtml(p); bindIcons(); }
+    if (S.plugin === name) renderDetail();
   }
   async function runCheck(name) {
     S.checking.add(name);
-    render();
+    patchPlugin(name);
     try {
       const r = await api("POST", `${pluginPath(name)}/check`, {});
-      const p = (S.plugins || []).find((x) => x.name === name);
-      if (p && r && r.check) p.check = r.check;
+      const p = pluginOf(name);
+      if (p && r && r.check) { p.check = r.check; p.recent = [...(p.recent || []), r.check.ok]; }
       const d = S.details[name];
       if (d && r && r.check) { d.check = r.check; d.checks = [...(d.checks || []), r.check]; }
     } catch (e) { toast(e.message); }
     S.checking.delete(name);
-    render();
+    patchPlugin(name);
   }
+  // A plugin the environment lists is switched there (`plugins[].enabled`, which the container applies,
+  // cloud-move#58); one it does not list stays this machine's own, switched through the runner.
   async function setEnabled(name, on) {
-    const p = (S.plugins || []).find((x) => x.name === name);
-    if (p) p.enabled = on;
+    const p = pluginOf(name);
+    if (!p) return;
+    p.enabled = on;
     if (S.details[name]) S.details[name].enabled = on;
-    render();
-    try { await api("POST", pluginPath(name), { enabled: on }); } catch (e) { toast(e.message); }
-    loadPlugins();
+    patchPlugin(name);
+    if (envPlugin(name)) {
+      const ok = await saveEnv((b) => {
+        b.plugins = (b.plugins || []).map((x) => (pluginName(x) === name ? Object.assign(typeof x === "object" ? x : {}, { name, enabled: on }) : x));
+      }, true);
+      if (!ok) p.enabled = !on;
+      if (S.details[name]) S.details[name].enabled = p.enabled;
+      patchPlugin(name);
+      return;
+    }
+    try {
+      const r = await api("POST", pluginPath(name), { enabled: on });
+      if (r && r.plugin) Object.assign(p, r.plugin);
+    } catch (e) {
+      p.enabled = !on;
+      toast(e.message);
+    }
+    if (S.details[name]) S.details[name].enabled = p.enabled;
+    patchPlugin(name);
   }
 
   // ---- Small UI helpers -------------------------------------------------------------------------
@@ -479,259 +579,380 @@
     S.mdEdit = false;
   }
 
-  // ---- Render: Memory activity ------------------------------------------------------------------
-  function visibleChanges() {
-    const q = S.query.trim().toLowerCase();
-    return (S.changes || []).filter((c) => {
-      if (S.filter !== "all" && c.w.name !== S.filter) return false;
-      if (!q) return true;
-      return c.path.toLowerCase().includes(q) || (c.files || []).some((f) => (f.patch || "").toLowerCase().includes(q));
-    });
+  // ---- Render: Memory ---------------------------------------------------------------------------
+  // Wide windows: the day strip as a card across the top (#top), the tree a card on the left
+  // (#list), what is picked a card on the right (#detail). Narrow: strip and tree in one grouped
+  // column; a file or the changes push in.
+  const MARK = {
+    agentix: '<path d="M19 4.5 4.5 9.6l6 2.9 2.9 6Z" fill="#fff" stroke="#fff" stroke-width="1.6" stroke-linejoin="round"/>',
+    gemini: '<path d="M12 3.5 13.8 10 20.5 12l-6.7 2L12 20.5 10.2 14 3.5 12l6.7-2Z" fill="none" stroke="#fff" stroke-width="2.4" stroke-linejoin="round"/>',
+    claude: '<path d="M12 3.5v17M3.5 12h17M6 6l12 12M18 6 6 18" stroke="#fff" stroke-width="2.6" stroke-linecap="round"/>',
+  };
+  const instrIcon = (k) => `<span class="imark ${k}"><svg aria-hidden="true" width="10" height="10" viewBox="0 0 24 24">${MARK[k]}</svg></span>`;
+  const FOLDER_ICON = '<svg aria-hidden="true" class="fold" width="18" height="14" viewBox="0 0 30 24"><path d="M2 5a3 3 0 0 1 3-3h6.5l2.5 3h11a3 3 0 0 1 3 3v12a3 3 0 0 1-3 3H5a3 3 0 0 1-3-3Z" fill="#5ac8fa"/><path d="M2 9h26v11a3 3 0 0 1-3 3H5a3 3 0 0 1-3-3Z" fill="#32ade6"/></svg>';
+  const docIcon = () => ic("doc", S.narrow ? 18 : 15, "var(--ink3)", 1.6);
+  const chevRow = () => ic("chev", 13, "var(--chev)", 2.2).replace("<svg", '<svg class="chev"');
+  const badge = (c) => (c && c.n + c.c ? `<span class="bdg num">${c.n ? `<b class="add">+${c.n}</b>` : ""}${c.c ? `<b class="chg">~${c.c}</b>` : ""}</span>` : "");
+  const tokens = (bytes) => `<span class="v num">${kfmt(tokensOf(bytes))}</span>`;
+
+  function stripHtml() {
+    const days = S.tl.days;
+    const max = Math.max(1, ...days.map((d) => Math.max(d.added, d.changed)));
+    const H = S.narrow ? 24 : 22;
+    const bar = (n, cls) => `<i class="${cls}" style="height:${n ? Math.max(3, Math.round((n / max) * H)) : 0}px"></i>`;
+    const span = S.range[0] !== S.range[1];
+    return days.map((d) => {
+      const on = inRange(d.day), a = d.day === S.range[0], b = d.day === S.range[1];
+      const dt = keyDate(d.day);
+      const wd = dt.getUTCDate() === 1 ? MON[dt.getUTCMonth()] : WD[dt.getUTCDay()];
+      const act = d.added + d.changed ? bar(d.added, "n") + bar(d.changed, "c") : '<i class="z"></i>';
+      const cap = on && span ? `<span class="cap${a ? " f" : ""}${b ? " l" : ""}"></span>` : "";
+      const label = `${dayName(d.day)}, ${d.added} new, ${d.changed} changed`;
+      return `<div class="tday${on ? " on" : ""}${a || b ? " end" : ""}" data-day="${d.day}" role="button" aria-label="${esc(label)}"><span class="wd">${wd}</span><span class="num">${cap}<b>${dt.getUTCDate()}</b></span><span class="act">${act}</span></div>`;
+    }).join("");
   }
-  function summaryCard() {
-    const stamps = S.stamps || [];
-    const today = stamps.filter((s) => daysAgo(s.at) === 0);
-    const by = new Map();
-    for (const s of today) by.set(s.w.name, { w: s.w, n: (by.get(s.w.name)?.n || 0) + 1 });
-    const chips = [...by.values()].sort((a, b) => b.n - a.n).map((x) => `<span class="chip ${x.w.key}">${esc(x.w.name)} ${x.n}</span>`).join("");
-    const counts = Array.from({ length: 14 }, (_, i) => stamps.filter((s) => daysAgo(s.at) === 13 - i).length);
-    const max = Math.max(1, ...counts);
-    const h = S.narrow ? 52 : 64, w = S.narrow ? 140 : 168;
-    const bars = counts.map((n, i) => `<span class="${i === 13 ? "today" : ""}" style="height:${Math.max(2, Math.round((h * n) / max))}px"></span>`).join("");
-    const first = new Date(Date.now() - 13 * 86400000);
-    const barsHtml = `<div style="flex:none;width:${w}px"><div class="bars" style="height:${h}px" role="img" aria-label="Changes in the last 14 days">${bars}</div>${S.narrow ? "" : `<div class="bars-axis"><span>${md(first)}</span><span>Today</span></div>`}</div>`;
-    const big = `<div class="sum-big"><b>${today.length}</b><span>${today.length === 1 ? "change" : "changes"}</span></div>`;
-    if (S.narrow) {
-      return `<div class="sum-card"><div style="display:flex;justify-content:space-between;align-items:flex-end;gap:12px"><div class="left" style="gap:6px"><span class="sum-label">Today</span>${big}</div>${barsHtml}</div>${chips ? `<div class="chips">${chips}</div>` : ""}</div>`;
-    }
-    return `<div class="sum-card"><div class="left"><span class="sum-label">Today</span>${big}${chips ? `<div class="chips">${chips}</div>` : ""}</div>${barsHtml}</div>`;
-  }
-  function renderActivity() {
-    if (!S.changes) return S.memError ? empty("Memory Unavailable", S.memError) : loading();
-    const writers = new Map();
-    for (const c of S.changes) writers.set(c.w.name, (writers.get(c.w.name) || 0) + 1);
-    const pills = ["all", ...[...writers.entries()].sort((a, b) => b[1] - a[1]).map((x) => x[0])]
-      .map((k) => `<button class="pill${S.filter === k ? " on" : ""}" data-act="filter" data-v="${esc(k)}">${k === "all" ? "All" : esc(k)}</button>`).join("");
-    const rows = visibleChanges();
-    let groups = "", cur = null, buf = [];
-    const flush = () => { if (cur) groups += `<div class="group-h">${esc(cur)}</div><div class="mrows grp">${buf.join("")}</div>`; buf = []; };
-    for (const c of rows) {
-      const label = dayLabel(c.at);
-      if (label !== cur) { flush(); cur = label; }
-      const on = S.change && S.change.sha === c.sha && !S.narrow;
-      buf.push(`<div class="mrow${on ? " on" : ""}" data-act="change" data-v="${c.sha}">${avatar(c.w, S.narrow ? 32 : 26)}<div class="body"><div class="top"><span class="t">${esc(prettyName(c.path))}</span><span class="time">${hm(c.at)}</span></div><div class="pre">${esc(gist(c))}</div></div></div>`);
-    }
-    flush();
-    const search = S.searching ? `<label class="search">${ic("search", 14)}<input id="q" type="search" placeholder="Search changes" value="${esc(S.query)}" autocomplete="off" autocapitalize="off" spellcheck="false"></label>` : "";
-    return `<div class="list-inner">${search}${summaryCard()}<div class="pills">${pills}</div><div>${groups || `<div class="empty" style="padding:40px 0">No Changes</div>`}</div></div>`;
+  function timelineCard() {
+    const items = rangeItems();
+    const n = items.filter(isNew).length, c = items.length - n;
+    const delta = tokensOf(sizeDelta());
+    const sub = `<span class="add">${n} new</span>, <span class="chg">${c} changed</span>, ${delta < 0 ? "−" : "+"}${kfmt(Math.abs(delta))} tokens`;
+    return `<div class="mcard tl"><div class="tl-head"><div class="tl-l"><div class="tl-title">${esc(rangeName(S.range))}</div><div class="tl-sub num">${sub}</div></div><div class="tl-r"><div class="tl-size num">${kfmt(tokensOf(libraryBytes()))} <small>tokens</small></div><div class="tl-sub num">${S.files.length} files</div></div></div><div class="dstrip" id="dstrip">${stripHtml()}</div></div>`;
   }
 
-  function diffHtml(f) {
-    const lines = patchLines(f.patch);
-    let body = "";
-    if (!lines.length) body = `<div class="dnote">${f.status === "removed" ? "File deleted" : "No text changes"}</div>`;
-    else {
-      let first = true;
-      for (const l of lines) {
-        if (l.startsWith("@@")) { if (!first) body += `<div class="dgap"></div>`; continue; }
-        first = false;
-        const mark = l[0], raw = l.slice(1);
-        const kind = mark === "+" ? "add" : mark === "-" ? "del" : "ctx";
-        const head = raw.trim().startsWith("#");
-        if (kind === "ctx" && !raw.trim()) continue;
-        body += `<div class="dl ${kind}${head ? " h" : ""}"><span class="s">${mark === "+" ? "+" : mark === "-" ? "−" : ""}</span><span class="x sel-text">${esc(plain(raw))}</span></div>`;
-      }
-    }
-    return `<div class="box diff"><div class="ph">${esc(f.path)}</div>${body}</div>`;
-  }
-  function histRows(list, currentSha, act) {
-    return list.map((c) => `<div class="hrow${c.sha === currentSha ? " on" : ""}" data-act="${act}" data-v="${c.sha}" data-path="${esc(c.path)}">${avatar(c.w, S.narrow ? 28 : 20)}<span class="t">${esc(gist(c))}</span><span class="d">${esc(short(c.at))}</span></div>`).join("");
-  }
-  function renderChange() {
-    const c = S.change;
-    if (!c) return empty("No Change Selected");
-    fileHistory(c.path);
-    const earlier = (S.fileHistory[c.path] || []).filter((x) => x.sha !== c.sha);
-    const exists = !!fileAt(c.path);
-    return `<div class="pane-head">${ic("doc", 16, "var(--ink3)")}<span class="title">${esc(prettyName(c.path))}</span>${rbtn("clock", "File history", "scroll-history")}${rbtn("more", "More", "change-more")}</div>
-<div class="scroll"><div class="pane-body">
-<div class="who">${avatar(c.w, S.narrow ? 40 : 30)}<div style="display:flex;flex-direction:column;gap:1px"><span class="n">${esc(c.w.name)}</span><span class="d">${esc(long(c.at))}</span></div></div>
-${(c.files || []).map(diffHtml).join("")}
-<div class="actions"><button class="pbtn red" data-act="revert" ${c.parent ? "" : "disabled"}>${ic("undo", 13, "currentColor", 2)}Revert</button>${exists ? `<button class="pbtn" data-act="edit-file" data-v="${esc(c.path)}">${ic("pencil", 13, "currentColor", 2)}Edit</button><button class="pbtn" data-act="open-file" data-v="${esc(c.path)}">${ic("doc", 13, "currentColor", 2)}Open File</button>` : ""}</div>
-${earlier.length ? `<div id="history"><div class="hist-h">Earlier in this file</div><div class="grp">${histRows(earlier.slice(0, 12), "", "change")}</div></div>` : ""}
-</div></div>`;
+  function sidecarSummary() {
+    const st = S.status;
+    if (!st) return { dot: "quiet", label: "", bad: false, dreaming: false };
+    const r = st.runner || {};
+    const pending = (st.inbox && st.inbox.pending) || 0;
+    const failing = (r.failing && r.failing.length) || 0;
+    const dreaming = !!(r.dream && r.dream.running) || st.dream_requested > 0;
+    if (st.stale) return { dot: "bad", label: pending ? `${pending} queued` : "Offline", bad: true, dreaming: false };
+    if (failing || pending >= 20) return { dot: "bad", label: pending ? `${pending} stuck` : "Error", bad: true, dreaming };
+    if (dreaming) return { dot: "ok", label: "Dreaming", bad: false, dreaming: true };
+    return { dot: "ok", label: agoShort(r.last_pass_at), bad: false, dreaming: false };
   }
 
-  // ---- Render: Memory wiki ----------------------------------------------------------------------
-  function fileRow(f, indent) {
-    const fm = frontmatter(f.content);
-    const last = lastChange(f.path);
-    const isNew = last && daysAgo(last.at) === 0;
-    const on = S.file === f.path && !S.narrow;
-    return `<div class="frow${on ? " on" : ""}" data-act="file" data-v="${esc(f.path)}" style="${indent && !S.narrow ? "padding-left:30px" : ""}"><span class="dot${isNew ? " new" : ""}"${isNew ? ' aria-label="Changed today"' : ""}></span>${ic("doc", 15, "var(--ink3)")}<div class="body"><span class="n">${esc(prettyName(f.path))}</span>${fm.fields.description ? `<span class="s">${esc(fm.fields.description)}</span>` : ""}</div><span class="time">${last ? esc(short(last.at)) : ""}</span>${ic("chev", 13, "var(--chev)", 2.2).replace("<svg", '<svg class="chev"')}</div>`;
-  }
-  function renderWiki() {
-    if (!S.files) return S.memError ? empty("Memory Unavailable", S.memError) : loading();
+  function treeRows() {
+    const by = countsByPath(rangeItems());
     const q = S.query.trim().toLowerCase();
-    const shown = S.files.filter((f) => !q || f.path.toLowerCase().includes(q) || f.content.toLowerCase().includes(q));
-    const top = shown.filter((f) => !f.path.includes("/"));
+    const match = (f) => !q || f.path.toLowerCase().includes(q) || f.content.toLowerCase().includes(q);
+    const sel = (v) => (S.pick === v && !S.narrow ? " on" : "");
+    const row = (act, v, icon, name, right, lvl, twisty) =>
+      `<div class="frow${sel(v)}${lvl ? " kid" : ""}" data-act="${act}" data-v="${esc(v)}">${twisty == null ? '<span class="tw"></span>' : `<span class="tw">${ic(twisty ? "chevd" : "chev", 10, "var(--ink4)", 2.6)}</span>`}${icon}<span class="n">${esc(name)}</span>${right}${act === "folder" ? '<span class="chev-pad"></span>' : chevRow()}</div>`;
+    const all = S.tl ? rangeItems() : [];
+    const total = { n: all.filter(isNew).length, c: all.length - all.filter(isNew).length };
+    let html = q ? "" : row("pick", CHANGES, `<span class="ti">${ic("clock", S.narrow ? 18 : 15, "var(--blue)", 1.8)}</span>`, "Changes", badge(total), 0, null);
+    if (!q || "sidecar dream".includes(q)) {
+      const sc = sidecarSummary();
+      const scIcon = `<span class="imark sidecar${sc.bad ? " bad" : ""}"><span class="dot ${sc.dot}"></span></span>`;
+      const scRight = sc.dreaming
+        ? `<span class="v"><span class="spinner sm"></span></span>`
+        : sc.label ? `<span class="v num${sc.bad ? " bad" : ""}">${esc(sc.label)}</span>` : "";
+      html += row("pick", SIDECAR, scIcon, "Sidecar", scRight, 0, null);
+    }
+    for (const x of INSTR) {
+      const it = S.instr[x.key] || {};
+      const text = it.draft ?? it.text ?? "";
+      if (!q || x.name.toLowerCase().includes(q) || x.file.toLowerCase().includes(q) || text.toLowerCase().includes(q)) html += row("pick", x.key, instrIcon(x.key), x.name, it.error ? "" : tokens(utf8(text)), 0, null);
+    }
+    const fileRow = (f, lvl) => row("pick", f.path, docIcon(), prettyName(f.path), badge(by.get(f.path)) || tokens(utf8(f.content)), lvl, null);
+    const top = S.files.filter((f) => !f.path.includes("/") && match(f));
+    const first = ["profile.md", "preferences.md"];
+    top.sort((a, b) => ((first.indexOf(a.path) + 1 || 9) - (first.indexOf(b.path) + 1 || 9)) || a.path.localeCompare(b.path));
+    html += top.map((f) => fileRow(f, 0)).join("");
     const folders = new Map();
-    for (const f of shown) if (f.path.includes("/")) {
+    for (const f of S.files) if (f.path.includes("/") && match(f)) {
       const k = f.path.slice(0, f.path.indexOf("/"));
       if (!folders.has(k)) folders.set(k, []);
       folders.get(k).push(f);
     }
-    let html = top.map((f) => fileRow(f, false)).join("");
     for (const [k, list] of [...folders.entries()].sort()) {
-      const open = q || S.openFolders.has(k);
-      html += `<div class="folder" data-act="folder" data-v="${esc(k)}">${ic(open ? "chevd" : "chev", 12, "var(--ink3)", 2.2)}${ic("folder", 16, "var(--blue)")}<span class="n">${esc(prettyName(k))}</span><span class="c">${list.length}</span></div>`;
-      if (open) html += list.map((f) => fileRow(f, true)).join("");
+      const open = !!q || S.open.has(k);
+      const sum = { n: 0, c: 0 };
+      for (const f of list) { const c = by.get(f.path); if (c) { sum.n += c.n; sum.c += c.c; } }
+      html += row("folder", k, FOLDER_ICON, prettyName(k), badge(sum) || tokens(list.reduce((n, f) => n + utf8(f.content), 0)), 0, open);
+      if (open) html += list.map((f) => fileRow(f, 1)).join("");
     }
+    return html || `<div class="empty" style="padding:40px 0">No Files</div>`;
+  }
+  function treeHtml() {
+    const search = S.searching ? `<label class="search">${ic("search", 14)}<input id="q" type="search" placeholder="Search ${S.files.length} files" value="${esc(S.query)}" autocomplete="off" autocapitalize="off" spellcheck="false"></label>` : "";
     const newRow = S.newFile != null ? `<div class="newrow"><input id="newfile" placeholder="topics/name.md" value="${esc(S.newFile)}" autocapitalize="off" autocomplete="off" spellcheck="false"><button class="pbtn small primary" data-act="create-file">Create</button><button class="pbtn small" data-act="cancel-new">Cancel</button></div>` : "";
-    return `<div class="list-inner" style="gap:2px">
-<label class="search" style="margin-bottom:8px">${ic("search", 14)}<input id="q" type="search" placeholder="Search ${S.files.length} files" value="${esc(S.query)}" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
-${newRow}<div class="wiki-list grp">${html || `<div class="empty" style="padding:40px 0">No Files</div>`}</div></div>`;
+    return `${search}${newRow}<div class="tree grp">${treeRows()}</div>`;
+  }
+  function renderMemoryList() {
+    if (!S.tl || !S.files) return S.memError ? empty("Wiki Unavailable", S.memError) : loading();
+    if (S.narrow) return `<div class="list-inner">${timelineCard()}<div class="group-h">Files</div>${treeHtml()}</div>`;
+    return `<div class="list-inner tree-card">${treeHtml()}</div>`;
   }
 
-  function blocks(body) {
-    const out = [{ title: "", lines: [] }];
-    body.forEach((l, i) => {
-      const t = l.trim();
-      if (t.startsWith("#")) out.push({ title: t.replace(/^#+\s*/, ""), lines: [] });
-      else if (t) out[out.length - 1].lines.push(i);
-    });
-    return out.filter((b) => b.lines.length);
-  }
-  const TAGS = ["stated", "inferred", "observed"];
-  function factRow(f, doc, i, fresh) {
-    const line = doc.body[i];
-    if (S.editing && S.editing.path === f.path && S.editing.line === i) return editRow(S.editing);
-    if (!line.startsWith("- ")) return `<div class="fact"><div class="body"><span class="t plain sel-text">${esc(line)}</span></div></div>`;
-    const x = fact(line);
-    const chips = (x.tag ? `<span class="chip grey">${esc(x.tag)}</span>` : "") + (fresh.has(line) ? `<span class="chip agent">New today</span>` : "");
-    return `<div class="fact" data-act="edit-fact" data-v="${i}"><div class="body"><span class="t sel-text">${esc(x.text)}</span>${chips ? `<div class="chips">${chips}</div>` : ""}</div><div class="acts"><button aria-label="Edit" data-act="edit-fact" data-v="${i}">${ic("pencil", 14)}</button><button aria-label="Delete" data-act="del-fact" data-v="${i}">${ic("minus", 14)}</button></div></div>`;
-  }
-  function editRow(e) {
-    const tags = [...new Set([...TAGS, e.tag].filter(Boolean))];
-    return `<div class="fact editing"><div class="editbox"><textarea id="factedit" rows="2" placeholder="Fact">${esc(e.text)}</textarea></div>
-<div class="edit-row"><div class="tags">${tags.map((t) => `<button class="${t === e.tag ? "on" : ""}" data-act="fact-tag" data-v="${esc(t)}">${esc(t)}</button>`).join("")}</div><button class="pbtn small" data-act="fact-cancel">Cancel</button><button class="pbtn small primary" data-act="fact-save">Save</button></div></div>`;
-  }
-  function renderFile() {
-    const f = S.file && fileAt(S.file);
-    if (!f) return empty(S.file ? "File Deleted" : "No File Selected");
-    const doc = frontmatter(f.content);
-    const last = lastChange(f.path);
-    const head = `<div class="pane-head"><span class="path">${esc(f.path)}</span>${rbtn("clock", "File history", "toggle-history", S.showHistory)}${rbtn("terminal", "Edit as Markdown", "md-edit", S.mdEdit)}${rbtn("more", "More", "file-more")}</div>`;
-    if (S.mdEdit) {
-      return `${head}<div class="mdedit"><textarea id="mdtext" spellcheck="false" autocapitalize="off">${esc(f.content)}</textarea></div>
-<div class="pane-foot"><span>${esc(f.path)}</span><span style="gap:8px"><button class="pbtn small" data-act="md-cancel">Cancel</button><button class="pbtn small primary" data-act="md-save">Save</button></span></div>`;
+  // Word-level diff of an edited entry: removed words struck, added ones marked.
+  const words = (s) => s.match(/[A-Za-z0-9_.\-\/]+|\s+|./gu) || [];
+  function wordDiff(a, b) {
+    const A = words(a), B = words(b), n = A.length, m = B.length;
+    if (!a || n * m > 250000) return esc(b);
+    const L = Array.from({ length: n + 1 }, () => new Uint16Array(m + 1));
+    for (let i = n - 1; i >= 0; i--) for (let j = m - 1; j >= 0; j--) L[i][j] = A[i] === B[j] ? L[i + 1][j + 1] + 1 : Math.max(L[i + 1][j], L[i][j + 1]);
+    let i = 0, j = 0, out = "", del = "", ins = "";
+    const flush = () => {
+      if (del.trim()) out += `<del>${esc(del)}</del>`;
+      if (ins.trim()) out += `<ins>${esc(ins)}</ins>`; else out += esc(ins);
+      del = ""; ins = "";
+    };
+    while (i < n || j < m) {
+      if (i < n && j < m && A[i] === B[j]) { flush(); out += esc(B[j]); i++; j++; }
+      else if (i < n && (j >= m || L[i + 1][j] >= L[i][j + 1])) del += A[i++];
+      else ins += B[j++];
     }
-    const facts = doc.body.filter((l) => l.startsWith("- ")).length;
-    const fresh = addedToday(f.path);
-    const bl = blocks(doc.body);
-    let sections = bl.map((b) => `${b.title ? `<div class="sec-h">${esc(b.title)}</div>` : ""}<div class="box">${b.lines.map((i) => factRow(f, doc, i, fresh)).join("")}</div>`).join("");
-    if (S.editing && S.editing.path === f.path && S.editing.line == null) sections += `<div class="box">${editRow(S.editing)}</div>`;
-    const hist = S.showHistory ? (fileHistory(f.path), S.fileHistory[f.path] || []) : [];
-    return `${head}<div class="scroll"><div class="pane-body" style="padding:18px 16px;gap:12px">
-<div class="doc-title"><span class="t">${esc(prettyName(f.path))}</span>${doc.fields.description ? `<span class="s sel-text">${esc(doc.fields.description)}</span>` : ""}</div>
-<div class="doc-meta"><span class="num">${facts} ${facts === 1 ? "fact" : "facts"}</span>${last ? `<span>${avatar(last.w, 16)}Updated ${esc(short(last.at))}</span>` : ""}</div>
-${sections}
-<button class="link" data-act="add-fact" style="align-self:flex-start">${ic("plus", 15, "var(--blue)", 2.2)}Add Fact</button>
-${S.showHistory && hist.length ? `<div id="history"><div class="hist-h">History</div><div class="grp">${histRows(hist.slice(0, 20), "", "goto-change")}</div></div>` : ""}
-</div></div>`;
+    flush();
+    return out;
   }
-
-  function saveFact() {
-    const e = S.editing;
-    const f = e && fileAt(e.path);
-    if (!f) return;
-    const text = ($("#factedit")?.value || "").replace(/\s*\n\s*/g, " ").trim();
-    if (!text) return;
-    const line = `- ${e.tag ? `[${e.tag}] ` : ""}${text}`;
-    const doc = frontmatter(f.content);
-    if (e.line != null) doc.body[e.line] = line;
-    else {
-      const idx = doc.body.map((l, i) => (l.startsWith("- ") ? i : -1)).filter((i) => i >= 0);
-      if (idx.length) doc.body.splice(idx[idx.length - 1] + 1, 0, line);
-      else { while (doc.body.length && doc.body[doc.body.length - 1] === "") doc.body.pop(); doc.body.push("", line, ""); }
+  const dtag = (cls, verb, k) => `<span class="dtag ${cls}">${verb ? verb + " " : ""}${esc(dayName(k))}</span>`;
+  function itemRow(it) {
+    const row = (cls, body, tag) => `<div class="ent ${cls}"><span class="t sel-text">${body}</span>${tag}</div>`;
+    switch (it.kind) {
+      case "new": return row("new", esc(it.text), dtag("add", "Added", it.day));
+      case "edit": return row("chg", wordDiff(it.old || "", it.text), dtag("chg", "Changed", it.day));
+      case "gone": return it.text === "File deleted" ? row("chg", "File deleted", dtag("chg", "", it.day)) : row("chg", `<del>${esc(it.text)}</del>`, dtag("chg", "Removed", it.day));
+      case "file": return row("new", esc(it.text || "New file"), dtag("add", "Created", it.day));
+      case "rewrite": return row("chg", `Rewritten, ${it.add} entries in, ${it.rem} out`, dtag("chg", "", it.day));
+      default: return row("chg", `${esc(it.text)} <span class="dim">(${it.files} files)</span>`, dtag("chg", "", it.day));
     }
-    S.editing = null;
-    writeFile(f.path, joinDoc(doc), f.sha);
   }
-
-  // ---- Render: Instructions ---------------------------------------------------------------------
-  function renderInstructions() {
-    if (S.rules == null) return S.insError ? empty("Instructions Unavailable", S.insError) : loading();
-    const on = S.rules.filter((r) => r.trigger === "always_on");
-    const parts = [{ name: "AGENTS.md", t: tokensOf(utf8(S.global)) }, ...on.map((r) => ({ name: ruleTitle(r.name), t: tokensOf(r.size) }))].filter((p) => p.t > 0);
-    const used = parts.reduce((a, p) => a + p.t, 0);
-    const meter = parts.map((p, i) => `<span style="width:${Math.min(100, (p.t / BUDGET) * 100).toFixed(2)}%;background:${RULE_COLORS[i % RULE_COLORS.length]}"></span>`).join("");
-    const legend = parts.map((p, i) => `<span><i style="background:${RULE_COLORS[i % RULE_COLORS.length]}"></i>${esc(p.name)}</span>`).join("");
-    const budget = `<div class="sum-card" style="flex-direction:column;align-items:stretch;gap:10px"><span class="sum-label">Loaded in every conversation</span><div class="sum-big"><b>${kfmt(used)}</b><span>of ${kfmt(BUDGET)} tokens</span></div><div class="meter">${meter}</div>${legend ? `<div class="legend">${legend}</div>` : ""}</div>`;
-    const g = tokensOf(utf8(S.global));
-    const chev = ic("chev", 12, "var(--ink4)", 2);
-    const sel = (n) => (S.rule === n && !S.narrow ? " on" : "");
-    const rows = S.rules.map((r) => {
-      const isOn = r.trigger === "always_on";
-      return `<div class="irow${sel(r.name)}" data-act="rule" data-v="${esc(r.name)}">${ic("doc", 16, "var(--ink3)")}<div class="body"><span class="n">${esc(r.name)}</span><span class="s num">${isOn ? "Always on" : "Off"}, ${kfmt(tokensOf(r.size))} tokens</span></div><span class="sw${isOn ? " on" : ""}" role="switch" aria-checked="${isOn}" aria-label="Always on" data-act="toggle-rule" data-v="${esc(r.name)}"></span></div>`;
+  function changesHtml() {
+    const items = rangeItems();
+    const groups = new Map();
+    for (const it of items) { if (!groups.has(it.path)) groups.set(it.path, []); groups.get(it.path).push(it); }
+    const n = items.filter(isNew).length, c = items.length - n;
+    const files = [...groups.keys()].filter(Boolean).length;
+    const body = [...groups.entries()].map(([p, list]) => {
+      const head = !p ? `<div class="sec-h">Whole library</div>` : fileAt(p)
+        ? `<button class="sec-h file" data-act="pick" data-v="${esc(p)}">${docIcon()}<span>${esc(prettyName(p))}</span><span class="dim">${esc(p.includes("/") ? prettyName(p.split("/")[0]) : "")}</span></button>`
+        : `<div class="sec-h">${docIcon()}<span>${esc(prettyName(p))}</span></div>`;
+      return `${head}<div class="box ents">${list.map(itemRow).join("")}</div>`;
     }).join("");
-    const newRow = S.newRule != null ? `<div class="newrow" style="padding:4px 0"><input id="newrule" placeholder="name.md" value="${esc(S.newRule)}" autocapitalize="off" autocomplete="off" spellcheck="false"><button class="pbtn small primary" data-act="create-rule">Create</button><button class="pbtn small" data-act="cancel-rule">Cancel</button></div>` : "";
-    return `<div class="list-inner" style="gap:4px">${budget}
-<div class="group-h" style="padding-top:12px">Global</div>
-<div class="grp"><div class="irow${sel("AGENTS.md")}" data-act="rule" data-v="AGENTS.md">${ic("book", 16, "var(--blue)")}<div class="body"><span class="n">AGENTS.md</span><span class="s num">${g ? `Every conversation and worker, ${kfmt(g)} tokens` : "Empty"}</span></div>${chev}</div></div>
-<div class="group-h" style="padding-top:12px">Rules</div>${newRow}
-<div class="grp">${rows || `<div class="irow"><span class="s">No rules</span></div>`}</div></div>`;
+    return `<div class="scroll"><div class="pane-body"><div class="c-head"><div class="c-title">${esc(rangeName(S.range))}</div><div class="c-sub num">${n} new, ${c} changed in ${files} ${files === 1 ? "file" : "files"}</div></div>${body || `<div class="empty" style="padding:60px 0">No Changes</div>`}</div></div>`;
   }
-  function footState() {
-    const st = S.saveState;
+
+  // ---- Syntax-highlighted Markdown source editor (shared by Wiki files & Instructions) ----------
+  function slugOf(path) { return path.replace(/^.*\//, "").replace(/\.md$/, ""); }
+  function resolveSlug(slug) {
+    const lower = String(slug || "").toLowerCase();
+    return (S.files || []).find((f) => slugOf(f.path).toLowerCase() === lower || (frontmatter(f.content).fields.name || "").toLowerCase() === lower) || null;
+  }
+  function outgoingLinks(text) {
+    const out = [], re = /\[\[([^\]]+)\]\]/g;
+    let m;
+    while ((m = re.exec(text || ""))) if (!out.includes(m[1])) out.push(m[1]);
+    return out;
+  }
+  function backlinksOf(path) {
+    const slug = slugOf(path);
+    const needle = `[[${slug}]]`;
+    return (S.files || []).filter((f) => f.path !== path && f.content.includes(needle));
+  }
+  function highlightInline(line) {
+    let s = esc(line);
+    s = s.replace(/`([^`]+)`/g, '<span class="tok-mk">`</span><span class="tok-code">$1</span><span class="tok-mk">`</span>');
+    s = s.replace(/\[\[([^\]]+)\]\]/g, '<span class="tok-mk">[[</span><span class="tok-wlink">$1</span><span class="tok-mk">]]</span>');
+    s = s.replace(/\[stated\]/g, '<span class="tok-stated">[stated]</span>');
+    s = s.replace(/\[observed\]/g, '<span class="tok-obs">[observed]</span>');
+    s = s.replace(/\[inferred\]/g, '<span class="tok-inf">[inferred]</span>');
+    s = s.replace(/（(20\d{2}[^）]*)）/g, '<span class="tok-date">（$1）</span>');
+    s = s.replace(/\((20\d{2}[^)]*)\)/g, '<span class="tok-date">($1)</span>');
+    return s;
+  }
+  function fileChangeSets(f, text) {
+    const newLines = new Set(), chgLines = new Set();
+    if (!f) return { newLines, chgLines };
+    const bornMap = S.born[f.path];
+    const edited = new Set(rangeItems().filter((it) => it.path === f.path && it.kind === "edit").map((it) => it.text));
+    (text || "").split("\n").forEach((line, idx) => {
+      if (!isEntry(line)) return;
+      if (edited.has(entryText(line))) { chgLines.add(idx); return; }
+      const born = bornMap && bornMap.get(line);
+      if (born && inRange(born)) newLines.add(idx);
+    });
+    return { newLines, chgLines };
+  }
+  function highlightMarkdown(text, opts = {}) {
+    const lines = String(text || "").split("\n");
+    const newLines = opts.newLines || new Set();
+    const chgLines = opts.chgLines || new Set();
+    let inFm = !!opts.frontmatter && lines[0] === "---";
+    return lines.map((line, idx) => {
+      const cls = ["mline"];
+      if (newLines.has(idx)) cls.push("ln-new");
+      else if (chgLines.has(idx)) cls.push("ln-chg");
+      if (inFm) {
+        cls.push("ln-fm");
+        if (idx === 0) return `<span class="${cls.join(" ")}"><span class="tok-mk">---</span></span>`;
+        if (line === "---") { inFm = false; return `<span class="${cls.join(" ")}"><span class="tok-mk">---</span></span>`; }
+        const m = /^([\w-]+:)(.*)$/.exec(line);
+        if (m) return `<span class="${cls.join(" ")}"><span class="tok-fmk">${esc(m[1])}</span>${esc(m[2])}</span>`;
+        return `<span class="${cls.join(" ")}">${esc(line) || "&nbsp;"}</span>`;
+      }
+      const hm = /^(#{1,6}\s+)(.*)$/.exec(line);
+      if (hm) return `<span class="${cls.join(" ")}"><span class="tok-mk">${esc(hm[1])}</span><span class="tok-h">${highlightInline(hm[2])}</span></span>`;
+      const bm = /^(\s*[-*]\s+)(.*)$/.exec(line);
+      if (bm) return `<span class="${cls.join(" ")}"><span class="tok-mk">${esc(bm[1])}</span>${highlightInline(bm[2])}</span>`;
+      return `<span class="${cls.join(" ")}">${highlightInline(line) || "\u200b"}</span>`;
+    }).join("");
+  }
+  function fileFootState(path) {
+    const f = fileAt(path);
+    if (!f) return "";
+    const d = fileDraft(path);
+    const text = d.text ?? f.content;
+    const st = d.state;
     if (st === "editing") return "Edited";
     if (st === "saving") return "Saving…";
-    if (st.startsWith("error:")) return `<span class="err">${esc(st.slice(6))}</span>`;
-    const text = S.rule === "AGENTS.md" ? S.global : S.ruleBodies[S.rule];
+    if (st.startsWith("error:")) return `<span class="err">${esc(st.slice(6))}</span><button class="pbtn small" data-act="file-revert">Revert</button>`;
     return `${ic("check", 12, "var(--green)", 2.4)}${st === "saved" ? "Saved" : "Loaded"} ${kfmt(tokensOf(utf8(text)))} tokens`;
   }
-  function updateFoot() { const el = $("#savestate"); if (el) el.innerHTML = footState(); }
-  function renderRule() {
-    const name = S.rule;
-    if (!name) return empty("No File Selected");
-    const isGlobal = name === "AGENTS.md";
-    const text = isGlobal ? S.global : S.ruleBodies[name];
-    if (text == null) return loading();
-    const path = isGlobal ? "~/.gemini/AGENTS.md" : `~/.gemini/config/rules/${name}`;
-    return `<div class="pane-head">${ic(isGlobal ? "book" : "doc", 16, isGlobal ? "var(--blue)" : "var(--ink3)")}<span class="title">${esc(name)}</span>${isGlobal ? "" : rbtn("more", "More", "rule-more")}</div>
-<div class="mdedit"><textarea id="ruletext" spellcheck="false" autocapitalize="off" placeholder="${isGlobal ? "Instructions for every conversation" : "Rule text"}">${esc(text)}</textarea></div>
-<div class="pane-foot"><span>${esc(path)}</span><span id="savestate">${footState()}</span></div>`;
+  function updateFileFoot(path) { const el = $("#filesavestate"); if (el && S.pick === path) el.innerHTML = fileFootState(path); }
+  function fileHtml() {
+    const f = fileAt(S.pick);
+    if (!f) return empty("File Deleted");
+    const d = fileDraft(f.path);
+    const text = d.text ?? f.content;
+    const btns = `<div class="c-btns">${rbtn("more", "More", "file-more")}</div>`;
+    const head = `<div class="c-head instr-head"><div class="c-title">${esc(prettyName(f.path))}</div></div>`;
+    const sets = fileChangeSets(f, text);
+    const links = outgoingLinks(text);
+    const backlinks = backlinksOf(f.path);
+    const linksBar = links.length ? `<div class="md-links"><span class="lbl">Links</span>${links.map((slug) => {
+      const target = resolveSlug(slug);
+      return target
+        ? `<button class="wchip" data-act="pick" data-v="${esc(target.path)}">${esc(slug)}</button>`
+        : `<span class="wchip missing">${esc(slug)}</span>`;
+    }).join("")}</div>` : "";
+    const backBtn = backlinks.length ? `<button class="wchip back num" data-act="backlinks">${backlinks.length} ${backlinks.length === 1 ? "backlink" : "backlinks"}</button>` : "";
+    return `<div class="c-top">${btns}</div>${head}
+<div class="mdedit"><div class="md-stage"><div class="md-backdrop" id="mdbackdrop">${highlightMarkdown(text, { ...sets, frontmatter: true })}</div><textarea class="md-ta" id="mdtext" data-v="${esc(f.path)}" spellcheck="false" autocapitalize="off">${esc(text)}</textarea></div></div>
+${linksBar}
+<div class="pane-foot"><span class="mono">${esc(f.path)}</span><span class="foot-r">${backBtn}<span id="filesavestate" class="num">${fileFootState(f.path)}</span></span></div>`;
   }
 
-  // ---- Render: Plugins --------------------------------------------------------------------------
+  function sidecarHtml() {
+    if (!S.status) return S.statusError ? empty("Sidecar Unavailable", S.statusError) : loading();
+    const st = S.status;
+    const r = st.runner || {};
+    const inbox = st.inbox || { pending: 0, oldest_at: null, sessions: [] };
+    const dream = r.dream || {};
+    const cad = r.cadence || { every_n: 5, idle_s: 120, dream_hours: 168, dream_sessions: 5, auto_dream: true };
+    const counts = r.counts_24h || { fed: 0, skipped: 0, writes: 0, errors: 0 };
+    const failing = r.failing || [];
+    const sc = sidecarSummary();
+    const isDreaming = !!dream.running || st.dream_requested > 0 || S.dreamTriggering;
+    const stateWord = st.stale ? "Offline" : sc.bad ? `Stuck, ${inbox.pending} queued` : isDreaming ? "Dreaming" : "Running";
+    const whenText = st.stale
+      ? (st.reported_at ? `Last seen ${agoShort(st.reported_at / 1000)}` : "No heartbeat")
+      : (r.last_pass_at ? `Last pass ${agoShort(r.last_pass_at)}` : "Waiting for turns");
+    const stripArr = Array.isArray(r.strip) && r.strip.length === 48 ? r.strip : Array(48).fill(0);
+    const strip = `<div class="strip" aria-label="Sidecar activity in the last 24 hours">${stripArr.map((v) => `<span class="${v === 2 ? "bad" : v === 1 ? "" : "none"}"></span>`).join("")}</div>`;
+    const errText = (r.last_error && r.last_error.detail) ? `${r.last_error.session || "runner"} ${short(r.last_error.at)}: ${r.last_error.detail}` : "";
+    const errBox = (sc.bad || counts.errors > 0) && errText ? `<div class="sc-err sel-text">${esc(errText)}</div>` : "";
+    const oldestWait = inbox.oldest_at ? `, oldest ${agoShort(inbox.oldest_at / 1000)}` : "";
+    const pendingVal = inbox.pending ? `${inbox.pending}${oldestWait}` : "0";
+    const h24 = `${counts.fed} fed, ${counts.skipped} skipped, ${counts.writes} writes${counts.errors ? `, ${counts.errors} errors` : ""}`;
+    const idleMin = Math.round((cad.idle_s || 120) / 60);
+    const dreamDays = Math.round((cad.dream_hours || 168) / 24);
+    const dreamLast = dream.last_at ? `${short(dream.last_at)}${dream.last_secs ? `, ${durShort(dream.last_secs)}` : ""}` : "Never";
+    const dreamNext = dream.next_due_at ? `${md(toDate(dream.next_due_at))}, ${dream.reviewed_since || 0} of ${cad.dream_sessions || 5} sessions` : `${dream.reviewed_since || 0} of ${cad.dream_sessions || 5} sessions`;
+    const recent = (r.recent || []).slice(0, 20);
+    const recentRows = recent.length
+      ? recent.map((e) => {
+        const cls = e.outcome === "wrote" ? "wrote" : e.outcome === "skipped" ? "skip" : e.outcome === "error" ? "err" : "";
+        const label = e.detail || (e.outcome === "skipped" ? "Skipped" : "Nothing to save");
+        return `<div class="sc-pass"><span class="tm num">${esc(short(e.at))}</span><span class="sid">${esc(e.session || "")}</span><span class="out ${cls} sel-text">${esc(label)}</span></div>`;
+      }).join("")
+      : `<div class="tnote">No passes recorded yet</div>`;
+    const sub = [r.host, r.model].filter(Boolean).join(", ");
+    return `<div class="scroll"><div class="sc-body">
+      <div class="sc-head">
+        <div class="c-head" style="padding-right:0"><div class="c-title">Sidecar</div>${sub ? `<div class="c-sub">${esc(sub)}</div>` : ""}</div>
+        <button class="pbtn small" data-act="run-dream" ${isDreaming ? "disabled" : ""}>${isDreaming ? `<span class="spinner sm"></span>Dreaming` : "Run Dream"}</button>
+      </div>
+      <div class="tcard">
+        <div class="st-l1"><span class="dot ${sc.dot}"></span><b class="${sc.bad ? "bad" : ""}">${esc(stateWord)}</b><span class="st-when num">${esc(whenText)}</span></div>
+        ${strip}${errBox}
+      </div>
+      <div class="tcard">
+        <div class="tcard-h"><b>Inbox and Cadence</b><span>Every ${cad.every_n || 5} turns or ${idleMin}m idle</span></div>
+        <div class="kv"><span class="k">Pending turns</span><span class="v num${sc.bad ? " bad" : ""}">${esc(pendingVal)}</span></div>
+        <div class="kv"><span class="k">Last 24 hours</span><span class="v num">${esc(h24)}</span></div>
+        ${failing.length ? `<div class="kv"><span class="k">Backing off</span><span class="v num bad">${failing.map((f) => `${esc(f.session)} (${f.failures})`).join(", ")}</span></div>` : ""}
+      </div>
+      <div class="tcard">
+        <div class="tcard-h"><b>Weekly Consolidation</b><span>${cad.auto_dream ? `Auto every ${dreamDays} days` : "Manual"}</span></div>
+        <div class="kv"><span class="k">Last run</span><span class="v num">${esc(dreamLast)}</span></div>
+        <div class="kv"><span class="k">Next due</span><span class="v num">${esc(dreamNext)}</span></div>
+        ${dream.last_status && dream.last_status !== "ok" ? `<div class="sc-err sel-text">${esc(dream.last_status)}</div>` : ""}
+        ${dream.last_summary ? `<div class="sc-sum sel-text">${esc(dream.last_summary)}</div>` : ""}
+      </div>
+      <div class="tcard">
+        <div class="tcard-h"><b>Recent Passes</b><span>Last 24 hours</span></div>
+        ${recentRows}
+      </div>
+    </div></div>`;
+  }
+
+  function footState() {
+    const x = S.instr[S.pick];
+    if (!x) return "";
+    const st = x.state;
+    if (st === "editing") return "Edited";
+    if (st === "saving") return "Saving…";
+    if (st.startsWith("error:")) return `<span class="err">${esc(st.slice(6))}</span><button class="pbtn small" data-act="instr-revert">Revert</button>`;
+    return `${ic("check", 12, "var(--green)", 2.4)}${st === "saved" ? "Saved" : "Loaded"} ${kfmt(tokensOf(utf8(x.draft ?? x.text)))} tokens`;
+  }
+  function updateFoot() { const el = $("#savestate"); if (el) el.innerHTML = footState(); }
+  function instrHtml(key) {
+    const meta = instrOf(key), x = S.instr[key];
+    if (!x) return loading();
+    const head = `<div class="c-head instr-head"><div class="c-title">${esc(meta.name)}</div><div class="c-sub">${esc(meta.sub)}</div></div>`;
+    if (x.error) return `${head}${empty("Instructions Unavailable", x.error)}`;
+    const text = x.draft ?? x.text;
+    return `${head}
+<div class="mdedit"><div class="md-stage"><div class="md-backdrop" id="instrbackdrop">${highlightMarkdown(text, { frontmatter: false })}</div><textarea class="md-ta" id="instrtext" data-v="${key}" spellcheck="false" autocapitalize="off">${esc(text)}</textarea></div></div>
+<div class="pane-foot"><span class="mono">${esc(meta.file)}</span><span id="savestate">${footState()}</span></div>`;
+  }
+  function renderMemoryDetail() {
+    if (!S.tl || !S.files) return S.narrow ? "" : S.memError ? "" : loading();
+    if (S.pick === SIDECAR) return sidecarHtml();
+    if (instrOf(S.pick)) return instrHtml(S.pick);
+    if (S.pick && S.pick !== CHANGES) return fileHtml();
+    return changesHtml();
+  }
+
+  // ---- Render: Tools ----------------------------------------------------------------------------
+  // Tiles, two across on the phone and as many as fit on wider windows, each with its switch; the
+  // detail is a card beside them (wide) or pushed (narrow).
   const iconSrc = {};
+  const iconLoads = {};
   function appIcon(p, size) {
     const key = p.name;
     const r = Math.round(size * 0.225);
     if (iconSrc[p.name] === "") return `<span class="appicon blank" style="width:${size}px;height:${size}px;border-radius:${r}px">${ic("puzzle", Math.round(size * 0.55), "#fff", 2)}</span>`;
     const src = iconSrc[p.name] || `plugins/${key}.png`;
-    return `<img class="appicon" alt="" src="${esc(src)}" data-plugin="${esc(p.name)}" style="width:${size}px;height:${size}px;border-radius:${Math.round(size * 0.225)}px">`;
+    return `<img class="appicon" alt="" src="${esc(src)}" data-plugin="${esc(p.name)}" style="width:${size}px;height:${size}px;border-radius:${r}px">`;
   }
-  async function iconFallback(img) {
+  // A plugin without a bundled icon: its own icon.png from the runner, fetched once for every <img>.
+  function iconFallback(img) {
     const name = img.dataset.plugin;
     if (!name || img.dataset.tried) return;
     img.dataset.tried = "1";
-    const p = (S.plugins || []).find((x) => x.name === name);
-    const blank = () => { iconSrc[name] = ""; render(); };
-    if (!p || !p.icon) { blank(); return; }
-    try {
-      const url = await api("GET", `${pluginPath(name)}/icon`, { as: "dataURL" });
+    const p = pluginOf(name);
+    if (!p || !p.icon) { iconSrc[name] = ""; patchPlugin(name); return; }
+    iconLoads[name] = iconLoads[name] || api("GET", `${pluginPath(name)}/icon`, { as: "dataURL" });
+    iconLoads[name].then((url) => {
       iconSrc[name] = url;
-      document.querySelectorAll(`img[data-plugin="${CSS.escape(name)}"]`).forEach((el) => { el.src = url; });
-    } catch (_) { blank(); }
+      document.querySelectorAll(`img[data-plugin="${CSS.escape(name)}"]`).forEach((el) => { el.dataset.tried = "1"; el.src = url; });
+    }, () => { iconSrc[name] = ""; patchPlugin(name); });
   }
-  function caps(p) {
-    const out = [];
-    if (p.server) out.push(`MCP${p.tools_count ? " " + p.tools_count : ""}`);
-    if (p.skills && p.skills.length) out.push(`Skills ${p.skills.length}`);
-    if (p.clis && p.clis.length) out.push(p.clis.length === 1 ? "CLI" : `CLI ${p.clis.length}`);
-    if (p.hooks && p.hooks.length) out.push(`Hooks ${p.hooks.length}`);
-    return out;
+  function bindIcons() {
+    for (const img of document.querySelectorAll("img[data-plugin]")) if (!img.onerror) img.onerror = () => iconFallback(img);
   }
   function errorShort(e) {
     if (!e) return "Failed";
@@ -740,28 +961,29 @@ ${S.showHistory && hist.length ? `<div id="history"><div class="hist-h">History<
     if (/timed? ?out/i.test(e)) return "Timed out";
     return e.length > 24 ? e.slice(0, 22) + "…" : e;
   }
-  function stateHtml(p) {
-    if (!p.enabled) return `<span class="state quiet">Off</span>`;
-    if (S.checking.has(p.name)) return `<span class="state quiet"><span class="spinner" style="width:12px;height:12px"></span></span>`;
-    if (!p.checkable) return `<span class="state quiet">Local</span>`;
-    if (!p.check) return `<span class="state quiet">Not checked</span>`;
-    if (p.check.ok) return `<span class="state">${ic("check", 13, "var(--green)", 2.6)}${esc(secs(p.check.secs))}</span>`;
-    return `<span class="state bad">${ic("warn", 13, "var(--red-icon)", 2.2)}${esc(errorShort(p.check.error))}</span>`;
+  const sw = (on, act, v) => `<span class="sw${on ? " on" : ""}" role="switch" aria-checked="${on}" aria-label="Enabled" data-act="${act}"${v ? ` data-v="${esc(v)}"` : ""}></span>`;
+  function tileStatus(p) {
+    if (!p.enabled) return "Off";
+    if (S.checking.has(p.name)) return `<span class="spinner sm"></span>Checking`;
+    if (failing(p)) return `<span class="bad">${esc(errorShort(p.check.error))}</span>`;
+    if (!p.server) return "Local";
+    return p.calls ? `${p.calls} ${p.calls === 1 ? "call" : "calls"} this week` : "No calls this week";
+  }
+  function tileHtml(p) {
+    const cls = ["tile"];
+    if (failing(p)) cls.push("bad");
+    if (!p.enabled) cls.push("off");
+    if (S.plugin === p.name && !S.narrow) cls.push("on");
+    return `<div class="${cls.join(" ")}" data-act="plugin" data-v="${esc(p.name)}"><div class="tile-top">${appIcon(p, S.narrow ? 40 : 32)}${sw(p.enabled, "toggle-tile", p.name)}</div><div class="tile-text"><span class="n">${esc(p.display)}</span><span class="s">${tileStatus(p)}</span></div></div>`;
   }
   function renderPlugins() {
-    if (!S.plugins) return S.plugError ? empty("Plugins Unavailable", S.plugError) : loading();
+    if (!S.plugins) return S.plugError ? empty("Tools Unavailable", S.plugError) : loading();
     const q = S.query.trim().toLowerCase();
     const list = S.plugins.filter((p) => !q || `${p.display} ${p.name} ${(p.skills || []).map((s) => s.name).join(" ")}`.toLowerCase().includes(q));
-    const order = [...list.filter(failing), ...list.filter((p) => !failing(p) && p.enabled), ...list.filter((p) => !p.enabled)];
-    const rows = order.map((p) => {
-      const on = S.plugin === p.name && !S.narrow;
-      const sub = S.narrow
-        ? `<span class="s" style="font-size:13px;color:var(--ink3)">${esc(caps(p).join(", "))}</span>`
-        : `<div class="caps">${caps(p).map((c) => `<span class="chip grey">${esc(c)}</span>`).join("")}</div>`;
-      return `<div class="prow${on ? " on" : ""}${p.enabled ? "" : " off"}" data-act="plugin" data-v="${esc(p.name)}">${appIcon(p, S.narrow ? 34 : 30)}<div class="body"><span class="n">${esc(p.display)}${S.narrow ? "" : ` <small>${esc(p.version)}</small>`}</span>${sub}</div>${stateHtml(p)}${ic("chev", 14, "var(--chev)", 2.2).replace("<svg", '<svg class="chev"')}</div>`;
-    }).join("");
-    const search = S.searching ? `<label class="search" style="margin-bottom:6px">${ic("search", 14)}<input id="q" type="search" placeholder="Search plugins" value="${esc(S.query)}" autocomplete="off" autocapitalize="off" spellcheck="false"></label>` : "";
-    return `<div class="list-inner" style="padding-top:8px;gap:1px">${search}<div class="grp">${rows}</div></div>`;
+    const order = [...list.filter(failing), ...list.filter((p) => !failing(p) && p.enabled && p.server),
+      ...list.filter((p) => p.enabled && !p.server), ...list.filter((p) => !p.enabled)];
+    const search = S.searching ? `<label class="search">${ic("search", 14)}<input id="q" type="search" placeholder="Search tools" value="${esc(S.query)}" autocomplete="off" autocapitalize="off" spellcheck="false"></label>` : "";
+    return `<div class="tiles-wrap">${search}<div class="tiles">${order.map(tileHtml).join("")}</div></div>`;
   }
   function argsText(a) {
     if (!a) return "";
@@ -771,29 +993,6 @@ ${S.showHistory && hist.length ? `<div id="history"><div class="hist-h">History<
     } catch (_) { /* not JSON */ }
     return a;
   }
-  function toolsTable(d) {
-    const tools = d.tools || [];
-    if (!tools.length) return `<div class="dnote" style="padding:4px 0">No tools listed yet</div>`;
-    const prefix = commonPrefix(tools.map((t) => t.name));
-    if (S.narrow) {
-      return tools.map((t) => {
-        const nm = t.name.slice(prefix.length);
-        const ok = t.calls ? Math.round(((t.calls - t.fails) / t.calls) * 100) : null;
-        const stats = t.calls
-          ? `${t.calls} calls, ${hot(`${ok}%`, ok < 95 && t.calls >= 3)} OK, p95 ${hot(secs(t.p95), t.p95 >= 8)}, ${hot(kfmt(t.tokens), t.tokens >= 8000)} tokens`
-          : `<span style="color:var(--ink4)">${t.last ? "Not called in 7 days" : "Never called"}</span>`;
-        return `<div class="hrow" style="display:block" data-act="tool" data-v="${esc(t.name)}"><div style="display:flex;justify-content:space-between;gap:8px"><span class="mono" style="font-size:14.5px;font-weight:500;${t.calls ? "" : "color:var(--ink4)"}">${esc(nm)}</span><span class="d">${t.last ? esc(short(t.last)) : "Never"}</span></div><div class="num" style="font-size:14px;color:var(--ink2);margin-top:2px">${stats}</div></div>`;
-      }).join("");
-    }
-    const rows = tools.map((t) => {
-      const nm = esc(t.name.slice(prefix.length));
-      const on = S.callTool === t.name ? " on" : "";
-      if (!t.calls) return `<tr class="unused${on}" data-act="tool" data-v="${esc(t.name)}"><td>${nm}</td><td colspan="5" style="font-size:11.5px">${t.last ? "Not called in 7 days" : "Never called"}</td><td class="last">${t.last ? esc(short(t.last)) : "Never"}</td></tr>`;
-      const ok = Math.round(((t.calls - t.fails) / t.calls) * 100);
-      return `<tr class="${on.trim()}" data-act="tool" data-v="${esc(t.name)}"><td>${nm}</td><td>${t.calls}</td><td>${hot(ok + "%", ok < 95 && t.calls >= 3)}</td><td>${esc(secs(t.p50))}</td><td>${hot(secs(t.p95), t.p95 >= 8)}</td><td>${hot(kfmt(t.tokens), t.tokens >= 8000)}</td><td class="last">${esc(short(t.last))}</td></tr>`;
-    }).join("");
-    return `<table class="tools"><thead><tr><th>Tool</th><th>Calls</th><th>OK</th><th>p50</th><th>p95</th><th>Tokens</th><th>Last</th></tr></thead><tbody>${rows}</tbody></table>`;
-  }
   const hot = (v, is) => (is ? `<span class="hot">${esc(v)}</span>` : esc(v));
   function commonPrefix(names) {
     if (names.length < 2) return "";
@@ -802,63 +1001,334 @@ ${S.showHistory && hist.length ? `<div id="history"><div class="hist-h">History<
     const cut = p.lastIndexOf("_");
     return cut > 0 ? p.slice(0, cut + 1) : "";
   }
-  function callsBox(name) {
-    const calls = S.calls[name];
-    if (!calls) return `<div class="dnote" style="padding:4px 0">Loading…</div>`;
-    if (!calls.length) return `<div class="dnote" style="padding:4px 0">No calls${S.callTool ? " of this tool" : ""} yet</div>`;
-    return calls.map((c, i) => {
+  function toolsCard(d) {
+    const tools = d.tools || [];
+    const head = `<div class="tcard-h"><b>MCP Tools</b><span>Last 7 days</span></div>`;
+    if (!tools.length) return `<div class="tcard">${head}<div class="tnote">No tools listed yet</div></div>`;
+    const prefix = commonPrefix(tools.map((t) => t.name));
+    if (S.narrow) {
+      const rows = tools.map((t) => {
+        const ok = t.calls ? Math.round(((t.calls - t.fails) / t.calls) * 100) : null;
+        const sub = t.calls
+          ? `${hot(`${ok}% OK`, ok < 95 && t.calls >= 3)}, p95 ${hot(secs(t.p95), t.p95 >= 8)}, ${hot(kfmt(t.tokens), t.tokens >= 8000)} tokens`
+          : (t.last ? "Not called in 7 days" : "Never called");
+        return `<div class="trow${S.callTool === t.name ? " on" : ""}${t.calls ? "" : " unused"}" data-act="tool" data-v="${esc(t.name)}"><div class="tb"><span class="mono tn">${esc(t.name.slice(prefix.length))}</span><span class="ts num">${sub}</span></div><span class="tv num">${t.calls || ""}</span></div>`;
+      }).join("");
+      return `<div class="tcard flush">${head}${rows}</div>`;
+    }
+    const rows = tools.map((t) => {
+      const nm = esc(t.name.slice(prefix.length));
+      const on = S.callTool === t.name ? " on" : "";
+      if (!t.calls) return `<tr class="unused${on}" data-act="tool" data-v="${esc(t.name)}"><td>${nm}</td><td colspan="5">${t.last ? "Not called in 7 days" : "Never called"}</td></tr>`;
+      const ok = Math.round(((t.calls - t.fails) / t.calls) * 100);
+      return `<tr class="${on.trim()}" data-act="tool" data-v="${esc(t.name)}"><td>${nm}</td><td>${t.calls}</td><td>${hot(ok + "%", ok < 95 && t.calls >= 3)}</td><td>${esc(secs(t.p50))}</td><td>${hot(secs(t.p95), t.p95 >= 8)}</td><td>${hot(kfmt(t.tokens), t.tokens >= 8000)}</td></tr>`;
+    }).join("");
+    return `<div class="tcard">${head}<table class="tools"><thead><tr><th>Tool</th><th>Calls</th><th>OK</th><th>p50</th><th>p95</th><th>Tokens</th></tr></thead><tbody>${rows}</tbody></table></div>`;
+  }
+  function callsCard(name, d) {
+    const calls = S.calls[callsKey(name, S.callTool)] || S.calls[callsKey(name, S.shownTool)];
+    if (calls && S.calls[callsKey(name, S.callTool)]) S.shownTool = S.callTool;
+    const prefix = commonPrefix((d.tools || []).map((t) => t.name));
+    const title = S.callTool ? `Calls of ${esc(S.callTool.slice(prefix.length))}` : "Recent Calls";
+    const head = `<div class="tcard-h"><b>${title}</b>${S.callTool ? `<button class="link" data-act="tool" data-v="${esc(S.callTool)}">All Tools</button>` : ""}</div>`;
+    let body;
+    if (!calls) body = `<div class="tnote waits"><span class="spinner sm"></span></div>`;
+    else if (!calls.length) body = `<div class="tnote">No calls yet</div>`;
+    else body = calls.map((c) => {
       const id = `${c.conv}/${c.ts}/${c.tool}`;
       const open = S.openCall === id;
       const st = c.ok ? ic("check", 12, "var(--green)", 2.6) : ic("warn", 12, "var(--red-icon)", 2.2);
       const out = open ? (c.ok
         ? `<div class="out">${esc(c.text || "")}${c.tokens ? `\n<span class="more">${kfmt(c.tokens)} tokens returned</span>` : ""}</div>`
         : `<div class="out err">${esc(c.error || "Failed")}</div>`) : "";
-      return `<div class="call"><div class="head" data-act="call" data-v="${esc(id)}">${st}<span class="tm">${esc(short(c.ts))}</span><span class="fn">${esc(c.tool)}<i>(${esc(argsText(c.args))})</i></span><span class="v">${esc(secs(c.secs))}</span><span class="v">${c.ok && c.tokens ? kfmt(c.tokens) : ""}</span>${ic(open ? "chevd" : "chev", 11, "var(--ink4)", 2.2)}</div>${out}</div>`;
+      return `<div class="call"><div class="head" data-act="call" data-v="${esc(id)}">${st}<span class="tm">${esc(short(c.ts))}</span><span class="fn">${esc(c.tool.slice(prefix.length))}<i>(${esc(argsText(c.args))})</i></span><span class="v">${esc(secs(c.secs))}</span>${ic(open ? "chevd" : "chev", 11, "var(--ink4)", 2.2)}</div>${out}</div>`;
     }).join("");
+    return `<div class="tcard">${head}${body}</div>`;
   }
-  function renderPlugin() {
-    const p = S.plugin && ((S.plugins || []).find((x) => x.name === S.plugin));
-    if (!p) return empty("No Plugin Selected");
-    const d = S.details[p.name] || p;
+  function statusCard(p, d) {
+    if (!p.server || !p.checkable) {
+      return `<div class="tcard"><div class="st-l1"><span class="dot quiet"></span><b>Local</b></div><div class="st-text">Runs on the Mac as a command; checks call remote servers only.</div></div>`;
+    }
     const ck = d.check;
     const running = S.checking.has(p.name);
-    let check;
-    if (!p.checkable) {
-      check = `<div class="check"><div class="l1">${ic("bolt", 14, "var(--ink3)", 2)}<b>Local server</b></div><div class="l2">Runs on the Mac as a command; checks call remote servers only.</div></div>`;
-    } else {
-      const strip = (d.checks || []).slice(-48).map((c) => `<span class="${c.ok ? "" : "bad"}"></span>`).join("");
-      const l1 = ck ? (ck.ok ? `${ic("check", 14, "var(--green)", 2.6)}<b>Check passed</b>` : `${ic("warn", 14, "var(--red-icon)", 2.2)}<b>Check failed</b>`) : `${ic("clock", 14, "var(--ink3)", 2)}<b>Not checked yet</b>`;
-      const detail = ck ? `${hm(toDate(ck.ts))}${ck.secs != null ? ", " + secs(ck.secs) : ""}. ${ck.ok ? (ck.text || "") : (ck.error || "")}` : "";
-      check = `<div class="check"><div class="l1">${l1}<span class="tool">${esc(ck ? ck.tool : "")}</span><button class="pbtn small" data-act="run-check" ${running ? "disabled" : ""}>${running ? `<span class="spinner" style="width:11px;height:11px"></span>` : ic("redo", 11, "currentColor", 2.2)}Run</button></div>${detail ? `<div class="l2 sel-text">${esc(detail)}</div>` : ""}${strip ? `<div class="strip" aria-label="Checks in the last 24 hours">${strip}</div>` : ""}</div>`;
-    }
-    const contents = [];
-    if (p.server) contents.push(`<div class="crow"><span class="k">MCP</span><div class="v"><span class="nm">${esc(p.server)}</span></div></div>`);
-    if (p.skills && p.skills.length) contents.push(`<div class="crow"><span class="k">Skills</span><div class="v">${p.skills.map((s) => `<div><div class="nm">${esc(s.name)}</div>${s.description ? `<div class="ds">${esc(s.description)}</div>` : ""}</div>`).join("")}</div></div>`);
-    if (p.clis && p.clis.length) contents.push(`<div class="crow"><span class="k">CLI</span><div class="v"><span class="nm">${esc(p.clis.join(", "))}</span></div></div>`);
-    if (p.hooks && p.hooks.length) contents.push(`<div class="crow"><span class="k">Hooks</span><div class="v"><span class="nm">${esc(p.hooks.join(", "))}</span></div></div>`);
-    const tool = S.callTool ? S.callTool.slice(commonPrefix((d.tools || []).map((t) => t.name)).length) : "";
-    return `<div class="pane-head pl-head">${appIcon(p, 26)}<span class="title">${esc(p.display)}</span><span class="sub">${esc(p.name)} ${esc(p.version)}</span><span class="sw${p.enabled ? " on" : ""}" role="switch" aria-checked="${p.enabled}" aria-label="Enabled" data-act="toggle-plugin"></span></div>
-<div class="scroll"><div class="pane-body" style="padding:12px 14px;gap:10px">
-${S.narrow ? `<div style="display:flex;align-items:center;gap:12px;padding:0 4px">${appIcon(p, 40)}<div style="flex:1;min-width:0"><div style="font-size:17px;font-weight:600">${esc(p.display)}</div><div style="font-size:14px;color:var(--ink3)">${esc(p.name)} ${esc(p.version)}</div></div><span class="sw${p.enabled ? " on" : ""}" role="switch" aria-checked="${p.enabled}" aria-label="Enabled" data-act="toggle-plugin"></span></div>` : ""}
-<div class="box pbox">${check}</div>
-${p.server ? `<div class="box pbox"><div class="pbox-h"><b>Tools</b><span>Last 7 days</span></div>${S.details[p.name] ? toolsTable(d) : `<div class="dnote" style="padding:4px 0">Loading…</div>`}</div>
-<div class="box pbox" style="padding-bottom:4px"><div class="pbox-h"><b>${S.callTool ? `Calls of ${esc(tool)}` : "Recent Calls"}</b>${S.callTool ? `<button class="link" style="font-size:11px" data-act="tool" data-v="${esc(S.callTool)}">All tools</button>` : ""}</div>${callsBox(p.name)}</div>` : ""}
-${contents.length ? `<div class="box pbox contents"><div class="pbox-h"><b>Contents</b></div>${contents.join("")}</div>` : ""}
+    const word = !p.enabled ? "Off" : !ck ? "Not Checked" : ck.ok ? "Working" : errorShort(ck.error);
+    const dot = !p.enabled || !ck ? "quiet" : ck.ok ? "ok" : "bad";
+    const when = ck ? `${hm(toDate(ck.ts))}${ck.secs != null ? ", " + secs(ck.secs) : ""}` : "";
+    // The day's checks: the detail's, or the overview's pass/fail list until the detail arrives.
+    const n = 48, checks = (d.checks || (p.recent || []).map((ok) => ({ ok }))).slice(-n);
+    const strip = `<div class="strip" aria-label="Checks in the last 24 hours">${Array.from({ length: n }, (_, i) => {
+      const c = checks[i - (n - checks.length)];
+      return `<span class="${!c ? "none" : c.ok ? "" : "bad"}"></span>`;
+    }).join("")}</div>`;
+    const text = ck ? (ck.ok ? ck.text : ck.error) || "" : "";
+    return `<div class="tcard"><div class="st-l1"><span class="dot ${dot}"></span><b class="${dot === "bad" ? "bad" : ""}">${esc(word)}</b><span class="st-when num">${esc(when)}</span><button class="pbtn small" data-act="run-check" ${running ? "disabled" : ""}>${running ? `<span class="spinner sm"></span>` : ic("redo", 11, "currentColor", 2.2)}Run Check</button></div>${strip}${text ? `<div class="st-text sel-text"><span class="mono">${esc(ck.tool)}</span> ${esc(text.split("\n").slice(0, 3).join(" "))}</div>` : ""}</div>`;
+  }
+  function contentsCard(p) {
+    const rows = [];
+    if (p.server) rows.push(`<div class="crow"><span class="k">MCP</span><div class="v"><span class="nm">${esc(p.server)}</span></div></div>`);
+    if (p.skills && p.skills.length) rows.push(`<div class="crow"><span class="k">Skills</span><div class="v">${p.skills.map((s) => `<div><div class="nm">${esc(s.name)}</div>${s.description ? `<div class="ds">${esc(s.description)}</div>` : ""}</div>`).join("")}</div></div>`);
+    if (p.clis && p.clis.length) rows.push(`<div class="crow"><span class="k">CLI</span><div class="v"><span class="nm">${esc(p.clis.join(", "))}</span></div></div>`);
+    if (p.hooks && p.hooks.length) rows.push(`<div class="crow"><span class="k">Hooks</span><div class="v"><span class="nm">${esc(p.hooks.join(", "))}</span></div></div>`);
+    return rows.length ? `<div class="tcard contents"><div class="tcard-h"><b>Contents</b></div>${rows.join("")}</div>` : "";
+  }
+  function renderPlugin() {
+    const p = S.plugin && pluginOf(S.plugin);
+    if (!p) return empty("No Tool Selected");
+    const d = Object.assign({}, p, S.details[p.name] || {}, { enabled: p.enabled });
+    const loaded = !!S.details[p.name];
+    return `<div class="scroll"><div class="tdetail">
+<div class="thead">${appIcon(p, S.narrow ? 56 : 44)}<div class="tb"><div class="tt">${esc(p.display)}</div><div class="tsub">${esc(p.name)} ${esc(p.version)}</div></div>${sw(p.enabled, "toggle-plugin")}</div>
+${statusCard(p, d)}
+${p.server ? (loaded ? toolsCard(d) : `<div class="tcard"><div class="tcard-h"><b>MCP Tools</b></div><div class="tnote waits"><span class="spinner sm"></span></div></div>`) + callsCard(p.name, d) : ""}
+${contentsCard(p)}
 </div></div>`;
   }
 
+  // ---- Environment model (Repositories, Settings) -----------------------------------------------
+  // swarmd's `environment` config file (GET/PUT /v1/configs/environment, written whole over the version
+  // read: an edit made on an older copy is refused, then read again) and what the container last reported
+  // having applied (`/status`: each repository's clone by path, each exit's latency). cloud-move, 2026-12-03.
+  const ENV = "/v1/configs/environment";
+  const envBody = () => (S.env && S.env.body) || {};
+  // A repository is {name, url, branch?}, cloned into ~/Projects/<name> (cloud-move#25); the container
+  // reports each by name.
+  const repoName = (r) => r.name || String(r.url || "").replace(/\/+$/, "").split("/").pop().replace(/\.git$/, "");
+  const repoPath = (r) => `~/projects/${repoName(r)}`;
+  const repoOf = (name) => (envBody().repos || []).find((r) => repoName(r) === name);
+  const cloneOf = (r) => { const all = (S.envStatus && S.envStatus.repos) || {}; return all[repoName(r)] || null; };
+  const failedClone = (r) => (cloneOf(r) || {}).state === "error";
+  const pluginName = (x) => x && x.name;
+  const envPlugin = (name) => (S.env && S.env.version && Array.isArray(envBody().plugins) ? envBody().plugins.find((x) => pluginName(x) === name) : null);
+  // The tiles show the environment's switch for the plugins it lists.
+  function applyEnvPlugins() {
+    for (const p of S.plugins || []) {
+      const e = envPlugin(p.name);
+      if (e && typeof e === "object" && "enabled" in e) p.enabled = e.enabled !== false;
+    }
+  }
+  async function loadEnv() {
+    try { S.env = await get(ENV); S.envError = null; } catch (e) {
+      if (e.status === 404) { S.env = { version: 0, body: {} }; S.envError = null; } else if (!S.env) S.envError = e.message;
+    }
+    // `/status` is each machine's last report: the one named in the file, else the newest.
+    try {
+      const all = (await get(`${ENV}/status`)) || {};
+      const named = envBody().machine;
+      const key = all[named] ? named : Object.keys(all).sort((a, b) => (all[b].reported_at || 0) - (all[a].reported_at || 0))[0];
+      S.envStatus = key ? Object.assign({ machine: key }, all[key]) : null;
+    } catch (_) { /* no container has reported yet */ }
+    const repos = envBody().repos || [];
+    if (!S.narrow && (!S.repo || !repoOf(S.repo)) && repos.length) S.repo = repoName(repos.find(failedClone) || repos[0]);
+    applyEnvPlugins();
+    if (S.tab !== "plugins") render();
+    else if (S.plugins) { renderList(); bindIcons(); }
+  }
+  // Changes are shown at once and written whole; a refusal (another edit came first) reads the file again.
+  // `quiet`: the caller patches what changed itself (a plugin's tile), nothing is drawn again.
+  async function saveEnv(change, quiet) {
+    if (!S.env) return false;
+    const before = S.env;
+    const body = JSON.parse(JSON.stringify(envBody()));
+    change(body);
+    S.env = Object.assign({}, before, { body });
+    if (!quiet) render();
+    try {
+      const r = await api("PUT", ENV, { body, version: before.version });
+      if (r && r.version != null) S.env = r;
+    } catch (e) {
+      S.env = before;
+      toast(e.message);
+      await loadEnv();
+      return false;
+    }
+    if (!quiet) render();
+    return true;
+  }
+  // "github.com/org/repo", "org/repo", "git@github.com:org/repo.git" or a full URL.
+  function repoFromInput(text) {
+    let t = String(text || "").trim().replace(/\/+$/, "");
+    if (!t) return null;
+    const ssh = /^git@([^:]+):(.+)$/.exec(t);
+    if (ssh) t = `https://${ssh[1]}/${ssh[2]}`;
+    else if (/^[\w.-]+\/[\w.-]+$/.test(t)) t = `https://github.com/${t}`;
+    else if (!/^[a-z]+:\/\//i.test(t)) t = `https://${t}`;
+    const name = t.split("/").pop().replace(/\.git$/, "");
+    if (!name) return null;
+    return { name, url: t.replace(/\.git$/, "") };
+  }
+  async function addRepo(text) {
+    const r = repoFromInput(text);
+    if (!r) return;
+    if (repoOf(r.name)) { toast(`${r.name} is already listed`); return; }
+    S.adding = null;
+    S.repo = r.name;
+    await saveEnv((b) => { b.repos = [...(b.repos || []), r]; });
+  }
+  function removeRepo(name) {
+    const r = repoOf(name);
+    if (!r) return;
+    confirmDlg(`Remove ${name}?`, `${repoPath(r)} stays on the machine.`, "Remove", true, () => {
+      const repos = envBody().repos || [];
+      const i = repos.findIndex((x) => repoName(x) === name);
+      const next = repos[i + 1] || repos[i - 1];
+      S.repo = S.narrow ? null : next ? repoName(next) : null;
+      if (S.narrow && S.pushed) popDetail();
+      saveEnv((b) => { b.repos = (b.repos || []).filter((x) => repoName(x) !== name); });
+    });
+  }
+  // A Settings field by its key ("machine", "git.name", "runtime.claude_code").
+  function fieldGet(key) {
+    const [a, b] = key.split(".");
+    const v = envBody()[a];
+    return b ? (v && v[b]) ?? "" : v ?? "";
+  }
+  function fieldSet(key, value) {
+    if (String(fieldGet(key)) === value) { S.field = null; render(); return; }
+    S.field = null;
+    saveEnv((body) => {
+      const [a, b] = key.split(".");
+      if (!b) { if (value) body[a] = value; else delete body[a]; return; }
+      body[a] = Object.assign({}, body[a] || {});
+      if (value) body[a][b] = value; else delete body[a][b];
+    });
+  }
+
+  // ---- Render: Environment ----------------------------------------------------------------------
+  const sqIcon = (name, bg, size) => `<span class="sqic" style="width:${size}px;height:${size}px;border-radius:${Math.round(size * 0.225)}px;background:${bg}">${ic(name, Math.round(size * 0.6), "#fff", 2)}</span>`;
+  const rowSize = () => (S.narrow ? 29 : 20);
+  // What the container last applied, at the top of Repositories and Settings.
+  function envLine() {
+    const st = S.envStatus, v = S.env ? S.env.version : 0;
+    if (st && st.machine) {
+      const applied = st.applied_version ?? 0;
+      if (applied >= v) return `<div class="envline"><span class="dot"></span>Up to date on ${esc(st.machine)}</div>`;
+      return `<div class="envline"><span class="spinner sm"></span>Applying version ${v} on ${esc(st.machine)}</div>`;
+    }
+    return v ? `<div class="envline"><span class="dot quiet"></span>Version ${v}</div>` : "";
+  }
+  // git's own words for why a clone failed ("Repository not found"), not the command it ran.
+  function cloneError(e) {
+    const lines = String(e || "").split("\n").map((l) => l.trim()).filter(Boolean);
+    const said = lines.find((l) => /^remote: /.test(l)) || lines.find((l) => /^(fatal|error): /.test(l));
+    return said ? said.replace(/^(remote|fatal|error): /, "").replace(/\.$/, "") : errorShort(e);
+  }
+  function cloneWords(r) {
+    const c = cloneOf(r);
+    if (!c) return { sub: r.branch || "", trail: "" };
+    if (c.state === "cloning") return { sub: c.progress != null ? `Cloning, ${Math.round(c.progress * 100)}%` : "Cloning", trail: `<span class="spinner sm"></span>`, bar: c.progress };
+    if (c.state === "error") return { sub: `<span class="bad">${esc(cloneError(c.error))}</span>`, trail: "" };
+    if (c.state === "missing") return { sub: "Not cloned yet", trail: "" };
+    const wt = (c.worktrees || []).length;
+    return { sub: `${esc(r.branch || c.branch || "main")}${wt ? `, ${wt} ${wt === 1 ? "worktree" : "worktrees"}` : ""}`, trail: c.head ? `<span class="mono sha">${esc(String(c.head).slice(0, 7))}</span>` : "" };
+  }
+  function repoRow(r) {
+    const w = cloneWords(r);
+    const on = !S.narrow && S.repo === repoName(r) ? " on" : "";
+    const bar = S.narrow && w.bar != null ? `<span class="ebar"><i style="width:${Math.round(w.bar * 100)}%"></i></span>` : "";
+    return `<div class="erow tap${on}" data-act="repo" data-v="${esc(repoName(r))}">${sqIcon("branch", failedClone(r) ? "var(--red-icon)" : "#3a3a3c", rowSize())}<div class="eb"><span class="en">${esc(repoName(r))}</span><span class="es">${w.sub}</span>${bar}</div>${w.trail}${S.narrow ? ic("chev", 13, "var(--ink4)", 2.4) : ""}</div>`;
+  }
+  function renderRepos() {
+    if (!S.env) return S.envError ? empty("Environment Unavailable", S.envError) : loading();
+    const repos = envBody().repos || [];
+    const adding = S.adding != null ? `<div class="ecard"><div class="erow">${sqIcon("plus", "var(--blue)", rowSize())}<input id="repoin" class="ein" type="url" placeholder="github.com/owner/repo" value="${esc(S.adding)}" autocomplete="off" autocapitalize="off" spellcheck="false"></div></div>` : "";
+    const list = repos.length ? `<div class="ecard">${repos.map(repoRow).join("")}</div><div class="efoot">Cloned into ~/projects when the environment starts.</div>`
+      : S.adding == null ? empty("No Repositories") : "";
+    return `<div class="elist">${envLine()}${adding}${list}</div>`;
+  }
+  function renderRepo() {
+    const r = S.repo && repoOf(S.repo);
+    if (!r) return empty("No Repository Selected");
+    const c = cloneOf(r);
+    const big = S.narrow ? 56 : 44;
+    const kv = (k, v) => `<div class="kv"><span class="k">${esc(k)}</span><span class="v">${v}</span></div>`;
+    const state = !c ? `<span class="dot quiet"></span>Not reported`
+      : c.state === "cloned" ? `<span class="dot"></span>Up to date`
+      : c.state === "cloning" ? `<span class="spinner sm"></span>Cloning${c.progress != null ? `, ${Math.round(c.progress * 100)}%` : ""}`
+      : c.state === "missing" ? `<span class="dot quiet"></span>Not cloned yet`
+      : `<span class="dot bad"></span><span class="bad">Failed</span>`;
+    const rows = [kv("Path", `<span class="mono">${esc(repoPath(r))}</span>`)];
+    if (r.branch) rows.push(kv("Branch", esc(r.branch)));
+    rows.push(kv("Clone", state));
+    if (c && c.head) rows.push(kv("Commit", `<span class="mono">${esc(String(c.head).slice(0, 7))}</span>`));
+    if (c && c.fetched_at) rows.push(kv("Fetched", esc(short(c.fetched_at))));
+    const err = c && c.state === "error" && c.error ? `<div class="tcard"><div class="eterm sel-text">${esc(c.error)}</div></div>` : "";
+    const wts = c && c.worktrees && c.worktrees.length
+      ? `<div class="tcard"><div class="tcard-h"><b>Worktrees</b></div>${c.worktrees.map((w) => `<div class="kv"><span class="k mono">${esc(w.path)}</span><span class="v">${w.agent ? "@" + esc(w.agent) : ""}</span></div>`).join("")}</div>` : "";
+    return `<div class="scroll"><div class="tdetail">
+<div class="thead">${sqIcon("branch", c && c.state === "error" ? "var(--red-icon)" : "#3a3a3c", big)}<div class="tb"><div class="tt">${esc(repoName(r))}</div><div class="tsub">${esc(String(r.url).replace(/^https?:\/\//, ""))}</div></div><button class="pbtn small red" data-act="del-repo">Remove</button></div>
+<div class="tcard">${rows.join("")}</div>${err}${wts}
+</div></div>`;
+  }
+  const RUNTIME = { claude_code: "Claude Code", agy: "Antigravity", node: "Node" };
+  function fieldRow(key, label, icon, bg) {
+    const v = fieldGet(key);
+    const editing = S.field === key;
+    const val = editing
+      ? `<input id="fieldin" class="ein right" data-key="${esc(key)}" value="${esc(v)}" autocomplete="off" autocapitalize="off" spellcheck="false">`
+      : `<span class="ev${v ? "" : " none"}">${esc(v || "Not set")}</span>`;
+    return `<div class="erow${editing ? "" : " tap"}" ${editing ? "" : `data-act="field" data-v="${esc(key)}"`}>${sqIcon(icon, bg, rowSize())}<span class="en grow">${esc(label)}</span>${val}</div>`;
+  }
+  function group(title, rows, extra = "", foot = "") {
+    return `<div class="egroup"><div class="ehead"><span>${esc(title)}</span>${extra}</div><div class="ecard">${rows}</div>${foot ? `<div class="efoot">${foot}</div>` : ""}</div>`;
+  }
+  // A 1Password read that failed, in a few words: op's message quotes the whole op:// reference.
+  function secretError(e) {
+    const t = String(e || "");
+    if (/could not find|isn't an item|not found|no item/i.test(t)) return "Not in 1Password";
+    if (/unauthori|forbidden|token/i.test(t) && /service account|auth/i.test(t)) return "1Password refused";
+    const last = t.split(/:\s+/).pop().trim();
+    return last ? errorShort(last[0].toUpperCase() + last.slice(1)) : "Failed";
+  }
+  function renderSettings() {
+    if (!S.env) return S.envError ? empty("Environment Unavailable", S.envError) : loading();
+    const b = envBody();
+    const rt = Object.assign({ claude_code: "", agy: "", node: "" }, b.runtime || {});
+    const runtime = Object.keys(rt).map((k) => fieldRow(`runtime.${k}`, RUNTIME[k] || k, "box", "#8e8e93")).join("");
+    // Exits are secret-store items ("Agentix Egress <name>"), the first preferred.
+    const outs = (b.egress && b.egress.outbounds) || [];
+    const exits = outs.map((name, i) => {
+      const e = S.envStatus && S.envStatus.egress && S.envStatus.egress[name];
+      const active = e ? !!e.active : i === 0;
+      return `<div class="erow">${sqIcon("globe", "var(--blue)", rowSize())}<div class="eb"><span class="en">${esc(name)}</span><span class="es">${active ? "In use" : "Standby"}</span></div>${e && e.ms != null ? `<span class="ev num">${Math.round(e.ms)} ms</span>` : ""}</div>`;
+    }).join("") || `<div class="erow"><span class="ev none">Direct</span></div>`;
+    const secrets = (b.secrets || []).map((sc, i) => {
+      const to = sc.file ? sc.file : typeof sc.env === "string" ? sc.env : sc.env ? "Environment variables" : "";
+      const got = ((S.envStatus && S.envStatus.secrets) || {})[typeof sc.env === "string" ? sc.env : sc.file || sc.item];
+      const bad = got && got.state === "error";
+      const del = S.secretsEdit ? `<button class="edel" data-act="del-secret" data-v="${i}" aria-label="Remove ${esc(sc.item)}">${ic("minusc", S.narrow ? 22 : 16, "var(--red-icon)", 1.8)}</button>` : "";
+      return `<div class="erow">${del}${sqIcon("key", "#f5b400", rowSize())}<div class="eb"><span class="en">${esc(sc.item)}</span>${bad ? `<span class="es"><span class="bad">${esc(secretError(got.error))}</span></span>` : to ? `<span class="es${sc.file || typeof sc.env === "string" ? " mono" : ""}">${esc(to)}</span>` : ""}</div></div>`;
+    }).join("");
+    const addSecret = S.secretsEdit ? `<div class="erow">${sqIcon("plus", "var(--blue)", rowSize())}<input id="secretin" class="ein" placeholder="1Password item" autocomplete="off" autocapitalize="off" spellcheck="false"></div>` : "";
+    // Claude accounts sign in with a setup-token kept in 1Password (cloud-move#25).
+    const accounts = (b.claude_accounts || []).map((a) => {
+      const got = ((S.envStatus && S.envStatus.secrets) || {})[`claude:${a.id}`];
+      const sub = got && got.state === "error" ? `<span class="bad">${esc(secretError(got.error))}</span>` : esc(a.email || a.item || "");
+      return `<div class="erow">${sqIcon("spark", "#d97757", rowSize())}<div class="eb"><span class="en">${esc(a.name || a.id)}</span>${sub ? `<span class="es">${sub}</span>` : ""}</div></div>`;
+    }).join("");
+    const edit = `<button class="link" data-act="secrets-edit">${S.secretsEdit ? "Done" : "Edit"}</button>`;
+    const when = S.env.updated ? `Version ${S.env.version}, edited ${esc(short(S.env.updated / 1000))}${S.env.by ? ` by ${esc(S.env.by)}` : ""}` : "";
+    return `<div class="elist settings">${envLine()}
+${group("General", fieldRow("machine", "Machine Name", "cpu", "#5856d6") + fieldRow("timezone", "Time Zone", "clock", "#ff9500"))}
+${group("Git", fieldRow("git.name", "Name", "person", "#34c759") + fieldRow("git.email", "Email", "chat", "#34c759"))}
+${group("Runtime", runtime)}
+${accounts ? group("Claude Accounts", accounts) : ""}
+${group("Network", exits)}
+${group("Secrets", (secrets || (S.secretsEdit ? "" : `<div class="erow"><span class="ev none">None</span></div>`)) + addSecret, edit, "Read from 1Password when the environment starts.")}
+${when ? `<div class="efoot center">${when}</div>` : ""}
+</div>`;
+  }
+
   // ---- Render orchestration ---------------------------------------------------------------------
+  const topEl = $("#top");
   function listHtml() {
-    if (S.page === "plugins") return renderPlugins();
-    if (S.tab === "wiki") return renderWiki();
-    if (S.tab === "instructions") return renderInstructions();
-    return renderActivity();
+    if (S.page === "instructions") return renderInstructionsList();
+    if (S.page !== "plugins") return renderMemoryList();
+    return S.tab === "repos" ? renderRepos() : S.tab === "settings" ? renderSettings() : renderPlugins();
   }
   function detailHtml() {
-    if (S.page === "plugins") return renderPlugin();
-    if (S.tab === "wiki") return renderFile();
-    if (S.tab === "instructions") return renderRule();
-    return renderChange();
+    if (S.page === "instructions") return renderInstructionsDetail();
+    if (S.page !== "plugins") return renderMemoryDetail();
+    return S.tab === "repos" ? renderRepo() : S.tab === "settings" ? "" : renderPlugin();
   }
   // Re-rendering keeps focus and caret in the field being typed into.
   function keepFocus(fn) {
@@ -874,10 +1344,18 @@ ${contents.length ? `<div class="box pbox contents"><div class="pbox-h"><b>Conte
       }
     }
   }
+  // The day strip keeps its scroll position across renders and starts at the newest day.
+  let stripLeft = null;
   function renderList() {
     const top = listEl.scrollTop;
+    const strip = $("#dstrip");
+    if (strip) stripLeft = strip.scrollLeft;
+    const wide = S.page === "memory" && !S.narrow;
+    put(topEl, wide && S.tl && S.files ? timelineCard() : "");
     put(listEl, listHtml());
     listEl.scrollTop = top;
+    const s2 = $("#dstrip");
+    if (s2) s2.scrollLeft = stripLeft == null ? s2.scrollWidth : stripLeft;
   }
   function renderDetail() {
     const sc = detailEl.querySelector(".scroll");
@@ -889,137 +1367,144 @@ ${contents.length ? `<div class="box pbox contents"><div class="pbox-h"><b>Conte
     lastDetailKey = key;
   }
   let lastDetailKey = "";
-  const detailKey = () => `${S.page}/${S.tab}/${S.change && S.change.sha}/${S.file}/${S.rule}/${S.plugin}`;
+  const detailKey = () => `${S.page}/${S.tab}/${S.pick}/${S.plugin}/${S.repo}`;
   function render() {
     document.body.classList.toggle("narrow", S.narrow);
-    listEl.style.width = S.narrow ? "" : S.page === "plugins" ? "clamp(340px, 46%, 460px)" : "clamp(340px, 54%, 540px)";
+    document.body.classList.toggle("tools", S.page === "plugins");
+    document.body.classList.toggle("mem", S.page === "memory" || S.page === "instructions");
+    // Settings, and Repositories with none listed, are one column without a detail.
+    document.body.classList.toggle("env-settings", S.page === "plugins" && (S.tab === "settings" || (S.tab === "repos" && !!S.env && !(envBody().repos || []).length)));
+    listEl.style.width = S.narrow || S.page === "plugins" ? "" : "clamp(260px, 32%, 320px)";
     renderList();
     renderDetail();
-    for (const img of document.querySelectorAll("img[data-plugin]")) img.onerror = () => iconFallback(img);
-    const ta = $("#factedit");
-    if (ta) autosize(ta);
+    bindIcons();
   }
-  function autosize(ta) { ta.style.height = "auto"; ta.style.height = `${ta.scrollHeight}px`; }
 
   // ---- Events -----------------------------------------------------------------------------------
-  function selectChange(sha) {
-    const c = (S.changes || []).find((x) => x.sha === sha) || Object.values(S.fileHistory).flat().find((x) => x.sha === sha);
-    if (!c) return;
-    S.change = c;
+  function pick(v) {
+    S.pick = v;
+    const instr = instrOf(v);
+    if (instr && S.instr[v] && S.instr[v].state === "saved") S.instr[v].state = "";
+    if (S.drafts[v] && S.drafts[v].state === "saved") S.drafts[v].state = "";
     render();
-    pushDetail(prettyName(c.path));
+    pushDetail(instr ? instr.name : v === SIDECAR ? "Sidecar" : v === CHANGES ? rangeName(S.range) : prettyName(v));
+    if (instr) refreshInstr(v);
+    else if (v === SIDECAR) refreshStatus();
   }
-  function openFile(path, mdEdit) {
-    S.tab = "wiki";
-    S.file = path;
-    S.mdEdit = !!mdEdit;
-    S.editing = null;
-    S.showHistory = false;
-    S.query = "";
-    const k = path.includes("/") ? path.slice(0, path.indexOf("/")) : "";
-    if (k) S.openFolders.add(k);
-    post({ op: "tab", tab: "wiki" });
+  function setRange(a, b) {
+    const r = a <= b ? [a, b] : [b, a];
+    if (S.range && r[0] === S.range[0] && r[1] === S.range[1]) return;
+    S.range = r;
     render();
-    pushDetail(prettyName(path));
   }
+
+  // The day strip: tap a day, or drag across days for a range. Dragging past an edge scrolls it.
+  let drag = null;
+  document.addEventListener("pointerdown", (e) => {
+    const cell = e.target.closest(".tday .num");
+    if (!cell || e.button > 0) return;
+    e.preventDefault();
+    const k = cell.parentElement.dataset.day;
+    drag = { a: k, x: e.clientX, timer: 0 };
+    setRange(k, k);
+  });
+  document.addEventListener("pointermove", (e) => {
+    if (!drag) return;
+    drag.x = e.clientX;
+    const el = document.elementFromPoint(e.clientX, e.clientY);
+    const cell = el && el.closest(".tday");
+    if (cell) setRange(drag.a, cell.dataset.day);
+    const strip = $("#dstrip");
+    if (strip && !drag.timer) {
+      const r = strip.getBoundingClientRect();
+      const edge = e.clientX < r.left + 24 ? -1 : e.clientX > r.right - 24 ? 1 : 0;
+      if (edge && strip.scrollWidth > strip.clientWidth) {
+        drag.timer = setInterval(() => {
+          const s = $("#dstrip");
+          if (!drag || !s) return;
+          const rr = s.getBoundingClientRect();
+          const dir = drag.x < rr.left + 24 ? -1 : drag.x > rr.right - 24 ? 1 : 0;
+          if (!dir) { clearInterval(drag.timer); drag.timer = 0; return; }
+          s.scrollLeft += dir * 12;
+          const c = document.elementFromPoint(dir < 0 ? rr.left + 4 : rr.right - 4, rr.top + rr.height / 2);
+          const day = c && c.closest(".tday");
+          if (day) setRange(drag.a, day.dataset.day);
+        }, 40);
+      }
+    }
+  });
+  const endDrag = () => { if (drag) { clearInterval(drag.timer); drag = null; } };
+  document.addEventListener("pointerup", endDrag);
+  document.addEventListener("pointercancel", endDrag);
 
   document.addEventListener("click", (e) => {
     const t = e.target.closest("[data-act]");
     if (!t) return;
     const act = t.dataset.act, v = t.dataset.v;
     switch (act) {
-      case "filter": S.filter = v; render(); break;
-      case "change": selectChange(v); break;
-      case "goto-change": S.tab = "activity"; post({ op: "tab", tab: "activity" }); selectChange(v); break;
-      case "revert": {
-        const c = S.change;
-        confirmDlg(`Revert this change to ${prettyName(c.path)}?`, "The file goes back to how it was before this change. The revert is itself a change and can be undone.", "Revert", true, () => revert(c));
+      case "pick": pick(v); break;
+      case "instr-revert": revertInstr(S.pick); break;
+      case "file-revert": revertFileDraft(S.pick); break;
+      case "run-dream": triggerDream(); break;
+      case "backlinks": {
+        const items = backlinksOf(S.pick);
+        if (items.length) menu(t, items.map((f) => ({ label: prettyName(f.path), icon: "doc", run: () => pick(f.path) })));
         break;
       }
-      case "edit-file": openFile(v, true); break;
-      case "open-file": openFile(v, false); break;
-      case "scroll-history": $("#history")?.scrollIntoView({ behavior: "smooth", block: "start" }); break;
-      case "change-more": {
-        const c = S.change;
-        const items = [{ label: "Copy Path", icon: "copy", run: () => post({ op: "copy", text: c.path }) }];
-        if (fileAt(c.path)) items.unshift({ label: "Open in Wiki", icon: "doc", run: () => openFile(c.path, false) });
-        menu(t, items);
-        break;
-      }
-      case "folder": S.openFolders.has(v) ? S.openFolders.delete(v) : S.openFolders.add(v); render(); break;
-      case "file":
-        S.file = v; S.mdEdit = false; S.editing = null; S.showHistory = false;
-        render(); pushDetail(prettyName(v)); break;
-      case "toggle-history": S.showHistory = !S.showHistory; render(); if (S.showHistory) setTimeout(() => $("#history")?.scrollIntoView({ behavior: "smooth" }), 50); break;
-      case "md-edit": S.mdEdit = !S.mdEdit; S.editing = null; render(); if (S.mdEdit) $("#mdtext")?.focus(); break;
-      case "md-cancel": S.mdEdit = false; render(); break;
-      case "md-save": {
-        const f = fileAt(S.file);
-        const text = $("#mdtext").value;
-        if (f && text !== f.content) writeFile(f.path, text, f.sha).then((ok) => { if (ok) { S.mdEdit = false; render(); } });
-        else { S.mdEdit = false; render(); }
-        break;
-      }
+      case "folder": S.open.has(v) ? S.open.delete(v) : S.open.add(v); render(); break;
       case "file-more": {
-        const f = fileAt(S.file);
+        const f = fileAt(S.pick);
         menu(t, [
           { label: "Copy Path", icon: "copy", run: () => post({ op: "copy", text: f.path }) },
           "-",
-          { label: "Delete File…", icon: "trash", danger: true, run: () => confirmDlg(`Delete ${f.path}?`, "", "Delete File", true, () => { writeFile(f.path, null, f.sha); S.file = null; popDetail(); }) },
+          { label: "Delete File…", icon: "trash", danger: true, run: () => confirmDlg(`Delete ${f.path}?`, "", "Delete File", true, () => { writeFile(f.path, null, f.sha); S.pick = null; popDetail(); render(); }) },
         ]);
         break;
       }
-      case "edit-fact": {
-        if (e.target.closest(".sel-text") && window.getSelection().toString()) break;
-        const f = fileAt(S.file);
-        const i = +v;
-        const x = fact(frontmatter(f.content).body[i]);
-        S.editing = { path: f.path, line: i, tag: x.tag, text: x.text };
-        render();
-        const ta = $("#factedit");
-        if (ta) { ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length); }
-        e.stopPropagation();
-        break;
-      }
-      case "del-fact": {
-        e.stopPropagation();
-        const f = fileAt(S.file);
-        const i = +v;
-        confirmDlg("Delete this fact?", fact(frontmatter(f.content).body[i]).text, "Delete", true, () => {
-          const doc = frontmatter(f.content);
-          doc.body.splice(i, 1);
-          writeFile(f.path, joinDoc(doc), f.sha);
-        });
-        break;
-      }
-      case "fact-tag": if (S.editing) { S.editing.text = $("#factedit").value; S.editing.tag = S.editing.tag === v ? "" : v; render(); $("#factedit")?.focus(); } break;
-      case "fact-cancel": S.editing = null; render(); break;
-      case "fact-save": saveFact(); break;
-      case "add-fact": S.editing = { path: S.file, line: null, tag: "stated", text: "" }; render(); $("#factedit")?.focus(); break;
       case "create-file": createFile(); break;
       case "cancel-new": S.newFile = null; render(); break;
-      case "rule": if (!e.target.closest(".sw")) openRule(v); break;
-      case "toggle-rule": e.stopPropagation(); toggleRule(v); break;
-      case "rule-more": {
-        const name = S.rule;
-        menu(t, [{ label: "Delete Rule…", icon: "trash", danger: true, run: () => confirmDlg(`Delete ${name}?`, "", "Delete", true, () => deleteRule(name)) }]);
-        break;
-      }
-      case "create-rule": createRule($("#newrule").value); break;
-      case "cancel-rule": S.newRule = null; render(); break;
-      case "plugin":
-        S.plugin = v; S.callTool = null; S.openCall = null;
-        render(); pushDetail((S.plugins.find((p) => p.name === v) || {}).display || v);
+      case "plugin": {
+        if (S.plugin !== v) { S.callTool = null; S.shownTool = null; S.openCall = null; }
+        S.plugin = v;
+        listEl.querySelectorAll(".tile.on").forEach((el) => el.classList.remove("on"));
+        if (!S.narrow) t.classList.add("on");
+        renderDetail(); bindIcons();
+        pushDetail((pluginOf(v) || {}).display || v);
         loadPlugin(v);
         break;
+      }
+      case "toggle-tile": { e.stopPropagation(); const p = pluginOf(v); if (p) setEnabled(p.name, !p.enabled); break; }
       case "run-check": runCheck(S.plugin); break;
-      case "toggle-plugin": { const p = S.plugins.find((x) => x.name === S.plugin); if (p) setEnabled(p.name, !p.enabled); break; }
+      case "toggle-plugin": { const p = pluginOf(S.plugin); if (p) setEnabled(p.name, !p.enabled); break; }
       case "tool":
-        S.callTool = S.callTool === v ? null : v; S.openCall = null; S.calls[S.plugin] = null;
-        render(); loadCalls(S.plugin, S.callTool);
+        S.callTool = S.callTool === v ? null : v; S.openCall = null;
+        renderDetail(); loadCalls(S.plugin, S.callTool);
         break;
-      case "call": S.openCall = S.openCall === v ? null : v; render(); break;
+      case "call": S.openCall = S.openCall === v ? null : v; renderDetail(); break;
+      case "repo":
+        S.repo = v;
+        listEl.querySelectorAll(".erow.on").forEach((el) => el.classList.remove("on"));
+        if (!S.narrow) t.classList.add("on");
+        renderDetail();
+        pushDetail(v);
+        break;
+      case "del-repo": removeRepo(S.repo); break;
+      case "field":
+        S.field = v; render();
+        { const el = $("#fieldin"); if (el) { el.focus(); el.setSelectionRange(el.value.length, el.value.length); } }
+        break;
+      case "secrets-edit": S.secretsEdit = !S.secretsEdit; render(); if (S.secretsEdit) $("#secretin")?.focus(); break;
+      case "del-secret": {
+        const i = +v;
+        saveEnv((b) => { b.secrets = (b.secrets || []).filter((_, j) => j !== i); });
+        break;
+      }
     }
+  });
+  // A Settings field is kept when it loses focus, as a native text field in a form is.
+  document.addEventListener("focusout", (e) => {
+    const t = e.target;
+    if (t.id === "fieldin" && S.field === t.dataset.key) fieldSet(t.dataset.key, t.value.trim());
   });
 
   let searchTimer = 0;
@@ -1031,25 +1516,43 @@ ${contents.length ? `<div class="box pbox contents"><div class="pbox-h"><b>Conte
       searchTimer = setTimeout(() => { searchTimer = 0; renderList(); }, 100);
     }
     else if (t.id === "newfile") S.newFile = t.value;
-    else if (t.id === "newrule") S.newRule = t.value;
-    else if (t.id === "factedit") { S.editing.text = t.value; autosize(t); }
-    else if (t.id === "ruletext") scheduleSave(S.rule, t.value);
+    else if (t.id === "repoin") S.adding = t.value;
+    else if (t.id === "mdtext") {
+      const f = fileAt(t.dataset.v);
+      const bd = $("#mdbackdrop");
+      if (bd) bd.innerHTML = highlightMarkdown(t.value, { ...fileChangeSets(f, t.value), frontmatter: true });
+      scheduleFileSave(t.dataset.v, t.value);
+    }
+    else if (t.id === "instrtext") {
+      const bd = $("#instrbackdrop");
+      if (bd) bd.innerHTML = highlightMarkdown(t.value, { frontmatter: false });
+      scheduleSave(t.dataset.v, t.value);
+    }
   });
   document.addEventListener("keydown", (e) => {
     const t = e.target;
     if (e.key === "Escape") {
-      if (S.editing) { S.editing = null; render(); }
-      else if (S.newFile != null) { S.newFile = null; render(); }
-      else if (S.newRule != null) { S.newRule = null; render(); }
+      if (S.newFile != null) { S.newFile = null; render(); }
+      else if (t.id === "repoin") { S.adding = null; render(); }
+      else if (t.id === "fieldin") { S.field = null; render(); }
+      else if (t.id === "secretin") { t.value = ""; t.blur(); }
       else if (S.searching && t.id === "q") { clearTimeout(searchTimer); searchTimer = 0; S.searching = false; S.query = ""; render(); }
       return;
     }
     if (e.key === "Enter" && !e.shiftKey) {
-      if (t.id === "factedit") { e.preventDefault(); saveFact(); }
-      else if (t.id === "newfile") createFile();
-      else if (t.id === "newrule") createRule(t.value);
+      if (t.id === "newfile") createFile();
+      else if (t.id === "repoin") { e.preventDefault(); addRepo(t.value); }
+      else if (t.id === "fieldin") { e.preventDefault(); fieldSet(t.dataset.key, t.value.trim()); }
+      else if (t.id === "secretin" && t.value.trim()) {
+        e.preventDefault();
+        const item = t.value.trim();
+        saveEnv((b) => { b.secrets = [...(b.secrets || []), { item, env: true }]; }).then(() => $("#secretin")?.focus());
+      }
     }
-    if ((e.metaKey || e.ctrlKey) && e.key === "s" && t.id === "mdtext") { e.preventDefault(); $('[data-act="md-save"]')?.click(); }
+    if ((e.metaKey || e.ctrlKey) && e.key === "s") {
+      if (t.id === "mdtext") { e.preventDefault(); clearTimeout(fileSaveTimers[t.dataset.v]); saveFileDraft(t.dataset.v); }
+      else if (t.id === "instrtext") { e.preventDefault(); clearTimeout(saveTimers[t.dataset.v]); saveInstr(t.dataset.v); }
+    }
   });
 
   function createFile() {
@@ -1059,7 +1562,12 @@ ${contents.length ? `<div class="box pbox contents"><div class="pbox-h"><b>Conte
     const name = path.split("/").pop().replace(/\.md$/, "");
     const text = `---\nname: ${name}\ndescription: \nsources: [agentix]\naliases: []\n---\n\n`;
     S.newFile = null;
-    writeFile(path, text, "new").then((ok) => { if (ok) openFile(path, true); });
+    writeFile(path, text, "new").then((ok) => {
+      if (!ok) return;
+      if (path.includes("/")) S.open.add(path.split("/")[0]);
+      pick(path);
+      $("#mdtext")?.focus();
+    });
   }
 
   // ---- Native entry points ----------------------------------------------------------------------
@@ -1078,7 +1586,7 @@ ${contents.length ? `<div class="box pbox contents"><div class="pbox-h"><b>Conte
     reply,
     init(o) {
       S.page = o.page || "memory";
-      S.tab = o.tab || "activity";
+      if (S.page === "plugins" && ["plugins", "repos", "settings"].includes(o.tab)) S.tab = o.tab;
       S.platform = o.platform || "ios";
       S.launch = o.launch || {};
       document.documentElement.dataset.platform = S.platform;
@@ -1087,48 +1595,47 @@ ${contents.length ? `<div class="box pbox contents"><div class="pbox-h"><b>Conte
       render();
       const l = S.launch;
       if (S.page === "plugins") {
+        loadEnv();
         loadPlugins().then(() => {
           if (l.plugin) { const p = S.plugins && S.plugins.find((x) => x.name === l.plugin); if (p) $(`[data-act="plugin"][data-v="${CSS.escape(p.name)}"]`)?.click(); }
         });
+      } else if (S.page === "instructions") {
+        loadInstructions().then(() => {
+          if (l.file && instrOf(l.file)) pick(l.file);
+        });
       } else {
         loadMemory().then(() => {
-          if (l.open === "first") {
-            S.change = S.changes && S.changes[0];
-            const f = (S.files || []).find((x) => x.path.startsWith("people/")) || (S.files || [])[0];
-            if (f) { S.file = f.path; S.openFolders.add(f.path.split("/")[0]); }
-            S.rule = "AGENTS.md";
-            render();
-          }
+          // Screenshots: -pageFile <path, or agentix, gemini or claude> opens it, -pageDays <n> picks the last n days.
+          const days = S.tl ? S.tl.days : [];
+          if (l.days > 1 && days.length) setRange(days[Math.max(0, days.length - l.days)].day, days[days.length - 1].day);
+          if (l.file) pick(l.file === "first" ? "preferences.md" : l.file);
         });
-        loadInstructions();
       }
     },
     setTheme: applyTheme,
-    setTab(tab) {
-      if (tab === S.tab) return;
+    // Environment's sections (the native segmented control); the Wiki page has no tabs.
+    setTab(v) {
+      if (S.page !== "plugins" || S.tab === v) return;
       if (S.pushed) popDetail();
-      S.tab = tab;
-      S.query = "";
-      S.searching = false;
-      S.editing = null;
-      S.mdEdit = false;
-      listEl.scrollTop = 0;
+      S.tab = v; S.searching = false; S.query = ""; S.adding = null; S.field = null; S.secretsEdit = false;
       render();
+      if (v !== "plugins") loadEnv();
     },
     command(name) {
       switch (name) {
         case "back": popDetail(); render(); break;
         case "search":
-          if (S.page === "memory" && S.tab === "wiki") { $("#q")?.focus(); break; }
+          if (S.narrow && S.pushed) { popDetail(); }
           S.searching = !S.searching;
           if (!S.searching) S.query = "";
           render();
           if (S.searching) $("#q")?.focus();
           break;
         case "new":
-          if (S.page === "memory" && S.tab === "instructions") { S.newRule = ""; render(); $("#newrule")?.focus(); }
-          else if (S.page === "memory") {
-            if (S.tab !== "wiki") { S.tab = "wiki"; post({ op: "tab", tab: "wiki" }); }
+          if (S.page === "plugins" && S.tab === "repos") {
+            if (S.pushed) popDetail();
+            S.adding = S.adding ?? ""; render(); $("#repoin")?.focus();
+          } else if (S.page === "memory") {
             S.newFile = "topics/"; render();
             const el = $("#newfile"); if (el) { el.focus(); el.setSelectionRange(el.value.length, el.value.length); }
           }

@@ -9,10 +9,13 @@
   // One Hub object holds every agent, post and conversation step, and the runners' WebSockets.
   "durable_objects": { "bindings": [{ "name": "HUB", "class_name": "Hub" }] },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Hub"] }],
+  // Optional R2 bucket for offline artifacts and runner state persistence (src/state.ts, src/artifacts.ts).
+  // Create a bucket (`wrangler r2 bucket create YOUR_AGENTIX_STATE_BUCKET`) and uncomment:
+  // "r2_buckets": [{ "binding": "STATE", "bucket_name": "YOUR_AGENTIX_STATE_BUCKET" }],
   "observability": { "enabled": true }
   // Secrets (wrangler secret put):
-  //   RUNNER_KEY  runners (/exec, /sync)
-  //   APP_KEY     the Agentix app (/api, /v1)
-  //   HUB_KEY     optional second admin key (/api, /v1)
+  //   RUNNER_KEY  runners (/exec, /sync, /state)
+  //   APP_KEY     the Agentix app (/api, /v1, /__fs)
+  //   HUB_KEY     optional second admin key (/api, /v1, /__fs)
   //   PLUGIN_KEY  the Agentix MCP plugin URL (/mcp/<PLUGIN_KEY>)
 }

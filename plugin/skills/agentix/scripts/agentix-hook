@@ -6,7 +6,7 @@
       work through Agentix channels. An answer without a decision counts as a refusal, so both are spelled out.
 
 The standing instructions need no hook: Claude Code reads them from the MCP server, and Antigravity gets every MCP
-server's instructions from the mcp-instructions hook.
+server's instructions from the mcp-instructions hook (plugins/_mcp_instructions_hook.py).
 Python standard library only; a failure never stops the conversation.
 """
 import json

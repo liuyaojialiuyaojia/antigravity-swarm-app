@@ -3,7 +3,7 @@ import os
 import UIKit
 
 /// Timings and failures the app sees, sent to the runner's `POST /v1/telemetry` in batches and kept
-/// there 15 days (`~/.local/share/agentix/telemetry.db`). Events that cannot be sent
+/// there 15 days (`~/.local/share/agentix/telemetry.db` on the work Mac). Events that cannot be sent
 /// wait in memory (at most 2000) and go with the next batch after exponential backoff.
 @MainActor
 final class Telemetry {
@@ -18,6 +18,7 @@ final class Telemetry {
 
     private let device = Telemetry.device
 
+    /// The `device` of telemetry and crash batches: the runner stores events as `<device>/<src>`.
     static var device: String {
 #if targetEnvironment(macCatalyst)
         "mac"

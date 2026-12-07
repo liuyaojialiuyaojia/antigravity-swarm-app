@@ -30,6 +30,11 @@ const cases = [
   ["snake_case_name and _it_", "snake_case_name and <em>it</em>"],
   ["\\*not\\* and 2\\*3", "*not* and 2*3"],
   ["**看 `a*b`（备注）**后文", "<strong>看 <code>a*b</code>（备注）</strong>后文"],
+  // File links: a plain path, one that names its machine (file://host/… or machine:/…), and localhost as no machine.
+  ["[a](file:///home/w/a.png)", '<a class="md-link-file" href="file:///home/w/a.png" data-open-file-path="/home/w/a.png">a</a>'],
+  ["[b](file://cloud-host/home/w/b.png)", '<a class="md-link-file" href="file://cloud-host/home/w/b.png" data-open-file-path="cloud-host:/home/w/b.png">b</a>'],
+  ["[c](cloud-host:/home/w/c.py#L3-L5)", '<a class="md-link-file" href="cloud-host:/home/w/c.py#L3-L5" data-open-file-path="cloud-host:/home/w/c.py" data-line-start="3" data-line-end="5">c</a>'],
+  ["[d](file://localhost/tmp/d.txt)", '<a class="md-link-file" href="file://localhost/tmp/d.txt" data-open-file-path="/tmp/d.txt">d</a>'],
 ];
 let failed = 0;
 for (const [src, want] of cases) {
@@ -70,6 +75,27 @@ assert.strictEqual(md.renderSource("**看 @[a*b]**", mention), '<strong><span cl
 md.mention = (id) => (id === "lead" ? "<i>lead</i>" : null);
 assert.strictEqual(html("问 `@lead` 和 @lead，`@types/node` `@nobody` `a @lead`"),
   "问 <i>lead</i> 和 <i>lead</i>，<code>@types/node</code> <code>@nobody</code> <code>a @lead</code>");
+// An id swarmd can make: one character, or starting with a digit. And Chinese runs straight into a
+// mention, so the character before an @id is a word only when it is ASCII (app-bugs#114).
+md.mention = (id) => (["lead", "c", "2fa"].includes(id) ? `<i>${id}</i>` : null);
+assert.strictEqual(html("已经开了@lead（用 Claude），问 @c 和 @2fa，x@lead 不动"),
+  "已经开了<i>lead</i>（用 Claude），问 <i>c</i> 和 <i>2fa</i>，x@lead 不动");
 md.mention = null;
+// Multi-line highlightLines keeps spans closed on every line (block comments & Python triple quotes).
+const blockLines = md.highlightLines("/* line 1\nline 2 */\nconst x = 1;", "js");
+assert.strictEqual(blockLines.length, 3);
+assert.strictEqual(blockLines[0], '<span class="tok-com">/* line 1</span>');
+assert.strictEqual(blockLines[1], '<span class="tok-com">line 2 */</span>');
+const pyLines = md.highlightLines('x = """hello\nworld"""\nreturn x', "python");
+assert.strictEqual(pyLines[0], 'x = <span class="tok-str">&quot;&quot;&quot;hello</span>');
+assert.strictEqual(pyLines[1], '<span class="tok-str">world&quot;&quot;&quot;</span>');
+assert.ok(pyLines[2].includes('<span class="tok-kw">return</span>'));
+// Local Markdown relative images and file links resolve against fileBaseDir.
+md.fileBaseDir = "/home/user/artifacts/demo";
+md.fileMachine = "cloud";
+assert.ok(md.render("![fig](./figs/a.png)").includes('src="swarm://api/v1/fs/home/user/artifacts/demo/figs/a.png?machine=cloud"'));
+assert.ok(md.render("[next](../other/b.md#L4-L8)").includes('data-open-file-path="cloud:/home/user/artifacts/other/b.md" data-line-start="4" data-line-end="8"'));
+md.fileBaseDir = "";
+md.fileMachine = "";
 if (failed) process.exit(1);
-console.log(`markdown cases: ${cases.length + sourceCases.length + 3} passed`);
+console.log(`markdown cases: ${cases.length + sourceCases.length + 7} passed`);

@@ -41,11 +41,12 @@ struct SessionSummary: Codable, Identifiable, Hashable, Sendable {
     var shape: String?
     var face: String?
     var color: String?
-    /// The color the runner gave this member when it first appeared, kept for good.
-    var autoColor: String?
     /// Workers pinned under this coordinator in the chat list, in pin order (the runner keeps them, so
     /// every device shows the same).
     var pinnedWorkers: [PinnedWorker]? = nil
+    /// Its workers waiting on a question, pinned or not, on every machine (`asking_workers`; swarmd adds
+    /// those on other machines). Nil from a runner that does not send it. Read through `AskingWorkers`.
+    var askingWorkers: [PinnedWorker]? = nil
 
     /// Started inside another agent's tool call (agy's invoke_subagent): opened read-only, never pinned.
     var subagent: Bool? = nil
@@ -248,10 +249,6 @@ struct Member: Codable, Identifiable, Hashable, Sendable {
     var shape: String?
     var face: String?
     var color: String?
-    /// The color the runner gave this member when it first appeared, kept for good.
-    var autoColor: String?
-    /// A live member's newest thoughts and tool calls (no board talk), for the swarm map's card.
-    var recent: [MemberStep]?
 
     var id: String { conversation ?? name }
     var isSubagent: Bool { kind == "subagent" }
@@ -264,14 +261,6 @@ struct Member: Codable, Identifiable, Hashable, Sendable {
     var brief: String? { briefTitle.flatMap { $0.isEmpty ? nil : $0 } }
     /// The line under the name: the brief title, unless it already is the name.
     var subtitle: String? { brief == label ? nil : brief }
-}
-
-struct MemberStep: Codable, Hashable, Sendable {
-    var kind: String
-    var text: String
-    var icon: String?
-    var ts: Double?
-    var running: Bool?
 }
 
 /// What an agent reports of its own work with the board's `progress` tool: groups of steps.
@@ -334,7 +323,30 @@ struct WorkProgress: Codable, Hashable, Sendable {
 
     var isEmpty: Bool { groups.allSatisfy { $0.steps.isEmpty } }
 
+    /// Non-empty groups in display order.
+    var nonEmptyGroups: [Group] { groups.filter { !$0.steps.isEmpty } }
+
+    /// The Overview hides the group's title and done/total row when there is only one non-empty group
+    /// (the user, 2026-12-07, app-bugs#248).
+    var showsGroupHeaders: Bool { nonEmptyGroups.count > 1 }
+
     /// The same shape as JSON values, for the web transcript.
+    var json: Any {
+        (try? JSONSerialization.jsonObject(with: JSONEncoder().encode(self))) ?? NSNull()
+    }
+}
+
+/// Incremental Chinese live summaries beside the working avatar (runner/live_summary.py).
+struct LiveSummary: Codable, Hashable, Sendable {
+    struct Entry: Codable, Hashable, Sendable {
+        var seq: Int
+        var ts: Double
+        var text: String
+    }
+
+    var turnId: String
+    var entries: [Entry]
+
     var json: Any {
         (try? JSONSerialization.jsonObject(with: JSONEncoder().encode(self))) ?? NSNull()
     }
@@ -490,6 +502,16 @@ struct ArtifactFeedbackResponse: Decodable, Sendable {
     var item: Item?
 }
 
+/// One task a conversation is waiting on in the background (subagent, background command, workflow).
+struct BackgroundTask: Codable, Identifiable, Hashable, Sendable {
+    var id: String
+    var kind: String?
+    var title: String
+    var since: Double? = nil
+    var stepId: String? = nil
+    var conversation: String? = nil
+}
+
 /// What changes about a conversation besides its transcript.
 struct SessionState: Codable, Hashable, Sendable {
     var id: String
@@ -504,6 +526,7 @@ struct SessionState: Codable, Hashable, Sendable {
     var pinned: Bool?
     var pinnedAt: Double? = nil
     var pinnedWorkers: [PinnedWorker]? = nil
+    var askingWorkers: [PinnedWorker]? = nil
     var section: String?
     var updated: Double
     var sortAt: Double? = nil
@@ -522,13 +545,22 @@ struct SessionState: Codable, Hashable, Sendable {
     /// Set by the hub when it answers from its own copy because the conversation's machine is off.
     var offline: Bool?
     var subagent: Bool? = nil
+    /// Earliest upcoming scheduled wake-up (unix seconds), from board post(at) or agy schedule.
+    var nextWake: Double? = nil
+    /// Intent title of the earliest scheduled board wake-up, if any.
+    var nextWakeTitle: String? = nil
+    /// Background subagents, commands, or workflows this conversation is waiting on.
+    var backgroundTasks: [BackgroundTask]? = nil
+
+    var isWorker: Bool { role == "worker" }
+    var isSubagent: Bool { subagent == true }
 
     var summary: SessionSummary {
         SessionSummary(id: id, title: title, cwd: cwd, role: role, source: source, swarm: swarm, working: working,
                        pose: pose, waitingOnYou: waitingOnYou, pinned: pinned, pinnedAt: pinnedAt, section: section, updated: updated,
                        sortAt: sortAt, unreadAt: unreadAt, readAt: readAt,
                        preview: preview, model: model, members: members, subagents: subagents, shape: shape, face: face, color: color,
-                       pinnedWorkers: pinnedWorkers, subagent: subagent)
+                       pinnedWorkers: pinnedWorkers, askingWorkers: askingWorkers, subagent: subagent)
     }
 }
 
@@ -538,6 +570,7 @@ struct SessionDetail: Sendable, Equatable {
     var items: [Item]
     var artifacts: [ArtifactSummary] = []
     var progress: WorkProgress? = nil
+    var liveSummary: LiveSummary? = nil
     /// Server-side pagination state (false when talking to an older runner that returns all items).
     var hasOlder: Bool = false
     var oldestId: String?
@@ -558,6 +591,50 @@ struct SessionDetail: Sendable, Equatable {
         }
         if resort { items.sort { $0.ord < $1.ord } }
         dropEchoes()
+        dropStaleLiveErrors()
+    }
+
+    /// A runner's transient turn error (`kind == "error"`, `live == true`) has an `ord` past all saved
+    /// items (2.1e9+): if the conversation moves to another machine or the runner restarts without
+    /// sending a `remove` for its old `live*` id, it stays pinned below every later reply. Drop any
+    /// live error once a newer turn, reply, or newer error has arrived.
+    mutating func dropStaleLiveErrors() {
+        let liveErrors = items.filter { $0.kind == "error" && $0.live == true }
+        guard !liveErrors.isEmpty else { return }
+        var gone = Set<String>()
+        for err in liveErrors {
+            let errTs = err.ts
+            let superseded = items.contains { other in
+                guard other.id != err.id else { return false }
+                if other.kind == "error" && other.live == true {
+                    if let t = other.ts, let et = errTs {
+                        return t > et || (t == et && other.ord > err.ord)
+                    }
+                    return other.ord > err.ord
+                }
+                guard let et = errTs, let t = other.ts else { return false }
+                switch other.kind {
+                case "agent", "thought", "tool":
+                    return t > et
+                case "user", "inbox", "wake":
+                    guard other.queued != true && other.local != "failed" else { return false }
+                    if other.live == true || other.local != nil {
+                        return t > et
+                    }
+                    // Saved messages from the failed turn itself can carry a timestamp right around
+                    // the error, so require a small margin before treating them as a newer turn.
+                    return t > et + 1
+                case "error":
+                    return t > et + 1
+                default:
+                    return false
+                }
+            }
+            if superseded {
+                gone.insert(err.id)
+            }
+        }
+        if !gone.isEmpty { items.removeAll { gone.contains($0.id) } }
     }
 
     /// A message of yours shows first as the app's copy (`local`) or the runner's (`live`), each with
@@ -598,22 +675,25 @@ struct SessionDetail: Sendable, Equatable {
     }
 }
 
-struct Folder: Codable, Identifiable, Hashable, Sendable {
-    var path: String
+/// One account of an engine (a Claude Code login slot, an Antigravity Google account) and its models.
+struct ClaudeEngine: Codable, Identifiable, Hashable, Sendable {
+    var id: String
     var name: String
-    var id: String { path }
+    var models: [ModelInfo]
+    var model: String?
 }
 
 struct Meta: Codable, Sendable {
     var models: [ModelInfo]
     var model: String?
-    var folders: [Folder]
-    /// Claude Code's models ("opus@high") and default, absent on older runner.
-    var claudeModels: [ModelInfo]?
-    var claudeModel: String?
-    /// The main machine's name, whose folders have plain paths (others' are "<machine>:<path>").
+    /// Every Claude Code account the runner serves (one per login slot).
+    var claudeEngines: [ClaudeEngine]?
+    /// Every Antigravity account the runner serves (one per Google login); absent on an older runner,
+    /// where `models` is the only Antigravity account.
+    var agyEngines: [ClaudeEngine]?
+    /// The main machine's name.
     var machine: String?
-    /// Whether "Message While Working" steers by default (false = queue; absent on older runner, defaults true).
+    /// Whether "Message While Working" steers by default (false = queue; defaults true).
     var steering: Bool?
 }
 
@@ -626,11 +706,10 @@ struct SessionList: Codable, Sendable {
     var sections: [String]?
     /// Board id by conversation id, for conversations that are board agents (added by swarmd).
     var agents: [String: String]?
-    /// The app's shared settings (Settings > General and Display) as the runner keeps them; only keys someone set.
-    /// The runner sends them as `appPrefs`; `prefs` holds only the switches, for apps before build 316.
+    /// The app's shared settings (Settings > General and Display) as swarmd keeps them; only keys someone set.
     var prefs: [String: PrefValue]?
 
-    enum CodingKeys: String, CodingKey { case boot, seq, sessions, archived, sections, agents, prefs, appPrefs }
+    enum CodingKeys: String, CodingKey { case boot, seq, sessions, archived, sections, agents, appPrefs }
 
     /// Only the rows are required: an extra the app cannot read is dropped, so one odd field never takes the list down.
     init(from decoder: Decoder) throws {
@@ -642,7 +721,6 @@ struct SessionList: Codable, Sendable {
         sections = try? c.decodeIfPresent([String].self, forKey: .sections)
         agents = try? c.decodeIfPresent([String: String].self, forKey: .agents)
         prefs = (try? c.decodeIfPresent(LossyDict<PrefValue>.self, forKey: .appPrefs))?.items
-            ?? (try? c.decodeIfPresent(LossyDict<PrefValue>.self, forKey: .prefs))?.items
     }
 
     func encode(to encoder: Encoder) throws {
@@ -729,9 +807,8 @@ struct DetailResponse: Decodable, Sendable {
         var items: [Item]
         var artifacts: [ArtifactSummary]?
         var progress: WorkProgress?
+        var liveSummary: LiveSummary?
         var swarmDetail: SwarmDetail?
-        var hasOlder: Bool?
-        var oldestId: String?
     }
 
     init(from decoder: Decoder) throws {
@@ -748,14 +825,15 @@ struct DetailResponse: Decodable, Sendable {
             items: sorted,
             artifacts: extra.artifacts ?? [],
             progress: extra.progress,
-            hasOlder: topHasOlder ?? extra.hasOlder ?? false,
-            oldestId: topOldestId ?? extra.oldestId ?? sorted.first?.id
+            liveSummary: extra.liveSummary,
+            hasOlder: topHasOlder ?? false,
+            oldestId: topOldestId ?? sorted.first?.id
         )
         swarm = extra.swarmDetail
     }
 }
 
-/// One message of the /v1/events stream (supports v1 `swarm` and v2 `swarm_members`/`swarm_board`/`swarm_meta`/`artifacts`).
+/// One message of the /v1/events stream.
 struct ServerEvent: Decodable, Sendable {
     var type: String?
     var seq: Int?
@@ -774,6 +852,7 @@ struct ServerEvent: Decodable, Sendable {
     var append: [Post]?
     var artifacts: [ArtifactSummary]?
     var progress: WorkProgress?
+    var liveSummary: LiveSummary?
     var channels: [SwarmChannel]?
     var frames: [SwarmFrame]?
     var attention: [SwarmAttention]?
@@ -1001,6 +1080,29 @@ struct SessionInfo: Codable, Sendable {
         var groups: [Group]
     }
 
+    /// What the conversation's tokens would have cost on the metered API at the vendors' list
+    /// prices, in USD, priced call by call so a session that changed model adds up right. Both
+    /// engines run on subscriptions (Claude Max, Google AI Ultra), so it is never a bill.
+    /// `estimated` means at least one call ran on a model the runner has no price for.
+    struct Cost: Codable, Sendable {
+        struct Model: Codable, Hashable, Sendable {
+            var name: String
+            var amount: Double
+            var estimated: Bool
+        }
+
+        struct Group: Codable, Hashable, Sendable {
+            var key: String
+            var name: String
+            var amount: Double
+        }
+
+        var total: Double
+        var estimated: Bool
+        var models: [Model]
+        var groups: [Group]
+    }
+
     /// Where the agent's working time went (the time between your messages left out).
     struct Time: Codable, Sendable {
         struct Group: Codable, Hashable, Sendable {
@@ -1027,6 +1129,7 @@ struct SessionInfo: Codable, Sendable {
     var tokens: Tokens?
     var context: Context?
     var time: Time?
+    var cost: Cost?
 }
 
 /// "8.2K", "160K", "5.4M", "85M": a token count in at most three digits.
@@ -1037,6 +1140,16 @@ func compact(_ n: Int) -> String {
     if n < 1000 { return "\(n)" }
     if n < 999_500 { return short(Double(n) / 1000, "K") }
     return short(Double(n) / 1_000_000, "M")
+}
+
+/// "$12", "$1.24", "$0.42", "$0.042", "<$0.001": a sum in dollars in three digits at most, never a
+/// flat "$0.00" for a session that did cost something. `estimated` prices it with a leading tilde.
+func money(_ amount: Double, estimated: Bool = false) -> String {
+    let tilde = estimated ? "~" : ""
+    if amount <= 0 { return "\(tilde)$0" }
+    if amount < 0.001 { return "<$0.001" }
+    let digits = amount >= 10 ? 0 : amount >= 0.1 ? 2 : 3
+    return tilde + "$" + String(format: "%.\(digits)f", amount)
 }
 
 /// "Nov 21, 09:20"

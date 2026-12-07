@@ -3,6 +3,9 @@ import ObjectiveC
 import SwiftUI
 import UIKit
 import WebKit
+#if !targetEnvironment(macCatalyst)
+import CoreMotion
+#endif
 
 /// The app's flight recorder: every telemetry event plus dense probes (keyboard frames, web view
 /// frames, requests, stream events, bridge messages, voice states) kept in memory only, the last
@@ -63,12 +66,6 @@ enum Trace {
         guard let original = class_getInstanceMethod(UIWindow.self, #selector(UIWindow.sendEvent(_:))),
               let traced = class_getInstanceMethod(UIWindow.self, #selector(UIWindow.swarmTracedSendEvent(_:))) else { return }
         method_exchangeImplementations(original, traced)
-        // A shake goes from UIApplication straight to the first responder, and WKWebView keeps it for its own
-        // undo, so it is caught here, before any responder sees it.
-        if let original = class_getInstanceMethod(UIApplication.self, #selector(UIApplication.sendEvent(_:))),
-           let traced = class_getInstanceMethod(UIApplication.self, #selector(UIApplication.swarmShakeSendEvent(_:))) {
-            method_exchangeImplementations(original, traced)
-        }
     }
 
     @MainActor static func input(_ event: UIEvent, in window: UIWindow) {
@@ -94,13 +91,13 @@ enum Trace {
     }
 
     /// System events no single screen owns: the app's life cycle, the keyboard, memory warnings.
-    /// One shake sends a begin and an end event; only the first opens a report.
-    nonisolated(unsafe) static var shaking = false
-
     @MainActor static func start() {
         watchInput()
-        // A shake files a bug report; iOS would otherwise also offer Undo Typing for the field in focus.
+        // A shake files a bug report (`ShakeMonitor`); iOS would otherwise also offer Undo Typing for the field in focus.
         UIApplication.shared.applicationSupportsShakeToEdit = false
+#if !targetEnvironment(macCatalyst)
+        ShakeMonitor.shared.start()
+#endif
         let center = NotificationCenter.default
         let plain: [(Notification.Name, String)] = [
             (UIApplication.didBecomeActiveNotification, "app_active"),
@@ -145,9 +142,15 @@ enum Trace {
 final class BugDraft: Identifiable {
     let id = UUID()
     let t: Double
-    /// Replaced once the pages that came out blank are pasted in (`BugReport.fillBlankPages`).
-    var image: UIImage?
-    var note = ""
+    /// Aspect ratio (w / h) of the captured window so the preview slot keeps a fixed height before the
+    /// off-thread thumbnail arrives (DESIGN.md: nothing moves without a reason).
+    let imageAspect: CGFloat?
+    /// Downsampled preview thumbnail shown in the sheet (never the full 2560px bitmap).
+    var previewImage: UIImage?
+    /// Full-resolution image kept only for upload, updated if `fillBlankPages` pastes web snapshots.
+    @ObservationIgnored var fullImage: UIImage?
+    /// Kept out of `@Observable` tracking: typing in `BugNoteField` never invalidates `BugReportSheet.body`.
+    @ObservationIgnored var note = ""
     var sending = false
     var error: String?
     @ObservationIgnored let app: [[String: Any]]
@@ -157,7 +160,12 @@ final class BugDraft: Identifiable {
 
     init(t: Double, image: UIImage?, app: [[String: Any]], context: [String: Any]) {
         self.t = t
-        self.image = image
+        self.fullImage = image
+        if let s = image?.size, s.width > 0, s.height > 0 {
+            self.imageAspect = s.width / s.height
+        } else {
+            self.imageAspect = nil
+        }
         self.app = app
         self.context = context
     }
@@ -167,7 +175,7 @@ final class BugDraft: Identifiable {
 enum BugReport {
     static let window: Double = 15
 
-    /// Pages that keep a `SwarmTrace` ring (chat pages, Memory and Plugins), by name.
+    /// Pages that keep a `SwarmTrace` ring (chat pages, Wiki and Environment), by name.
     private static let webViews = NSMapTable<WKWebView, NSString>.weakToStrongObjects()
 
     static func watch(_ webView: WKWebView, name: String) {
@@ -230,6 +238,14 @@ enum BugReport {
             context["scale"] = w.screen.scale
         }
         let draft = BugDraft(t: t, image: image, app: Trace.recent(window + 5, until: t), context: context)
+        // Generate the sheet's downsampled preview thumbnail off the main thread immediately.
+        if let image {
+            Task { @MainActor in
+                if let thumb = await makePreview(image), draft.previewImage == nil {
+                    draft.previewImage = thumb
+                }
+            }
+        }
         // The pages' rings are read now too, before the sheet adds its own events.
         let pages = webViews.keyEnumerator().allObjects.compactMap { $0 as? WKWebView }
         draft.webReady = Task { @MainActor in
@@ -247,11 +263,26 @@ enum BugReport {
             }
             draft.web = out
             if let image, let window = keyWindow() {
-                draft.image = await fillBlankPages(image, window: window, pages: pages.filter { $0.window === window && !$0.isHidden && $0.alpha > 0 })
+                let filled = await fillBlankPages(image, window: window, pages: pages.filter { $0.window === window && !$0.isHidden && $0.alpha > 0 })
+                draft.fullImage = filled
+                if filled !== image || draft.previewImage == nil {
+                    draft.previewImage = await makePreview(filled) ?? filled
+                }
             }
         }
         Trace.log("bug_report_open", ["screenshot_ms": shotMs])
         model.bugDraft = draft
+    }
+
+    /// Downsamples the captured window image off the main thread for display in the 300 pt preview box.
+    private static func makePreview(_ image: UIImage) async -> UIImage? {
+        let size = image.size
+        guard size.width > 0, size.height > 0 else { return image }
+        let maxW: CGFloat = 1040, maxH: CGFloat = 600
+        let factor = min(1, min(maxW / (size.width * image.scale), maxH / (size.height * image.scale)))
+        let target = CGSize(width: max(1, (size.width * image.scale * factor).rounded()),
+                            height: max(1, (size.height * image.scale * factor).rounded()))
+        return await image.byPreparingThumbnail(ofSize: target)
     }
 
     /// The window as it shows. (The window server's picture of it, `MotionProbe.windowImage`, came back as an empty
@@ -267,30 +298,39 @@ enum BugReport {
     }
 
     /// `drawHierarchy` can leave a web view's content out (black on the iPad, blank on the Mac). Where a page's area of
-    /// the picture is one flat color, the page's own snapshot is pasted in.
+    /// the picture is one flat color, the page's own snapshot is pasted in. Pixel inspection and compositing run off
+    /// the main thread so they never stall typing while the sheet opens.
     private static func fillBlankPages(_ image: UIImage, window: UIWindow, pages: [WKWebView]) async -> UIImage {
-        var pastes: [(CGRect, UIImage)] = []
-        for page in pages {
+        let candidates: [(WKWebView, CGRect)] = pages.compactMap { page in
             let rect = page.convert(page.bounds, to: window).intersection(window.bounds)
-            guard rect.width > 20, rect.height > 20, isFlat(image, rect) else { continue }
+            return (rect.width > 20 && rect.height > 20) ? (page, rect) : nil
+        }
+        guard !candidates.isEmpty, let cg = image.cgImage else { return image }
+        let scale = image.scale
+        let rects = candidates.map(\.1)
+        let flatFlags = await Task.detached(priority: .userInitiated) {
+            rects.map { isFlat(cg, scale: scale, rect: $0) }
+        }.value
+        var pastes: [(CGRect, UIImage)] = []
+        for ((page, rect), flat) in zip(candidates, flatFlags) where flat {
             let config = WKSnapshotConfiguration()
             config.afterScreenUpdates = false
             if let shot = try? await page.takeSnapshot(configuration: config) { pastes.append((rect, shot)) }
         }
         Trace.log("bug_report_pasted", ["pages": pastes.count])
         guard !pastes.isEmpty else { return image }
-        let format = UIGraphicsImageRendererFormat()
-        format.scale = image.scale
-        return UIGraphicsImageRenderer(size: image.size, format: format).image { _ in
-            image.draw(at: .zero)
-            for (rect, shot) in pastes { shot.draw(in: rect) }
-        }
+        return await Task.detached(priority: .userInitiated) {
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = image.scale
+            return UIGraphicsImageRenderer(size: image.size, format: format).image { _ in
+                image.draw(at: .zero)
+                for (rect, shot) in pastes { shot.draw(in: rect) }
+            }
+        }.value
     }
 
-    /// Whether `rect` (in points) of the image is a single color: drawn down to 12x12 pixels, every channel within 4.
-    private static func isFlat(_ image: UIImage, _ rect: CGRect) -> Bool {
-        guard let cg = image.cgImage else { return false }
-        let s = image.scale
+    /// Whether `rect` (in points) of `cg` is a single color: drawn down to 12x12 pixels, every channel within 4.
+    nonisolated private static func isFlat(_ cg: CGImage, scale s: CGFloat, rect: CGRect) -> Bool {
         let crop = CGRect(x: rect.minX * s, y: rect.minY * s, width: rect.width * s, height: rect.height * s).integral
         guard let part = cg.cropping(to: crop) else { return false }
         let n = 12
@@ -322,7 +362,7 @@ enum BugReport {
             "system": UIDevice.current.systemVersion, "context": draft.context, "app": draft.app, "web": draft.web,
         ]
         do {
-            if let image = draft.image {
+            if let image = draft.fullImage {
                 let jpeg = await Task.detached(priority: .userInitiated) { image.jpegData(compressionQuality: 0.7) }.value
                 if let jpeg { body["screenshot"] = jpeg.base64EncodedString() }
             }
@@ -361,48 +401,216 @@ extension UIResponder {
 // MARK: Shake
 
 extension Notification.Name {
-    static let deviceShaken = Notification.Name("agentix.deviceShaken")
+    static let deviceShaken = Notification.Name("com.agentix.app.deviceShaken")
 }
 
-extension UIApplication {
-    /// A shake opens a bug report on iPhone and iPad (`RootView`).
-    @objc dynamic func swarmShakeSendEvent(_ event: UIEvent) {
-        if event.type == .motion, event.subtype == .motionShake, !Trace.shaking {
-            Trace.shaking = true
-            Trace.log("shake", [:])
-            NotificationCenter.default.post(name: .deviceShaken, object: nil)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { Trace.shaking = false }
+#if !targetEnvironment(macCatalyst)
+/// A deliberate shake opens a bug report on iPhone and iPad (`RootView`; the Mac has ⇧⌘B and the Help menu).
+/// UIKit's `.motionShake` fired on a phone slipped into a pocket (app-bugs#179), so this reads the
+/// accelerometer at 30 Hz, only while the app is in front and no report sheet is open, and lets
+/// `ShakeDetector` decide. The proximity sensor is left alone: turning it on blanks the screen whenever
+/// something passes over the earpiece.
+@MainActor
+final class ShakeMonitor {
+    static let shared = ShakeMonitor()
+    private let motion = CMMotionManager()
+    private var detector = ShakeDetector()
+    private var foreground = false
+    private var listening = false
+    /// The report sheet is open (`RootView`). When it closes the detector settles again before it listens.
+    var paused = false { didSet { if paused != oldValue { update() } } }
+
+    func start() {
+        guard motion.isDeviceMotionAvailable else { return }
+        motion.deviceMotionUpdateInterval = 1.0 / 30
+        let center = NotificationCenter.default
+        center.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { _ in
+            MainActor.assumeIsolated { ShakeMonitor.shared.setForeground(true) }
         }
-        swarmShakeSendEvent(event)
+        center.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { _ in
+            MainActor.assumeIsolated { ShakeMonitor.shared.setForeground(false) }
+        }
+        setForeground(UIApplication.shared.applicationState == .active)
+    }
+
+    private func setForeground(_ on: Bool) {
+        foreground = on
+        update()
+    }
+
+    private func update() {
+        let listen = foreground && !paused && motion.isDeviceMotionAvailable
+        guard listen != listening else { return }
+        listening = listen
+        if listen {
+            detector.arm(at: ProcessInfo.processInfo.systemUptime)
+            motion.startDeviceMotionUpdates(to: .main) { data, _ in
+                guard let data else { return }
+                let a = data.userAcceleration, t = data.timestamp
+                MainActor.assumeIsolated { ShakeMonitor.shared.sample(t: t, x: a.x, y: a.y, z: a.z) }
+            }
+        } else {
+            motion.stopDeviceMotionUpdates()
+            detector.disarm()
+        }
+    }
+
+    private func sample(t: Double, x: Double, y: Double, z: Double) {
+        guard listening, detector.add(t: t, x: x, y: y, z: z) else { return }
+        Trace.log("shake", [:])
+        NotificationCenter.default.post(name: .deviceShaken, object: nil)
+    }
+}
+#endif
+
+// MARK: Sheet
+
+/// Native `UITextView` for the bug report note: keeps typing and Chinese IME completely inside UIKit
+/// instead of SwiftUI `Form`'s self-sizing `TextField(..., axis: .vertical)` cell, which caused 300–440 ms
+/// main-thread hangs on Mac Catalyst while typing (app-bugs#28, 2026-12-03).
+private final class BugNoteTextView: UITextView {
+    var onSubmit: (() -> Void)?
+    let placeholderLabel: UILabel = {
+        let l = UILabel()
+        l.text = "What happened"
+        l.textColor = .placeholderText
+        l.isUserInteractionEnabled = false
+        l.translatesAutoresizingMaskIntoConstraints = false
+        return l
+    }()
+    private var didAutoFocus = false
+
+    override init(frame: CGRect, textContainer: NSTextContainer?) {
+        super.init(frame: frame, textContainer: textContainer)
+        backgroundColor = .clear
+        font = .systemFont(ofSize: ui(17))
+        textColor = .label
+        textContainerInset = UIEdgeInsets(top: 2, left: 0, bottom: 2, right: 0)
+        self.textContainer.lineFragmentPadding = 0
+        isScrollEnabled = true
+        alwaysBounceVertical = false
+        keyboardDismissMode = .interactive
+        placeholderLabel.font = font
+        addSubview(placeholderLabel)
+        NSLayoutConstraint.activate([
+            placeholderLabel.topAnchor.constraint(equalTo: topAnchor, constant: 2),
+            placeholderLabel.leadingAnchor.constraint(equalTo: leadingAnchor),
+            placeholderLabel.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor),
+        ])
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+#if targetEnvironment(macCatalyst)
+        // The cursor waits in the field where typing needs no on-screen keyboard (DESIGN.md).
+        if window != nil, !didAutoFocus {
+            didAutoFocus = true
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.window != nil, !self.isFirstResponder else { return }
+                self.becomeFirstResponder()
+            }
+        }
+#endif
+    }
+
+    override var keyCommands: [UIKeyCommand]? {
+        let cmd = UIKeyCommand(input: "\r", modifierFlags: .command, action: #selector(handleCmdReturn))
+        cmd.wantsPriorityOverSystemBehavior = true
+        return (super.keyCommands ?? []) + [cmd]
+    }
+
+    @objc private func handleCmdReturn() {
+        onSubmit?()
+    }
+
+    func updatePlaceholder() {
+        placeholderLabel.isHidden = !text.isEmpty || markedTextRange != nil
     }
 }
 
-// MARK: Sheet
+private struct BugNoteField: UIViewRepresentable {
+    let draft: BugDraft
+    /// Incremented only when voice dictation appends text, so keyboard typing never triggers `updateUIView`.
+    let syncVersion: Int
+    let onSubmit: () -> Void
+
+    final class Coordinator: NSObject, UITextViewDelegate {
+        let draft: BugDraft
+        var lastSyncVersion: Int
+        init(draft: BugDraft, syncVersion: Int) {
+            self.draft = draft
+            self.lastSyncVersion = syncVersion
+        }
+        func textViewDidChange(_ textView: UITextView) {
+            draft.note = textView.text ?? ""
+            (textView as? BugNoteTextView)?.updatePlaceholder()
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(draft: draft, syncVersion: syncVersion) }
+
+    func makeUIView(context: Context) -> BugNoteTextView {
+        let tv = BugNoteTextView()
+        tv.delegate = context.coordinator
+        tv.text = draft.note
+        tv.onSubmit = onSubmit
+        tv.updatePlaceholder()
+        tv.accessibilityLabel = "What happened"
+        return tv
+    }
+
+    func updateUIView(_ uiView: BugNoteTextView, context: Context) {
+        uiView.onSubmit = onSubmit
+        if context.coordinator.lastSyncVersion != syncVersion {
+            context.coordinator.lastSyncVersion = syncVersion
+            uiView.text = draft.note
+            let end = (draft.note as NSString).length
+            uiView.selectedRange = NSRange(location: end, length: 0)
+            uiView.updatePlaceholder()
+        }
+    }
+}
+
+private struct BugReportPreview: View {
+    let image: UIImage?
+    let aspect: CGFloat
+
+    var body: some View {
+        ZStack {
+            Color.clear.aspectRatio(aspect, contentMode: .fit)
+            if let image {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFit()
+            }
+        }
+        .frame(maxHeight: 300)
+        .clipShape(.rect(cornerRadius: Corner.tile))
+        .overlay(RoundedRectangle(cornerRadius: Corner.tile).stroke(Color(.separator), lineWidth: 0.5))
+        .frame(maxWidth: .infinity)
+        .accessibilityLabel("Screenshot")
+    }
+}
 
 struct BugReportSheet: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     @Bindable var draft: BugDraft
-    @FocusState private var noteFocused: Bool
 
     var body: some View {
         NavigationStack {
             Form {
-                if let image = draft.image {
+                if let aspect = draft.imageAspect {
                     Section {
-                        Image(uiImage: image)
-                            .resizable()
-                            .scaledToFit()
-                            .frame(maxWidth: .infinity, maxHeight: 300)
-                            .clipShape(.rect(cornerRadius: Corner.tile))
-                            .overlay(RoundedRectangle(cornerRadius: Corner.tile).stroke(Color(.separator), lineWidth: 0.5))
-                            .accessibilityLabel("Screenshot")
+                        BugReportPreview(image: draft.previewImage, aspect: aspect)
                     }
                 }
                 Section {
-                    TextField("What happened", text: $draft.note, axis: .vertical)
-                        .lineLimit(2...8)
-                        .focused($noteFocused)
+                    BugNoteField(draft: draft, syncVersion: 0, onSubmit: submit)
+                        .frame(height: 112)
                 }
                 if let error = draft.error {
                     Section { Text(error).font(.footnote).foregroundStyle(.red) }
@@ -428,7 +636,6 @@ struct BugReportSheet: View {
         .presentationDetents([.large])
 #if targetEnvironment(macCatalyst)
         .frame(minWidth: 520, minHeight: 560)
-        .onAppear { noteFocused = true }
 #endif
         .onDisappear {
             model.bugDraft = nil
@@ -436,6 +643,7 @@ struct BugReportSheet: View {
     }
 
     private func submit() {
+        guard !draft.sending else { return }
         Task {
             if await BugReport.send(draft, model: model) { close() }
         }
@@ -444,5 +652,17 @@ struct BugReportSheet: View {
     private func close() {
         model.bugDraft = nil
         dismiss()
+    }
+}
+
+/// Hosts `BugReportSheet` in its own view so SSE updates in `RootView` never re-diff the presented sheet.
+struct BugReportSheetHost: ViewModifier {
+    @Environment(AppModel.self) private var model
+
+    func body(content: Content) -> some View {
+        @Bindable var model = model
+        content.sheet(item: $model.bugDraft) { draft in
+            BugReportSheet(draft: draft).environment(model)
+        }
     }
 }

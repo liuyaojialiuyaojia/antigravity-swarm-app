@@ -1,8 +1,8 @@
 import SwiftUI
 import WebKit
 
-// The Instructions and Plugins pages: a native header (title, toolbar buttons) over a
-// web page (`Web/pages.html`) that draws everything else. The page reads the runner through `api`
+// The Wiki, Environment and Channels pages: a native header (title, segmented control, toolbar buttons,
+// the channel menu) over a web page (`Web/pages.html`, `Web/channels.html`) that draws everything else. The page reads the runner through `api`
 // messages this host answers with the app's own API client.
 
 @Observable @MainActor
@@ -11,14 +11,25 @@ final class PageWebHost {
     /// The title of the detail the page pushed (narrow windows), nil on the list.
     var detailTitle: String?
     @ObservationIgnored var api: (() -> API)?
+    @ObservationIgnored var onTab: ((String) -> Void)?
+    /// A message of the page's own (Channels: `channels`, `open`).
+    @ObservationIgnored var onMessage: (([String: Any]) -> Void)?
+    /// Agents' names and marks for a page that draws them (`AppModel.agentRef`; a page never makes a mark).
+    @ObservationIgnored var onLooks: (([String]) async -> [String: Any])?
+    /// More of the page's launch options (Channels: the channel it opens on).
+    @ObservationIgnored var launchExtra: [String: String] = [:]
+    /// How far the native toolbar reaches over the page, for a page that runs up under it.
+    @ObservationIgnored private var top: CGFloat = 0
     @ObservationIgnored private var ready = false
     @ObservationIgnored private var queue: [String] = []
     @ObservationIgnored private let page: String
+    @ObservationIgnored private var tab: String
     @ObservationIgnored private var theme = "light"
     @ObservationIgnored private let handler = PageMessageProxy()
 
-    init(page: String) {
+    init(page: String, tab: String = "tools", file: String = "pages.html") {
         self.page = page
+        self.tab = tab
         let config = WKWebViewConfiguration()
         config.userContentController.add(handler, name: "page")
         webView = WKWebView(frame: .zero, configuration: config)
@@ -28,13 +39,14 @@ final class PageWebHost {
         webView.scrollView.backgroundColor = .clear
         webView.scrollView.isScrollEnabled = false
         webView.scrollView.contentInsetAdjustmentBehavior = .never
+        // Hidden until the page has painted, then it fades in (DESIGN.md "Page transitions").
         webView.alpha = 0
 #if DEBUG
         webView.isInspectable = true
 #endif
         handler.host = self
         if let dir = Bundle.main.url(forResource: "Web", withExtension: nil) {
-            webView.loadFileURL(dir.appendingPathComponent("pages.html"), allowingReadAccessTo: dir)
+            webView.loadFileURL(dir.appendingPathComponent(file), allowingReadAccessTo: dir)
         }
     }
 
@@ -44,7 +56,54 @@ final class PageWebHost {
         run("Page.setTheme(\(Self.literal(value)))")
     }
 
+    func setTab(_ value: String) {
+        guard value != tab else { return }
+        tab = value
+        run("Page.setTab(\(Self.literal(value)))")
+    }
+
     func command(_ name: String) { run("Page.command(\(Self.literal(name)))") }
+
+    func select(_ name: String) { run("Page.select(\(Self.literal(name)))") }
+
+    func setTop(_ value: CGFloat) {
+        guard value != top else { return }
+        top = value
+        run("Page.setTop(\(Double(value)))")
+    }
+
+#if targetEnvironment(macCatalyst)
+    /// The trackpad's pinch, which Catalyst keeps from the page: passed on as `Page.pinch(phase, scale,
+    /// x, y)` (the Channels graph zooms with it, the user 2026-12-03).
+    func passPinch() {
+        let pinch = UIPinchGestureRecognizer(target: pinchTarget, action: #selector(PinchTarget.pinched(_:)))
+        pinch.delegate = pinchTarget
+        pinchTarget.host = self
+        webView.addGestureRecognizer(pinch)
+    }
+    @ObservationIgnored private let pinchTarget = PinchTarget()
+
+    fileprivate func pinched(_ g: UIPinchGestureRecognizer) {
+        let phase: String
+        switch g.state {
+        case .began: phase = "began"
+        case .changed: phase = "changed"
+        default: phase = "ended"
+        }
+        let at = g.location(in: webView)
+        run("Page.pinch(\(Self.literal(phase)), \(Double(g.scale)), \(Double(at.x)), \(Double(at.y)))")
+    }
+#endif
+
+    func tearDown() {
+        api = nil
+        onTab = nil
+        onMessage = nil
+        onLooks = nil
+        handler.host = nil
+        webView.configuration.userContentController.removeScriptMessageHandler(forName: "page")
+        webView.stopLoading()
+    }
 
     private func run(_ js: String) {
         guard ready else { queue.append(js); return }
@@ -61,9 +120,11 @@ final class PageWebHost {
         case "ready":
             let d = UserDefaults.standard
             var launch: [String: String] = [:]
-            if let v = d.string(forKey: "instructionsOpen") { launch["open"] = v }
+            if let v = d.string(forKey: "memoryFile") { launch["file"] = v }
+            if let v = d.string(forKey: "memoryDays") { launch["days"] = v }
             if let v = d.string(forKey: "plugin") { launch["plugin"] = v }
-            let opts: [String: Any] = ["page": page, "theme": theme, "platform": isMac ? "mac" : "ios", "launch": launch]
+            launch.merge(launchExtra) { _, new in new }
+            let opts: [String: Any] = ["page": page, "tab": tab, "theme": theme, "platform": isMac ? "mac" : "ios", "launch": launch, "top": Double(top)]
             let json = (try? JSONSerialization.data(withJSONObject: opts)).map { String(decoding: $0, as: UTF8.self) } ?? "{}"
             ready = true
             webView.evaluateJavaScript("Page.init(\(json))")
@@ -81,10 +142,20 @@ final class PageWebHost {
             request(id: id, method: body["method"] as? String ?? "GET", path: path, body: body["body"] as? [String: Any])
         case "detail":
             detailTitle = body["title"] as? String
+        case "tab":
+            if let t = body["tab"] as? String { tab = t; onTab?(t) }
         case "copy":
             if let t = body["text"] as? String { UIPasteboard.general.string = t }
+        case "looks":
+            guard let id = body["id"] as? Int else { return }
+            let ids = body["ids"] as? [String] ?? []
+            Task {
+                let answer = await onLooks?(ids) ?? [:]
+                let text = (try? JSONSerialization.data(withJSONObject: answer)).map { String(decoding: $0, as: UTF8.self) } ?? "{}"
+                reply(id, 200, text)
+            }
         default:
-            break
+            onMessage?(body)
         }
     }
 
@@ -96,6 +167,8 @@ final class PageWebHost {
                 switch method {
                 case "DELETE":
                     text = String(decoding: try await api.delete(path), as: UTF8.self)
+                case "PUT":
+                    text = String(decoding: try await api.put(path, body ?? [:]), as: UTF8.self)
                 case "POST":
                     let data = try await api.post(path, body ?? [:], timeout: path.hasSuffix("/check") ? 120 : 60)
                     text = String(decoding: data, as: UTF8.self)
@@ -129,6 +202,14 @@ final class PageWebHost {
 }
 
 /// Holds the host weakly: the content controller keeps its message handlers alive.
+#if targetEnvironment(macCatalyst)
+private final class PinchTarget: NSObject, UIGestureRecognizerDelegate {
+    weak var host: PageWebHost?
+    @objc func pinched(_ g: UIPinchGestureRecognizer) { MainActor.assumeIsolated { host?.pinched(g) } }
+    func gestureRecognizer(_ g: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool { true }
+}
+#endif
+
 private final class PageMessageProxy: NSObject, WKScriptMessageHandler {
     weak var host: PageWebHost?
 
@@ -149,6 +230,12 @@ struct PageWebView: UIViewRepresentable {
 extension Color {
     static let pageList = Color(uiColor: UIColor { $0.userInterfaceStyle == .dark ? UIColor(white: 0.118, alpha: 1) : .white })
     static let pageGroup = Color(uiColor: UIColor { $0.userInterfaceStyle == .dark ? .black : UIColor(red: 0.949, green: 0.949, blue: 0.969, alpha: 1) })
+    /// The Environment page's canvas under its tiles and lists (`--t-canvas` in pages.css).
+    static let toolsCanvas = Color(uiColor: UIColor {
+        let dark = $0.userInterfaceStyle == .dark
+        if isMac { return dark ? UIColor(red: 0.118, green: 0.118, blue: 0.118, alpha: 1) : UIColor(red: 0.961, green: 0.961, blue: 0.969, alpha: 1) }
+        return dark ? .black : UIColor(red: 0.949, green: 0.949, blue: 0.969, alpha: 1)
+    })
 }
 
 /// A page's title, and on iPhone the button that brings out the chat list, or Back from a detail.
@@ -171,7 +258,7 @@ struct PageChrome: ViewModifier {
                     }
                 } else if nav.hasDrawer {
                     ToolbarItem(placement: .topBarLeading) {
-                        Button { nav.toggle() } label: { RoundIcon(symbol: RoundIcon.chats) }
+                        Button { nav.toggle() } label: { RoundIcon(glyph: .chats) }
                             .buttonBorderShape(.circle)
                             .accessibilityLabel("Chats")
                     }
@@ -180,58 +267,264 @@ struct PageChrome: ViewModifier {
     }
 }
 
-/// Instructions: the global instructions every chat and worker gets (AGENTS.md) and agy's rule files.
+/// Instructions: the global instruction files (Agentix ~/AGENTS.md, Gemini ~/.gemini/AGENTS.md,
+/// Claude ~/.claude/CLAUDE.md).
 struct InstructionsView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.horizontalSizeClass) private var sizeClass
-    @State private var host = PageWebHost(page: "instructions")
+    @State private var host: PageWebHost?
 
     var body: some View {
-        let pushed = host.detailTitle != nil
-        PageWebView(host: host)
-            .background(sizeClass == .compact ? Color.pageGroup : Color.pageList)
-            .modifier(PageChrome(title: host.detailTitle ?? "Instructions", back: pushed ? { host.command("back") } : nil))
-            .toolbar {
-                if !pushed {
-                    ToolbarItemGroup(placement: .primaryAction) {
-                        Button("New Rule", systemImage: "plus") { host.command("new") }
-                    }
-                }
+        let compact = sizeClass == .compact
+        let pushed = host?.detailTitle != nil
+        Group {
+            if let host {
+                PageWebView(host: host)
+            } else {
+                Color.clear
             }
+        }
+            .background(compact ? Color.pageGroup : Color.pageList)
+            .modifier(PageChrome(title: host?.detailTitle ?? "Instructions", back: pushed ? { host?.command("back") } : nil))
             .onAppear {
-                host.api = { [model] in model.api }
-                host.setTheme(colorScheme == .dark ? "dark" : "light")
+                let h = host ?? PageWebHost(page: "instructions", tab: "")
+                host = h
+                h.api = { [model] in model.api }
+                h.setTheme(colorScheme == .dark ? "dark" : "light")
             }
-            .onChange(of: colorScheme) { _, c in host.setTheme(c == .dark ? "dark" : "light") }
+            .onDisappear {
+                host?.tearDown()
+                host = nil
+            }
+            .onChange(of: colorScheme) { _, c in host?.setTheme(c == .dark ? "dark" : "light") }
     }
 }
 
-/// Plugins: every installed plugin with a live check, its tools' calls, latency and returned tokens,
-/// and what it contains.
-struct PluginsView: View {
+/// Environment: what the agents' runtime container holds (cloud-move, 2026-12-03; the user picked A, the
+/// segmented sections). Plugins are the agy plugins with live checks and their tools' calls; Repositories
+/// and Settings edit swarmd's `environment` config file, with each repository's clone as the container
+/// last reported it.
+struct EnvironmentView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.horizontalSizeClass) private var sizeClass
-    @State private var host = PageWebHost(page: "plugins")
+    @AppStorage("environmentTab") private var tab = "plugins"
+    @State private var host: PageWebHost?
+
+    private var sections: some View {
+        Picker("Section", selection: $tab) {
+            Text("Plugins").tag("plugins")
+            Text("Repositories").tag("repos")
+            Text("Settings").tag("settings")
+        }
+        .pickerStyle(.segmented)
+    }
+
+#if targetEnvironment(macCatalyst)
+    /// Mac Catalyst drops `.principal` toolbar items inside `NavigationSplitView`'s detail column,
+    /// so place the segmented control centred in the titlebar row (like `ChatHeader`) and route
+    /// clicks in the titlebar band through `MacTitlebarHitRouter`.
+    private var macHeader: some View {
+        sections
+            .fixedSize()
+            .macTitlebarInteractive()
+            .frame(height: ChatHeader.height)
+            .padding(.horizontal, ChatHeader.sideInset)
+            .padding(.top, -ChatHeader.lift)
+            .frame(maxWidth: .infinity)
+    }
+#endif
 
     var body: some View {
-        let pushed = host.detailTitle != nil
-        PageWebView(host: host)
-            .background(sizeClass == .compact ? Color.pageGroup : Color.pageList)
-            .modifier(PageChrome(title: host.detailTitle ?? "Plugins", back: pushed ? { host.command("back") } : nil))
+        let pushed = host?.detailTitle != nil
+        // The phone keeps its title and puts the sections under it, as Settings-style pages do; wider
+        // windows carry them in the title bar.
+        let compact = sizeClass == .compact
+        Group {
+            if let host {
+                // The tiles and lists scroll on under the home indicator, as a native list does.
+                PageWebView(host: host).ignoresSafeArea(.container, edges: .bottom)
+            } else {
+                Color.clear
+            }
+        }
+            .safeAreaInset(edge: .top, spacing: 0) {
+                if compact && !pushed {
+                    sections.padding(.horizontal, 16).padding(.bottom, 10)
+                }
+            }
+#if targetEnvironment(macCatalyst)
+            .overlay(alignment: .top) {
+                if !compact && !pushed {
+                    macHeader
+                }
+            }
+#endif
+            .background(Color.toolsCanvas)
+            .modifier(PageChrome(title: host?.detailTitle ?? "Environment", back: pushed ? { host?.command("back") } : nil))
+#if targetEnvironment(macCatalyst)
+            .toolbar(removing: (!compact && !pushed) ? .title : nil)
+#endif
             .toolbar {
                 if !pushed {
+#if !targetEnvironment(macCatalyst)
+                    if !compact {
+                        ToolbarItem(placement: .principal) { sections.fixedSize() }
+                    }
+#endif
                     ToolbarItemGroup(placement: .primaryAction) {
-                        Button("Search Plugins", systemImage: "magnifyingglass") { host.command("search") }
-                        Button("Run All Checks", systemImage: "arrow.clockwise") { host.command("checkAll") }
+                        if tab == "plugins" {
+                            Button("Search Plugins", systemImage: "magnifyingglass") { host?.command("search") }
+                            Button("Run All Checks", systemImage: "arrow.clockwise") { host?.command("checkAll") }
+                        } else if tab == "repos" {
+                            Button("Add Repository", systemImage: "plus") { host?.command("new") }
+                        }
                     }
                 }
             }
             .onAppear {
-                host.api = { [model] in model.api }
-                host.setTheme(colorScheme == .dark ? "dark" : "light")
+                if let v = UserDefaults.standard.string(forKey: "envTab") { tab = v }
+                let h = host ?? PageWebHost(page: "plugins", tab: tab)
+                host = h
+                h.api = { [model] in model.api }
+                h.setTheme(colorScheme == .dark ? "dark" : "light")
             }
-            .onChange(of: colorScheme) { _, c in host.setTheme(c == .dark ? "dark" : "light") }
+            .onDisappear {
+                host?.tearDown()
+                host = nil
+            }
+            .onChange(of: tab) { _, t in host?.setTab(t) }
+            .onChange(of: colorScheme) { _, c in host?.setTheme(c == .dark ? "dark" : "light") }
+    }
+}
+
+/// A channel as the Channels page lists it for the menu.
+struct ChannelRow: Hashable {
+    var name: String
+    var posts: Int
+    var last: Date
+}
+
+/// Channels: every agent as one force-directed graph and the picked channel's posts as a timeline
+/// (`Web/channels.html`). The channel is picked from a native menu, All Channels ("") first; wide
+/// windows run the page up under the toolbar, so its graph card reaches the top (DESIGN.md "Dividers").
+/// Mac Catalyst drops toolbar items here, so on the Mac the menu is the header capsule laid over the
+/// titlebar, as a chat's header is (build 386 had no way to change the channel on the Mac).
+struct ChannelsView: View {
+    @Environment(AppModel.self) private var model
+    @Environment(Nav.self) private var nav
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.horizontalSizeClass) private var sizeClass
+    @AppStorage("channel") private var channel = ""
+    @State private var host: PageWebHost?
+    @State private var channels: [ChannelRow] = []
+
+
+    private var title: String { channel.isEmpty ? "All Channels" : "# " + channel }
+
+    @ViewBuilder private var menuItems: some View {
+        Picker("Channel", selection: pick) {
+            Text("All Channels").tag("")
+        }
+        .pickerStyle(.inline)
+        // The page's list: the channels with posts in the days it shows, the busiest first.
+        Picker("Channel", selection: pick) {
+            ForEach(channels, id: \.name) { Text("# " + $0.name).tag($0.name) }
+        }
+        .pickerStyle(.inline)
+    }
+
+    private var menu: some View {
+        Menu {
+            menuItems
+        } label: {
+            HStack(spacing: 4) {
+                Text(title).font(.headline).lineLimit(1)
+                Image(systemName: "chevron.down").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+            }
+        }
+        .accessibilityLabel("Channel")
+    }
+
+    private var pick: Binding<String> {
+        Binding(get: { channel }, set: { name in
+            channel = name
+            host?.select(name)
+        })
+    }
+
+    var body: some View {
+        let wide = sizeClass != .compact
+        GeometryReader { geo in
+            Group {
+                if let host {
+                    PageWebView(host: host)
+                } else {
+                    Color.clear
+                }
+            }
+            .background(Color.paper)
+            .ignoresSafeArea(.container, edges: wide ? .top : [])
+            .onChange(of: host != nil, initial: true) { _, _ in host?.setTop(wide ? geo.safeAreaInsets.top : 0) }
+            .onChange(of: geo.safeAreaInsets.top) { _, t in host?.setTop(wide ? t : 0) }
+            .onChange(of: wide) { _, w in host?.setTop(w ? geo.safeAreaInsets.top : 0) }
+        }
+        .background(Color.paper)
+        .modifier(PageChrome(title: "Channels"))
+        .toolbarBackgroundVisibility(.hidden, for: .navigationBar)
+        .toolbar {
+            // Wide windows pick the channel from the page's own list (top left); the iPhone has no
+            // room for it and picks from this menu. Mac Catalyst drops `.principal` items.
+#if !targetEnvironment(macCatalyst)
+            if !wide { ToolbarItem(placement: .principal) { menu } }
+#endif
+        }
+        .onAppear {
+            let h = host ?? PageWebHost(page: "channels", file: "channels.html")
+            // No band under the toolbar: the card runs up under it (DESIGN.md "Dividers").
+            h.webView.scrollView.topEdgeEffect.isHidden = true
+#if targetEnvironment(macCatalyst)
+            h.passPinch()
+#endif
+            host = h
+            h.api = { [model] in model.api }
+            if !channel.isEmpty { h.launchExtra = ["channel": channel] }
+            h.onLooks = { [model] ids in
+                await Mentions.refresh(model)
+                var out: [String: Any] = [:]
+                for id in ids {
+                    let ref = model.agentRef(id)
+                    var row: [String: Any] = ["name": ref.name, "shape": ref.look.shape, "face": ref.look.face,
+                                              "color": ref.look.hex, "known": ref.known]
+                    if ref.look.hollow { row["hollow"] = true }
+                    if let c = ref.conversation { row["conversation"] = c }
+                    out[id] = row
+                }
+                return out
+            }
+            h.onMessage = { [nav] body in
+                switch body["op"] as? String {
+                case "channels":
+                    let list = (body["list"] as? [[String: Any]] ?? []).compactMap { c -> ChannelRow? in
+                        guard let name = c["name"] as? String else { return nil }
+                        let last = (c["last"] as? Double).map { Date(timeIntervalSince1970: $0 / 1000) } ?? .distantPast
+                        return ChannelRow(name: name, posts: c["posts"] as? Int ?? 0, last: last)
+                    }
+                    if list != channels { channels = list }
+                    if let s = body["selected"] as? String, s != channel { channel = s }
+                case "open":
+                    if let c = body["conversation"] as? String { nav.open(c) }
+                default:
+                    break
+                }
+            }
+            h.setTheme(colorScheme == .dark ? "dark" : "light")
+        }
+        .onDisappear {
+            host?.tearDown()
+            host = nil
+        }
+        .onChange(of: colorScheme) { _, c in host?.setTheme(c == .dark ? "dark" : "light") }
     }
 }

@@ -144,7 +144,7 @@
     const k = kit();
     const H = box.clientHeight;
     const c = state.coordinator || {};
-    const look = (m) => ({ color: m.color, shape: m.shape, face: m.face, state: m.state, conv: m.conversation, label: m.label });
+    const look = (m) => ({ color: m.color, shape: m.shape, face: m.face, state: m.state, conv: m.conversation, conversation: m.conversation, id: m.id, label: m.label });
     const byName = new Map();
     for (const m of state.swarm.members || []) {
       if (m.name && m.name !== "coordinator" && m.kind !== "subagent" && !["stopped", "killed"].includes(m.state) && !byName.has(m.name)) byName.set(m.name, m);
@@ -201,7 +201,7 @@
     names.forEach((name, i) => {
       const x = x0 + i * PITCH;
       if (name === "coordinator") {
-        nodes.set(name, { name, x, y: 0, color: c.color, shape: c.shape, face: c.face, state: c.state, conv: c.conversation, label: "Coordinator" });
+        nodes.set(name, { name, x, y: 0, color: c.color, shape: c.shape, face: c.face, state: c.state, conv: c.conversation, conversation: c.conversation, label: "Coordinator" });
       } else {
         nodes.set(name, Object.assign({ name, x, y: 0 }, look(byName.get(name))));
       }
@@ -230,7 +230,7 @@
           `${window.Bloub.svg({ shape: nd.shape, face: nd.face, color: nd.color, hollow: true }, CLONE)}</span>`;
       }
       html += `<div class="bg-node" style="left:${nd.x.toFixed(1)}px" role="button" aria-label="${k.esc(nd.label || nd.name)}" data-board-member="${k.esc(nd.name)}">` +
-        `${window.Bloub.svg(nd, ICON)}${cl}</div>`;
+        `${window.Bloub.svg(nd, ICON, { tier: "page" })}${cl}</div>`;
     }
     box.querySelector(".bg-nodes").innerHTML = html;
     // Where each mark's body ends above and below its middle, so every line stops the same short

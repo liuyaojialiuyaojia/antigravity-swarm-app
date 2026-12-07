@@ -140,6 +140,13 @@
   document.addEventListener("focusin", (e) => log("focus", { in: describe(e.target) }), true);
   document.addEventListener("focusout", (e) => log("focus", { out: describe(e.target) }), true);
 
+  // The spacer under the transcript (app.js `setFloor`) is room the page holds and gives back on
+  // purpose: the height it gives back is not the conversation getting shorter, and the scroll of it
+  // easing away is not a jump. The page says both as state, never as a window of milliseconds: a
+  // busy Mac delivers a scroll event or a ResizeObserver entry up to 200 ms after what caused it.
+  let giving = false;
+  let easing = false;
+
   // Scroll: sampled at most every 100 ms, and a jump nobody asked for --------------------------------
   let lastY = null, scrollQueued = false;
   function onScroll() {
@@ -150,7 +157,7 @@
       scrollQueued = false;
       const se = document.scrollingElement || document.documentElement;
       const y = se.scrollTop, h = se.scrollHeight;
-      const quiet = performance.now() - lastInput > 400;
+      const quiet = performance.now() - lastInput > 400 && !easing;
       const data = { y: round(y), h, vh: se.clientHeight };
       if (lastY !== null && quiet && Math.abs(y - lastY) > 40) {
         data.from = round(lastY);
@@ -184,8 +191,11 @@
         } else {
           const h = Math.round(r.height);
           if (h !== rootH) {
-            // The page getting shorter is one of the rules (DESIGN.md "The conversation never gets shorter").
-            log(h < rootH ? "page_shrink" : "page_height", { from: rootH, to: h, el: describe(el) });
+            // The page getting shorter is one of the rules (DESIGN.md "The conversation never gets
+            // shorter while a turn runs"); the spacer handing back room it was holding is the page
+            // keeping that rule, and reads as `page_eased`.
+            const kind = h >= rootH ? "page_height" : giving ? "page_eased" : "page_shrink";
+            log(kind, { from: rootH, to: h, el: describe(el) });
             rootH = h;
           }
         }
@@ -278,6 +288,8 @@
   window.SwarmTrace = {
     log,
     geom,
+    /** The spacer under the transcript: handing room back, and easing away (app.js `setFloor`). */
+    spacer(isGiving, isEasing) { giving = Boolean(isGiving); easing = Boolean(isEasing); },
     /** The entries of the last `seconds`, oldest first, and the page as it is now, as JSON. */
     dump(seconds) {
       const from = Date.now() - seconds * 1000;

@@ -305,7 +305,7 @@ struct ToolCall {
     }
 
     static func home(_ s: String) -> String {
-        s.replacingOccurrences(of: "^/Users/[^/]+", with: "~", options: .regularExpression)
+        s.replacingOccurrences(of: #"/(?:Users|home)/[^/]+"#, with: "~", options: .regularExpression)
     }
 }
 
@@ -800,6 +800,7 @@ struct MarkdownSourceView: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Done") { dismiss() }
+                        .keyboardShortcut(.cancelAction)
                 }
                 ToolbarItem(placement: .primaryAction) {
                     Button(copied ? "Copied" : "Copy") {

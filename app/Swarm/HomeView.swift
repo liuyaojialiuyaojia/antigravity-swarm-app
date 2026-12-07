@@ -27,13 +27,11 @@ struct HomeView: View {
     private var syncToken: Int {
         var h = Hasher()
         h.combine(model.newMode)
-        h.combine(model.newFolder)
         h.combine(model.newModel)
         h.combine(model.meta?.model)
         h.combine(model.meta?.models)
-        h.combine(model.meta?.claudeModels)
-        h.combine(model.meta?.claudeModel)
-        h.combine(model.meta?.folders)
+        h.combine(model.meta?.claudeEngines)
+        h.combine(model.meta?.agyEngines)
         h.combine(active)
         h.combine(error)
         h.combine(model.connected)
@@ -100,7 +98,7 @@ struct HomeView: View {
             .toolbar {
                 if nav.hasDrawer {
                     ToolbarItem(placement: .topBarLeading) {
-                        Button { nav.toggle() } label: { RoundIcon(symbol: RoundIcon.chats) }
+                        Button { nav.toggle() } label: { RoundIcon(glyph: .chats) }
                             .buttonBorderShape(.circle)
                             .accessibilityLabel("Chats")
                     }
@@ -125,13 +123,10 @@ struct HomeView: View {
     private func pushHome() {
         let shownError = error ?? (!model.connected && model.connectionTrouble ? model.lastError : nil)
         host.setHome(
-            mode: model.newMode,
-            folders: model.meta?.folders ?? [],
-            selectedFolder: model.newFolder,
+            mode: activeMode,
             model: model.newModel ?? model.newDefaultModel,
             models: model.newModels,
             engines: engines,
-            machine: model.meta?.machine ?? "",
             active: active,
             sending: false,
             error: shownError,
@@ -139,27 +134,48 @@ struct HomeView: View {
         )
     }
 
-    /// Antigravity, and Claude Code when the runner offers it, each with the model chosen for it.
+    /// Normalizes legacy "claude" mode to the first configured Claude engine id when present.
+    private var activeMode: String {
+        if model.newMode == "claude", let first = model.meta?.claudeEngines?.first?.id {
+            return first
+        }
+        return model.newMode
+    }
+
+    /// Every account of both engines, each with the model chosen for it. The first Antigravity account
+    /// keeps the mode "chat", the name the composer has always used for it.
     private var engines: [HomeEngine] {
         let meta = model.meta
-        var list = [HomeEngine(mode: "chat", name: "Antigravity", models: meta?.models ?? [],
-                               model: model.newMode == "chat" ? (model.newModel ?? meta?.model) : meta?.model)]
-        if let claude = meta?.claudeModels, !claude.isEmpty {
-            list.append(HomeEngine(mode: "claude", name: "Claude Code", models: claude,
-                                   model: model.newMode == "claude" ? (model.newModel ?? meta?.claudeModel) : meta?.claudeModel))
+        let current = activeMode
+        var list: [HomeEngine] = []
+        let agy = (meta?.agyEngines ?? []).filter { !$0.models.isEmpty }
+        if agy.isEmpty {
+            list.append(HomeEngine(mode: "chat", name: "Antigravity", models: meta?.models ?? [],
+                                   model: current == "chat" ? (model.newModel ?? meta?.model) : meta?.model))
+        } else {
+            for (i, eng) in agy.enumerated() {
+                let mode = i == 0 ? "chat" : eng.id
+                list.append(HomeEngine(mode: mode, name: eng.name, models: eng.models,
+                                       model: current == mode ? (model.newModel ?? eng.model) : eng.model))
+            }
+        }
+        if let claudeEngines = meta?.claudeEngines {
+            for eng in claudeEngines where !eng.models.isEmpty {
+                list.append(HomeEngine(mode: eng.id, name: eng.name, models: eng.models,
+                                       model: current == eng.id ? (model.newModel ?? eng.model) : eng.model))
+            }
         }
         return list
     }
 
     private func handleWebAction(_ action: WebAction) {
         switch action {
-        case .createSession(let mode, let folder, let modelChoice, let rawText, let incoming):
+        case .createSession(let mode, let modelChoice, let rawText, let incoming):
             model.newMode = mode
-            model.newFolder = folder.isEmpty ? nil : folder
             if let m = modelChoice, !m.isEmpty { model.newModel = m }
             start(rawText: rawText, incoming: incoming)
 
-        case .send(let rawText, _, _, let incoming):
+        case .send(let rawText, _, let incoming):
             start(rawText: rawText, incoming: incoming)
 
         case .setModel(let m):
@@ -167,9 +183,6 @@ struct HomeView: View {
 
         case .setMode(let mode):
             model.newMode = mode
-
-        case .setFolder(let folder):
-            model.newFolder = folder.isEmpty ? nil : folder
 
         case .openSession(let sid):
             if !sid.isEmpty { open(sid) }

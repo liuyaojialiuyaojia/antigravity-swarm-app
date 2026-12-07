@@ -55,5 +55,46 @@ for st in [AgentState.speaking, .working, .watching, .asking, .idle, .stopped] {
     check(AgentState(member: st.wire.state, pose: st.wire.pose) == st, "wire round trip \(st)")
 }
 
+// app-bugs#100: an unpinned worker asking a question floats under its coordinator in the chat list until
+// answered, learned from the coordinator's row (`asking_workers`, every machine) before its swarm loads.
+var st = AgentStates()
+var roster = AskingWorkers()
+var lead = SessionSummary(id: "lead", title: "Agentix", role: "coordinator", working: false, waitingOnYou: true,
+                          updated: 0, preview: "")
+lead.askingWorkers = [PinnedWorker(id: "gap", name: "floor-spacer-gap", asking: true),
+                      PinnedWorker(id: "pinned", name: "pinned-one", asking: true)]
+check(roster.learn(lead) == ["lead"], "the coordinator's row is learned")
+for w in lead.askingWorkers ?? [] { st.asking(w.id, true, seq: 5) }
+let stateOf: (String, Member?) -> AgentState? = { id, m in st.state(id, member: m.map { ($0.state, $0.pose) }) }
+var asking = roster.of("lead", members: [], state: stateOf)
+check(asking.map(\.id) == ["gap", "pinned"], "both asking before the swarm loads")
+let pins = [PinnedWorker(id: "pinned", name: "pinned-one", asking: true)]
+check(AskingWorkers.floating(asking, pinned: pins).map(\.id) == ["gap"], "a pinned worker never floats a second row")
+check(st.state("gap") == .asking, "the floated row draws the orange dot")
+check(!st.asking("ghost", false), "never mark a worker idle that reported nothing")
+check(st.state("ghost") == nil, "still unknown")
+
+// A worker on another machine asks later: its own (relayed) report names its coordinator; it is added below.
+var remote = SessionSummary(id: "remote", title: "remote-ask", role: "worker", swarm: "lead", working: true,
+                            waitingOnYou: true, updated: 0, preview: "")
+check(roster.learn(remote) == ["lead"], "a worker's report names its coordinator")
+st.report(remote)
+asking = roster.of("lead", members: [], previous: asking, state: stateOf)
+check(asking.map(\.id) == ["gap", "pinned", "remote"], "a new asker is added below, nothing moves")
+check(roster.coordinator(of: "remote") == "lead", "routing knows its coordinator without the swarm")
+
+// Answered: gone at once. A loaded swarm's member row counts too, with its own name.
+remote.waitingOnYou = false
+st.report(remote)
+check(st.asking("gap", false, seq: 6), "the list no longer names it")
+var member = Member(name: "row-ask", state: "asking")
+member.conversation = "m1"
+member.displayName = "Row Ask"
+asking = roster.of("lead", members: [member], previous: asking, state: stateOf)
+check(asking.map(\.id) == ["pinned", "m1"], "answered ones leave; the member row adds its own")
+check(asking.last?.name == "Row Ask", "named by its label")
+check(!st.asking("gap", true, seq: 4), "an older snapshot is left out")
+check(st.state("gap") == .idle, "still answered")
+
 if failures > 0 { print("agent states: \(failures) FAILED"); exit(1) }
 print("agent states: PASSED")

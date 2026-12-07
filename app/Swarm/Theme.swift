@@ -104,6 +104,40 @@ enum Motion {
     static let pop = Animation.spring(response: 0.35, dampingFraction: 0.62)
 }
 
+/// How a surface sliding over another shows it is on top (the iPhone chat card over the Chats
+/// drawer, the right drawer over the chat; DESIGN.md "Drawer depth"). The card itself stays
+/// paper, never dimmed: a hairline edge and a short shadow cast onto what lies under it carry the
+/// depth, both scaled by how far the drawer is out.
+enum Depth {
+    /// The hairline along the sliding edge: a faint dark line in light mode, a faint light one in
+    /// dark mode, where a shadow on black does not show.
+    static let edge = Color(UIColor {
+        $0.userInterfaceStyle == .dark ? UIColor(white: 1, alpha: 0.2) : UIColor(white: 0, alpha: 0.11)
+    })
+    static let edgeWidth: CGFloat = 0.5
+    /// A tight shadow just outside the edge, and a softer one that falls a little further toward
+    /// the surface underneath (`x` points to it).
+    static let contact = Shadow(color: Color(white: 0, opacity: 0.06), radius: 1.5, x: 0)
+    static let cast = Shadow(color: Color(white: 0, opacity: 0.08), radius: 9, x: 3)
+
+    struct Shadow {
+        let color: Color
+        let radius: CGFloat
+        let x: CGFloat
+    }
+}
+
+extension View {
+    /// The two `Depth` shadows at `progress` (0 none, 1 drawer fully out), cast toward `side`.
+    /// Put it on a plain shape behind the content, never on the content itself, so a drag
+    /// redraws one shape's shadow instead of rendering the whole page off screen each frame.
+    func depthShadow(_ progress: CGFloat, toward side: HorizontalEdge) -> some View {
+        let sign: CGFloat = side == .leading ? -1 : 1
+        return shadow(color: Depth.contact.color.opacity(progress), radius: Depth.contact.radius)
+            .shadow(color: Depth.cast.color.opacity(progress), radius: Depth.cast.radius, x: sign * Depth.cast.x)
+    }
+}
+
 /// Spacing that has to line up across screens.
 enum Space {
     /// Side margin of the conversation and the Overview on the phone, in line with the toolbar's
@@ -178,20 +212,94 @@ struct Sym: View {
 /// A button icon in the top bar. Native SF Symbol `Image`: the system toolbar draws an image-only
 /// button on a round Liquid Glass platter on iOS and at native toolbar metrics on Mac Catalyst.
 struct RoundIcon: View {
-    let symbol: String
-    var body: some View {
-        // One frame for every glyph: the bar sizes its glass platter from the label, and a wide
-        // glyph (the two bubbles) otherwise gets an oblong platter next to round ones.
-        Image(systemName: symbol)
-            .scaleEffect(symbol == RoundIcon.chats ? 0.84 : 1)
-#if !targetEnvironment(macCatalyst)
-            .frame(width: 24, height: 24)
-#endif
+    let symbol: String?
+    let glyph: BarGlyph.Kind?
+
+    init(symbol: String) {
+        self.symbol = symbol
+        self.glyph = nil
     }
 
-    /// The drawer button's chat list glyph. Two bubbles side by side read larger than the other
-    /// toolbar glyphs at the same point size, so it is drawn a little smaller to match them.
-    static let chats = "bubble.left.and.bubble.right"
+    /// One of the two drawn bar glyphs (Chats, right pane) instead of an SF Symbol.
+    init(glyph: BarGlyph.Kind) {
+        self.symbol = nil
+        self.glyph = glyph
+    }
+
+    var body: some View {
+        // One frame for every glyph: the bar sizes its glass platter from the label, so every
+        // button stays a circle of the same size.
+        Group {
+            if let glyph {
+                BarGlyph(kind: glyph, size: BarGlyph.barSize)
+            } else if let symbol {
+                Image(systemName: symbol)
+            }
+        }
+#if !targetEnvironment(macCatalyst)
+        .frame(width: 24, height: 24)
+#endif
+    }
+}
+
+/// The two buttons that frame the top bar, drawn rather than taken from SF Symbols so they stay as
+/// light as the Claude app's (the user, 2026-12-06: "更加简洁，我觉得我们可以模仿它"; DESIGN.md "Bar
+/// glyphs"). Both use one line weight with round ends and fill a `size` square the same way:
+/// - `chats` (opens the chat list): two left-aligned lines, the lower one shorter.
+/// - `pane` (the right pane, Overview): four small dots in a square, the weight of an ellipsis.
+/// They take the surrounding foreground style, as an SF Symbol would.
+struct BarGlyph: View {
+    enum Kind { case chats, pane }
+    let kind: Kind
+    var size: CGFloat = BarGlyph.barSize
+
+    /// The glyph's square in the top bar (the toolbar's glass circle on iOS, Mac toolbar metrics).
+    static let barSize: CGFloat = ui(22)
+
+    var body: some View {
+        Group {
+            switch kind {
+            case .chats:
+                ChatsLines().stroke(style: StrokeStyle(lineWidth: size * 0.075, lineCap: .round))
+            case .pane:
+                // Stroked like the lines, not filled: the toolbar draws a filled shape in a
+                // secondary grey, a stroke in the full foreground color.
+                PaneDots().stroke(style: StrokeStyle(lineWidth: size * 0.15, lineCap: .round))
+            }
+        }
+        .frame(width: size, height: size)
+        .accessibilityHidden(true)
+    }
+
+    /// Top line 0.76 of the square, the lower one 0.46, 0.38 apart, together centred.
+    private struct ChatsLines: Shape {
+        func path(in r: CGRect) -> Path {
+            let s = min(r.width, r.height), x0 = r.midX - s * 0.38, gap = s * 0.19
+            var p = Path()
+            p.move(to: CGPoint(x: x0, y: r.midY - gap))
+            p.addLine(to: CGPoint(x: x0 + s * 0.76, y: r.midY - gap))
+            p.move(to: CGPoint(x: x0, y: r.midY + gap))
+            p.addLine(to: CGPoint(x: x0 + s * 0.46, y: r.midY + gap))
+            return p
+        }
+    }
+
+    /// Dots (round caps of a line too short to see, 0.15 of the square across), their centres
+    /// 0.34 apart.
+    private struct PaneDots: Shape {
+        func path(in r: CGRect) -> Path {
+            let s = min(r.width, r.height), step = s * 0.34
+            var p = Path()
+            for dx: CGFloat in [-0.5, 0.5] {
+                for dy: CGFloat in [-0.5, 0.5] {
+                    let c = CGPoint(x: r.midX + dx * step, y: r.midY + dy * step)
+                    p.move(to: CGPoint(x: c.x - 0.01, y: c.y))
+                    p.addLine(to: CGPoint(x: c.x + 0.01, y: c.y))
+                }
+            }
+            return p
+        }
+    }
 }
 
 extension View {

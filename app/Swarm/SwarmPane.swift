@@ -115,7 +115,7 @@ struct SplitDetail<Content: View>: View {
 
             let closedStatusColor: Color? = {
                 guard let swarm else { return nil }
-                if swarm.members.contains(where: { model.agentState($0) == .asking }) { return .orange }
+                if model.hasAskingWorker(in: swarm.id) { return .orange }
                 if swarm.members.contains(where: { model.agentState($0).isBusy }) { return .green }
                 return nil
             }()
@@ -125,7 +125,6 @@ struct SplitDetail<Content: View>: View {
                 switch nav.pane {
                 case .members, .board:
                     return nil
-                    return 0
                 case .member, .web, .artifact, .reel, .file:
                     return Space.edgeSwipe
                 }
@@ -724,10 +723,10 @@ enum ResizeCursor {
     }
 }
 
-/// Tracks the window's true top safe area (status bar on iPadOS, macOS titlebar height on Mac
-/// Catalyst) so `SwarmPane`, `PaneSafariBar`, `MemberPane`, and closed `PaneSidebarToggle` stay
+/// Tracks the window's true top safe area (status bar on iPhone and iPadOS, macOS titlebar height on Mac
+/// Catalyst) so `SwarmPane`, `PaneSafariBar`, `MemberPane`, `PhoneMemberPane` and closed `PaneSidebarToggle` stay
 /// aligned across windowed, fullscreen, Split View, and Stage Manager configurations.
-private struct WindowTopSafeAreaObserver: UIViewRepresentable {
+struct WindowTopSafeAreaObserver: UIViewRepresentable {
     let onChange: (CGFloat) -> Void
 
     @MainActor
@@ -828,12 +827,12 @@ struct SwarmPane: View {
     var titlebarInteractive: Bool = true
 
     @State private var reelState = ReelState()
+    @State private var fileController = FileViewerController()
     @State private var boardScrollTop = 0
     @State private var artifactReload = 0
     @State private var fileReload = 0
 
-    /// Content scrolls under the bar everywhere except a remote screen and a web page (which
-    /// starts below the bar).
+    /// Content scrolls under the bar everywhere except a web page (which starts below the bar).
     private var showsTopEdge: Bool {
         switch shown {
         case .web: return false
@@ -881,6 +880,7 @@ struct SwarmPane: View {
                 shown: shown,
                 column: column,
                 reelState: reelState,
+                fileController: fileController,
                 onBoardScrollTop: { boardScrollTop += 1 },
                 onArtifactReload: { artifactReload += 1 },
                 onFileReload: { fileReload += 1 },
@@ -922,11 +922,7 @@ struct SwarmPane: View {
             }
 
         case .member(let id):
-            if let swarm {
-                MemberPane(swarm: swarm, conversation: id, topSafeInset: topSafeInset, barHeight: effectiveBarHeight)
-            } else {
-                overview.onAppear { fallBack() }
-            }
+            MemberPane(swarm: swarm, conversation: id, topSafeInset: topSafeInset, barHeight: effectiveBarHeight)
 
         case .web(let id):
             if let tab = nav.webTabs[id] {
@@ -955,7 +951,15 @@ struct SwarmPane: View {
             .ignoresSafeArea(.container, edges: [.top, .bottom])
 
         case .file(let ref):
-            FileViewerView(ref: ref, topPadding: effectiveBarHeight, reloadTrigger: fileReload)
+            FileViewerView(
+                ref: ref,
+                scopeID: scopeID,
+                topPadding: (ref.isImage || ref.isMedia || ref.isQuickLook) ? effectiveBarHeight : artifactTopPadding,
+                minTopClearance: (ref.isImage || ref.isMedia || ref.isQuickLook) ? 0 : artifactMinTopClearance,
+                reloadTrigger: fileReload,
+                controller: fileController
+            )
+            .ignoresSafeArea(.container, edges: [.top, .bottom])
 
         case .reel:
             if let swarm {
@@ -1007,7 +1011,7 @@ struct SwarmPane: View {
 private struct MemberPane: View {
     @Environment(AppModel.self) private var model
     @Environment(Nav.self) private var nav
-    let swarm: SwarmDetail
+    let swarm: SwarmDetail?
     let conversation: String
     var topSafeInset: CGFloat = 0
     var barHeight: CGFloat = PaneSafariBar.barHeight
@@ -1043,8 +1047,8 @@ private struct MemberPane: View {
             .onChange(of: conversation) { _, _ in applyInsets() }
             .onChange(of: topSafeInset) { _, _ in applyInsets() }
             .onChange(of: barHeight) { _, _ in applyInsets() }
-            .task(id: swarm.id) {
-                if swarm.board.isEmpty { await model.ensureSwarm(swarm.id) }
+            .task(id: swarm?.id) {
+                if let swarm, swarm.board.isEmpty { await model.ensureSwarm(swarm.id) }
             }
     }
 }

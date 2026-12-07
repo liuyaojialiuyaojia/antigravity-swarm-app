@@ -37,8 +37,7 @@ struct PaneSidebarToggle: View {
 
     var body: some View {
         Button { nav.togglePane() } label: {
-            Image(systemName: PaneSafariBar.sidebarSymbol)
-                .font(.system(size: PaneSafariBar.iconSize, weight: .medium))
+            BarGlyph(kind: .pane, size: PaneSafariBar.glyphSize)
                 .foregroundStyle(darkSurface ? Color.white : Color.primary)
                 .frame(width: PaneSafariBar.circleSize, height: PaneSafariBar.circleSize)
                 .glassControl(.circle, tint: darkSurface ? Color.darkGlassTint : nil)
@@ -63,7 +62,7 @@ struct PaneSidebarToggle: View {
     }
 }
 
-/// Quiet circular glass `+` menu on Overview for opening a blank webpage or Remote Desktop session on demand.
+/// Quiet circular glass `+` menu on Overview for opening a blank webpage on demand.
 struct PaneOverviewAddMenu: View {
     @Environment(Nav.self) private var nav
     let scopeID: String
@@ -98,6 +97,7 @@ struct PaneSafariBar: View {
     let shown: Nav.Pane
     var column: PaneColumn = .single
     let reelState: ReelState
+    var fileController: FileViewerController? = nil
     let onBoardScrollTop: () -> Void
     let onArtifactReload: () -> Void
     var onFileReload: () -> Void = {}
@@ -107,7 +107,9 @@ struct PaneSafariBar: View {
     var titlebarInteractive: Bool = true
 
 
-    static let sidebarSymbol = "square.grid.2x2"
+    /// `BarGlyph`'s square inside the bar's circle: the same share of it as the iPhone toolbar's
+    /// 22 in 44.
+    static var glyphSize: CGFloat { circleSize / 2 }
 
 #if targetEnvironment(macCatalyst)
     static let circleSize: CGFloat = 32
@@ -155,6 +157,18 @@ struct PaneSafariBar: View {
         return agent
     }
 
+    /// Orange on the ⊞ button while the pane shows something other than the Overview (a worker, the Board,
+    /// a page, an artifact, a file) and another worker of the group waits on a question, as on the iPhone's
+    /// ⊞ and the closed pane's (app-bugs#100). The worker shown here asking needs no pointer elsewhere.
+    private var askingDot: Color? {
+        guard isSubpage, let swarm else { return nil }
+        var shownIDs: Set<String> = []
+        for pane in [shown, nav.agentPane].compactMap({ $0 }) {
+            if case .member(let id) = pane { shownIDs.insert(id) }
+        }
+        return model.hasAskingWorker(in: swarm.id, besides: shownIDs) ? .orange : nil
+    }
+
     var body: some View {
         let _ = Perf.count("body.PaneSafariBar")
         HStack(spacing: 8) {
@@ -164,8 +178,16 @@ struct PaneSafariBar: View {
             if !isSubpage && isFullWidthOverlay {
                 PaneOverviewAddMenu(scopeID: scopeID, titlebarInteractive: titlebarInteractive)
             }
+            if case .file = shown, let fileController {
+                FileQuickActionButton(
+                    controller: fileController,
+                    size: Self.circleSize,
+                    iconSize: Self.iconSize,
+                    titlebarInteractive: titlebarInteractive
+                )
+            }
             if column != .agent {
-                PaneSidebarToggle(darkSurface: isDesktop, titlebarInteractive: titlebarInteractive)
+                PaneSidebarToggle(darkSurface: isDesktop, statusColor: askingDot, titlebarInteractive: titlebarInteractive)
             }
         }
         .padding(.leading, Self.horizontalPad + leadingClearance)
@@ -278,8 +300,7 @@ struct PaneSafariBar: View {
                 .macTitlebarInteractive(active: titlebarInteractive)
 
         case .member(let id):
-            workerCapsule(conversationID: id)
-                .macTitlebarInteractive(active: titlebarInteractive)
+            workerTitle(conversationID: id)
 
         case .web(let id):
             if let tab = nav.webTabs[id] {
@@ -301,7 +322,8 @@ struct PaneSafariBar: View {
             .macTitlebarInteractive(active: titlebarInteractive)
 
         case .file(let ref):
-            FileCapsule(ref: ref, height: Self.circleSize, fontSize: Self.labelSize, onReload: onFileReload)
+            FileCapsule(ref: ref, height: Self.circleSize, fontSize: Self.labelSize,
+                        controller: fileController, onReload: onFileReload)
                 .macTitlebarInteractive(active: titlebarInteractive)
 
         case .reel:
@@ -324,15 +346,12 @@ struct PaneSafariBar: View {
         return name.count > 16 ? name.prefix(15) + "…" : name
     }
 
-    private func workerCapsule(conversationID id: String) -> some View {
+    private func workerTitle(conversationID id: String) -> some View {
         let member = swarm?.members.first(where: { $0.conversation == id })
             ?? model.member(for: id)?.member
         let summary = model.summary(id)
         let name = member?.label ?? summary.map { plain($0.title) } ?? "Agent"
-        return ChatHeader(
-            title: name, id: id, height: Self.circleSize, fontSize: Self.labelSize,
-            titlebarInteractive: titlebarInteractive
-        )
+        return ChatHeader(title: name, height: Self.circleSize, fontSize: Self.labelSize)
     }
 }
 
@@ -447,6 +466,13 @@ struct SafariAddressCapsule: View {
                                     UIPasteboard.general.url = url
                                 } label: {
                                     Label("Copy Link", systemImage: "link")
+                                }
+                                if url.isFileURL, ["html", "htm", "svg"].contains(url.pathExtension.lowercased()) {
+                                    Button {
+                                        nav.openFile(FileRef(path: url.path, machine: tab.node, forceSource: true), in: scopeID)
+                                    } label: {
+                                        Label("View Source", systemImage: "chevron.left.forwardslash.chevron.right")
+                                    }
                                 }
                                 Divider()
                             }

@@ -2,7 +2,7 @@ import GameController
 import SwiftUI
 import UIKit
 
-// Commands: one table of everything the app can do. It feeds the command center (⌘K, ⌘⇧P), the
+// Commands: one table of everything the app can do. It feeds the command center (⌘P, ⇧⌘P, ⌘O), the
 // Mac and iPad menu bar and the iPad's ⌘ overlay, the way VS Code's commands carry its keybindings.
 // A command acts on the window's `Nav`, and on an agent: the one the command center points at, or
 // the conversation the keyboard is in.
@@ -109,7 +109,7 @@ enum Cmd {
 
     // MARK: General
 
-    static let commandCenter = make("commandCenter", "Command Center", ["命令中心"], "command", .general, "k", listed: false) {
+    static let commandCenter = make("commandCenter", "Command Center", ["命令中心"], "command", .general, "p", listed: false) {
         $0.nav.keys.openPalette()
         return nil
     }
@@ -117,16 +117,24 @@ enum Cmd {
         $0.nav.keys.openPalette(">")
         return nil
     }
+    static let goToAgent = make("goToAgent", "Go to Agent", ["打开 Agent", "切换 Agent", "跳转"], "at", .general, "o", listed: false) {
+        $0.nav.keys.openPalette("@")
+        return nil
+    }
     static let newChat = make("newChat", "New Chat", ["新对话", "新建"], "square.and.pencil", .general, "n") {
         $0.nav.newChat()
         return nil
     }
-    static let instructions = make("instructions", "Open Instructions", ["指令", "规则"], Page.instructions.symbol, .general) {
+    static let instructions = make("instructions", "Open Instructions", ["指令", "Instructions", "AGENTS.md", "CLAUDE.md"], Page.instructions.symbol, .general) {
         $0.nav.openPage(.instructions)
         return nil
     }
-    static let plugins = make("plugins", "Open Plugins", ["插件"], Page.plugins.symbol, .general) {
-        $0.nav.openPage(.plugins)
+    static let environment = make("environment", "Open Environment", ["环境", "工具", "插件", "仓库", "Tools", "Plugins", "Repositories"], Page.environment.symbol, .general) {
+        $0.nav.openPage(.environment)
+        return nil
+    }
+    static let channels = make("channels", "Open Channels", ["频道"], Page.channels.symbol, .general) {
+        $0.nav.openPage(.channels)
         return nil
     }
     static let settings = make("settings", "Settings", ["设置"], "gearshape", .general, ",") { ctx in
@@ -153,19 +161,19 @@ enum Cmd {
         }
         return nil
     }
-    static let searchChats = make("searchChats", "Search Chats", ["搜索对话"], "magnifyingglass", .general, "f", [.command, .option]) { ctx in
+    static let searchChats = make("searchChats", "Search Chats", ["搜索对话"], "magnifyingglass", .general, "f") { ctx in
         let nav = ctx.nav
         if nav.hasDrawer, !nav.showThreads { nav.toggle() }
         if nav.keys.columns == .detailOnly { nav.keys.columns = .all }
         nav.keys.searchFocus += 1
         return nil
     }
-    static let members = make("members", "Toggle Members", ["成员", "右栏"], "person.2", .general, "i", [.command, .option], needs: chat) {
+    static let members = make("members", "Toggle Members", ["成员", "右栏"], "person.2", .general, "i", needs: chat) {
         $0.nav.keys.send(.members)
         return nil
     }
-    static let details = make("details", "Details", ["详情", "信息"], "info.circle", .general, "i", needs: agent) {
-        $0.nav.keys.details = $0.target
+    static let details = make("details", "Details", ["详情", "信息"], "info.circle", .general, "i", [.command, .shift], needs: agent) { ctx in
+        ctx.nav.keys.details = ctx.nav.keys.details != nil ? nil : ctx.target
         return nil
     }
     static let reportBug = make("reportBug", "Report a Bug", ["报 bug", "反馈", "问题", "截图"], "ladybug", .general, "b", [.command, .shift]) {
@@ -210,7 +218,7 @@ enum Cmd {
         }
         return nil
     }
-    static let rename = make("rename", "Rename", ["重命名", "改名"], "pencil", .chats, "r", [.command, .option], needs: agent) { ctx in
+    static let rename = make("rename", "Rename", ["重命名", "改名"], "pencil", .chats, "r", [.command, .shift], needs: agent) { ctx in
         guard let id = ctx.target, let agent = ctx.agent else { return nil }
         let model = ctx.model
         return .input("Rename", "Name", agent.name) { text in
@@ -218,7 +226,7 @@ enum Cmd {
             if !title.isEmpty { Task { await model.organize(id, ["title": title]) } }
         }
     }
-    static let move = make("move", "Move to Section", ["移动到分区", "分组"], "folder", .chats, "s", [.command, .option],
+    static let move = make("move", "Move to Section", ["移动到分区", "分组"], "folder", .chats, "s", [.command, .shift],
                            needs: { $0.agent.map { !$0.isWorker && !$0.archived } ?? false }) { ctx in
         guard let id = ctx.target else { return nil }
         let nav = ctx.nav, model = ctx.model
@@ -243,7 +251,7 @@ enum Cmd {
         }
         return .pick("Move to Section", rows)
     }
-    static let archive = make("archive", "Archive", ["归档", "取消归档"], "archivebox", .chats, "a", [.command, .option],
+    static let archive = make("archive", "Archive", ["归档", "取消归档"], "archivebox", .chats, "a", [.command, .shift],
                               name: { $0.agent?.archived == true ? "Unarchive" : ($0.agent?.archiving == true ? "Cancel Archive" : "Archive") }, needs: agent) { ctx in
         guard let id = ctx.target, let agent = ctx.agent else { return nil }
         if id == ctx.nav.current, !agent.isWorker, !agent.archived, !agent.archiving, !ctx.model.isInTurn(id) {
@@ -271,14 +279,19 @@ enum Cmd {
         }
         return .pick("Model", rows)
     }
-    static let stop = make("stop", "Stop", ["停止", "中断"], "stop.circle", .chats, ".", needs: agent) { ctx in
+    static let stop = make("stop", "Stop", ["停止", "中断"], "stop.circle", .chats, ".",
+                           needs: { ctx in ctx.target.map { ctx.model.isInTurn($0) } ?? false }) { ctx in
         guard let id = ctx.target else { return nil }
-        Task { await ctx.model.cancel(id) }
+        if id == ctx.nav.focusedSessionID {
+            ctx.nav.keys.send(.stop)
+        } else {
+            Task { await ctx.model.cancel(id) }
+        }
         return nil
     }
-    static let copyID = make("copyID", "Copy ID", ["复制 ID"], "doc.on.doc", .chats, "c", [.command, .option],
-                             needs: { $0.agent?.boardID($0.model) != nil }) {
-        UIPasteboard.general.string = $0.agent?.boardID($0.model)
+    static let copyID = make("copyID", "Copy ID", ["复制 ID"], "doc.on.doc", .chats, "c", [.command, .shift],
+                             needs: { $0.agent?.copyableBoardID($0.model) != nil }) {
+        UIPasteboard.general.string = $0.agent?.copyableBoardID($0.model)
         return nil
     }
 
@@ -310,10 +323,6 @@ enum Cmd {
     }
     static let previousMember = make("previousMember", "Previous Member", ["上一个成员"], "chevron.up", .swarm, .upArrow, [.command, .option], needs: inSwarm) {
         $0.nav.stepMember(-1, $0.model)
-        return nil
-    }
-    static let messageMember = make("messageMember", "Message Member", ["给成员发消息"], "at", .swarm, "2", [.command, .shift], needs: inSwarm) {
-        $0.nav.keys.send(.messageMember)
         return nil
     }
     static let overview = make("overview", "Show Overview", ["概览"], "square.grid.2x2", .swarm, needs: inSwarm) { ctx in
@@ -365,7 +374,8 @@ enum Cmd {
 
     // MARK: Message
 
-    static let queue = make("queue", "Queue Message", ["排队发送"], "text.append", .message, .return) {
+    static let queue = make("queue", "Queue Message", ["排队发送"], "text.append", .message, .return,
+                            needs: { $0.nav.page == nil }) {
         $0.nav.keys.send(.queue)
         return nil
     }
@@ -376,9 +386,9 @@ enum Cmd {
 
     /// In the command center's order.
     static let all: [AppCommand] = [
-        commandCenter, showCommands, newChat, instructions, plugins, settings, appearance, chatList, searchChats, members, details, messageBox, reportBug,
+        commandCenter, showCommands, goToAgent, newChat, instructions, environment, channels, settings, appearance, chatList, searchChats, members, details, messageBox, reportBug,
         nextChat, previousChat, chatN, back, forward, pin, rename, move, archive, avatar, changeModel, stop, copyID,
-        coordinator, memberN, goToMember, nextMember, previousMember, messageMember, overview, board, reel, artifact, newTab, closeTab,
+        coordinator, memberN, goToMember, nextMember, previousMember, overview, board, reel, artifact, newTab, closeTab,
         queue, attach,
     ]
 }
@@ -408,7 +418,7 @@ struct Signal<Value: Hashable>: Equatable {
 
 /// What the open conversation does when a shortcut reaches it.
 enum ChatCommand: Hashable {
-    case members, details, focus, attach, queue, stop, messageMember
+    case members, details, focus, attach, queue, stop
 }
 
 /// The command center on screen: which list it starts in, and the agent it acts on.
@@ -431,7 +441,7 @@ final class Keys {
     /// Whether the split sidebar column is currently mounted on screen (for accurate ⌘B in `.automatic`).
     var sidebarVisible = false
     var palette: PaletteRequest?
-    /// A step for the command center to open in, when a key ran a command that needs more (⌥⌘R).
+    /// A step for the command center to open in, when a key ran a command that needs more (⇧⌘R).
     @ObservationIgnored var paletteStep: CommandStep?
     /// Screenshots: what the command center starts with typed (`-paletteQuery`).
     @ObservationIgnored var paletteQuery: String?
@@ -468,14 +478,19 @@ extension Nav {
     /// The conversation on screen: the one picked from the list.
     var active: String? { current }
 
-    /// True when a member chat is open in the right pane and was the last page clicked or focused.
-    /// First responder alone cannot decide it: a click on a page's transcript leaves it on the other page's composer.
+    /// True when keyboard shortcuts should target the right-hand member pane instead of the main column.
+    /// Live keyboard focus (`containsFirstResponder`) takes priority over the last-interacted fallback so
+    /// returning to the main column never keeps routing shortcuts (e.g. ⌘D) to the right pane (app-bugs#70).
     var isPaneActive: Bool {
-        guard paneMember != nil else { return false }
-        if !split {
-            return drawer == .swarm
-        }
-        return showPane && keys.paneFocused
+        SwarmRouting.isPaneActive(
+            hasPaneMember: paneMember != nil,
+            split: split,
+            drawerIsSwarm: drawer == .swarm,
+            showPane: showPane,
+            rootFirstResponder: rootHost.webView.containsFirstResponder,
+            paneFirstResponder: loadedPaneHost?.webView.containsFirstResponder == true,
+            paneFocused: keys.paneFocused
+        )
     }
 
     /// The conversation currently targeted by keyboard shortcuts (main column or active right member pane).
@@ -484,23 +499,24 @@ extension Nav {
     }
 
     /// The chat list's order as `ThreadsView` draws it: pinned, then the sections, then the rest,
-    /// each chat followed by its pinned workers. Folded sections are skipped, and the archive is left out.
+    /// each chat followed by its pinned workers, then the unpinned workers asking under it. A folded
+    /// chat's workers are skipped (`SidebarFolds`), and the archive is left out.
     func order(_ model: AppModel, skipFolded: Bool = true) -> [String] {
-        let folded = skipFolded
-            ? Set((UserDefaults.standard.string(forKey: "sidebarFolds") ?? "").split(separator: "\n").map(String.init))
-            : []
+        let folds = SidebarFolds(raw: skipFolded ? UserDefaults.standard.string(forKey: SidebarFolds.storageKey) ?? "" : "")
         let pinned = model.sessions.filter(\.isPinned)
         let rest = model.sessions.filter { !$0.isPinned }
-        let sectioned = model.sections.filter { !folded.contains("section:" + $0) }
-            .flatMap { s in rest.filter { $0.section == s } }
+        let sectioned = model.sections.flatMap { s in rest.filter { $0.section == s } }
         let loose = rest.filter { $0.section == nil || !model.sections.contains($0.section ?? "") }
-        let chats = (folded.contains("pinned") ? [] : pinned) + sectioned + (folded.contains("recent") ? [] : loose)
-        return chats.flatMap { s in [s.id] + (model.pinnedWorkers[s.id] ?? []).map(\.id) }
+        return (pinned + sectioned + loose).flatMap { s in
+            let pins = model.pinnedWorkers[s.id] ?? []
+            let workers = (pins + model.floatingWorkers(of: s.id)).map(\.id)
+            return [s.id] + SidebarFolds.shownWorkers(workers, expanded: folds.isExpanded(SidebarFolds.group(s.id), searching: false))
+        }
     }
 
-    /// Opens an entry of `order`: a pinned worker goes to the main column, as a click on its row does.
+    /// Opens an entry of `order`: a pinned or floating (asking) worker goes to the main column, as a click on its row does.
     private func openEntry(_ id: String, _ model: AppModel) {
-        if model.pinnedWorkers.values.contains(where: { $0.contains { $0.id == id } }) {
+        if model.listedWorkerCoordinator(for: id) != nil {
             openInMain(id)
         } else {
             open(id)
@@ -556,13 +572,20 @@ extension Nav {
         return [swarm.id] + swarm.members.filter { !$0.isSubagent }.compactMap(\.conversation)
     }
 
-    /// The coordinator opens as the main chat wherever it is tapped (Overview, Board, a chat link,
-    /// a shortcut). Workers, pinned or not, open as a page in the pane or the right drawer: a pin
-    /// only gives a worker a row in the chat list (the user, 2026-11-30; until then a pinned worker
-    /// jumped to the main chat).
+    /// Top-level conversations (coordinators and standalone chats) open as the main chat wherever
+    /// they are tapped (Overview, Board, a chat link, a shortcut). Workers and subagents, pinned or
+    /// not, open as a page in the pane or the right drawer: a pin only gives a worker a row in the
+    /// chat list (the user, 2026-11-30; until then a pinned worker jumped to the main chat).
     func opensInMain(_ conversation: String) -> Bool {
-        guard let model = appModel, let swarmID = model.swarm(for: conversation)?.id else { return false }
-        return conversation == swarmID
+        guard let model = appModel else { return false }
+        return SwarmRouting.opensInMain(
+            conversation,
+            summary: model.summary(conversation),
+            memberCoordinator: model.member(for: conversation)?.swarm.id,
+            pinnedCoordinator: model.listedWorkerCoordinator(for: conversation),
+            owningSwarmID: model.swarm(for: conversation)?.id,
+            isTopLevelListed: model.isTopLevelSession(conversation)
+        )
     }
 
     func openMember(_ conversation: String) {
@@ -634,8 +657,15 @@ struct SwarmCommands: Commands {
     @Environment(\.openWindow) private var openWindow
 
     var body: some Commands {
-        // Plain text only: the Format menu would take ⌘B, ⌘I and ⌘U.
+        // Remove default system groups whose shortcuts collide with Agentix's own:
+        // - Format would take ⌘B, ⌘I and ⌘U
+        // - Save/Close would take ⌘W (closing the whole window) and ⌘S (Wiki editor save)
+        // - Print would take ⌘P (Command Center)
+        // - Text Editing's Find submenu would take ⌘F (Search Chats)
         CommandGroup(replacing: .textFormatting) {}
+        CommandGroup(replacing: .saveItem) {}
+        CommandGroup(replacing: .printItem) {}
+        CommandGroup(replacing: .textEditing) {}
         CommandGroup(replacing: .appSettings) {
             // Not through `item`: Settings opens with no chat window in front too.
             Button("Settings…") { model.openSettings(openWindow) }
@@ -645,6 +675,7 @@ struct SwarmCommands: Commands {
             item(Cmd.newChat)
             item(Cmd.commandCenter)
             item(Cmd.showCommands)
+            item(Cmd.goToAgent)
             Divider()
             item(Cmd.attach)
         }
@@ -658,7 +689,8 @@ struct SwarmCommands: Commands {
             item(Cmd.details)
             Divider()
             item(Cmd.instructions)
-            item(Cmd.plugins)
+            item(Cmd.environment)
+            item(Cmd.channels)
         }
         CommandMenu("Chat") {
             item(Cmd.back)
@@ -693,8 +725,6 @@ struct SwarmCommands: Commands {
             .disabled(nav.map { !Cmd.coordinator.needs(context($0)) } ?? true)
             item(Cmd.nextMember)
             item(Cmd.previousMember)
-            Divider()
-            item(Cmd.messageMember)
             Divider()
             item(Cmd.newTab)
             item(Cmd.closeTab)

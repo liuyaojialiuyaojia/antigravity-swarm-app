@@ -1,7 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { feedResponse, type FeedSocket } from "../src/feed";
 
-const b64 = (text: string) => btoa(String.fromCharCode(...new TextEncoder().encode(text)));
 const event = (data: object) => `data: ${JSON.stringify(data)}\n\n`;
 
 /** The Worker's end of a feed socket: the test plays the Hub. */
@@ -36,20 +35,13 @@ async function readEvents(reader: ReadableStreamDefaultReader<Uint8Array>, n: nu
 }
 
 describe("feedResponse", () => {
-  it("streams the main machine as is and another machine's whole events without seq, resets on its return, ends with the main one", async () => {
+  it("streams the Hub's numbered events as they come", async () => {
     const s = socket();
     const pending = feedResponse(s.ws, 60_000);
-    s.send({ m: "linux", d: b64(event({ type: "items", session: "b", seq: 7 }).slice(0, 10)) });  // before the head, and cut
     s.send({ h: 200, headers: { "content-type": "text/event-stream" } });
-    const response = await pending;
-    expect(response.status).toBe(200);
-    expect(response.headers.get("content-type")).toBe("text/event-stream");
-    const reader = response.body!.getReader();
-    s.send({ m: null, d: b64(event({ type: "items", session: "a", seq: 5 })) });
-    s.send({ m: "linux", d: b64(event({ type: "items", session: "b", seq: 7 }).slice(10)) });
-    s.send({ m: "linux", d: b64(event({ type: "reset", boot: "x" })) });
-    s.send({ r: "linux" });
-    expect(await readEvents(reader, 3)).toEqual([{ type: "items", session: "a", seq: 5 }, { type: "items", session: "b" }, { type: "reset" }]);
+    const reader = (await pending).body!.getReader();
+    s.send({ e: event({ type: "items", session: "a", seq: 1e12 }) + event({ type: "state", seq: 1e12 + 1 }) });
+    expect(await readEvents(reader, 2)).toEqual([{ type: "items", session: "a", seq: 1e12 }, { type: "state", seq: 1e12 + 1 }]);
     s.end();
     expect((await reader.read()).done).toBe(true);
   });

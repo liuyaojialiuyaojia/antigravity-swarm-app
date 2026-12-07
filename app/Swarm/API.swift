@@ -17,16 +17,37 @@ enum APIError: LocalizedError {
 @MainActor
 struct API {
     nonisolated static var defaultBase: String {
-        let configured = ((Bundle.main.object(forInfoDictionaryKey: "SwarmDefaultBase") as? String) ?? "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        return configured.isEmpty ? "http://127.0.0.1:41120" : configured
+        let raw = (Bundle.main.object(forInfoDictionaryKey: "SwarmDefaultBase") as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return raw.isEmpty ? "http://127.0.0.1:41120" : raw
     }
+    /// The main machine name learned from `/v1/meta`, persisted so localhost/file previews know where to open.
+    nonisolated static var mainMachine: String? {
+        get { UserDefaults.standard.string(forKey: "mainMachine").flatMap { $0.isEmpty ? nil : $0 } }
+        set {
+            if let v = newValue, !v.isEmpty { UserDefaults.standard.set(v, forKey: "mainMachine") }
+        }
+    }
+    /// The machine each conversation (or group) runs on, by id, from swarmd's `X-Agentix-Machine` on every answer
+    /// about it: its localhost and `file://` links open on that machine.
+    private static var machines: [String: String] = [:]
+    static func machine(of id: String?) -> String? { id.flatMap { machines[$0] } }
+
+    /// Remembers the machine named on an answer about one conversation (`/v1/sessions/<id>…`, `/v1/swarms/<id>`).
+    private static func noteMachine(_ response: URLResponse, for url: URL?) {
+        guard let machine = (response as? HTTPURLResponse)?.value(forHTTPHeaderField: "X-Agentix-Machine"), !machine.isEmpty,
+              let parts = url?.pathComponents, parts.count >= 4, parts[1] == "v1",
+              parts[2] == "sessions" || parts[2] == "swarms" else { return }
+        machines[parts[3]] = machine
+    }
+
     nonisolated static var defaultToken: String {
         (Bundle.main.object(forInfoDictionaryKey: "SwarmDefaultToken") as? String) ?? ""
     }
 
     nonisolated static var configuredBase: String {
-        let saved = UserDefaults.standard.string(forKey: "base")?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let d = UserDefaults.standard
+        let saved = d.string(forKey: "base")?.trimmingCharacters(in: .whitespacesAndNewlines)
         return (saved?.isEmpty == false ? saved! : defaultBase)
     }
 
@@ -49,10 +70,14 @@ struct API {
 
     /// Dedicated session for REST calls (GET/POST), isolated from the long-lived SSE stream
     /// so SSE traffic never head-of-line blocks message sends or session loads on the same HTTP/2 connection.
+    /// No URL cache: every answer here is live state fetched again on the next look, and the default disk
+    /// cache stored each one anyway (the Mac wrote 2.1 GB in 25 minutes into it, 2026-12-03).
     private static let restSession: URLSession = {
         let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = 60
         config.timeoutIntervalForResource = 300
+        config.urlCache = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
         config.httpMaximumConnectionsPerHost = 6
         config.waitsForConnectivity = false
         return URLSession(configuration: config)
@@ -134,6 +159,7 @@ struct API {
         defer { waiting.cancel() }
         do {
             let (data, response) = try await Self.restSession.data(for: req)
+            Self.noteMachine(response, for: req.url)
             Trace.log("http", ["method": method, "path": path, "status": (response as? HTTPURLResponse)?.statusCode ?? 0,
                                "ms": Date().timeIntervalSince(start) * 1000, "bytes": data.count])
             return (data, response)
@@ -198,6 +224,14 @@ struct API {
     }
 
     @discardableResult
+    func put(_ path: String, _ body: [String: Any], timeout: TimeInterval = 60) async throws -> Data {
+        let payload = try JSONSerialization.data(withJSONObject: body)
+        let (data, response) = try await load(request(path, method: "PUT", body: payload, timeout: timeout))
+        try Self.check(data, response)
+        return data
+    }
+
+    @discardableResult
     func delete(_ path: String, timeout: TimeInterval = 30) async throws -> Data {
         let (data, response) = try await load(request(path, method: "DELETE", timeout: timeout))
         try Self.check(data, response)
@@ -212,33 +246,21 @@ struct API {
 
     func sessions() async throws -> SessionList { try await get("/v1/sessions") }
 
-    func detail(_ id: String, slim: Bool = true, limit: Int? = 80, before: String? = nil, includeSwarm: Bool? = nil) async throws -> DetailResponse {
+    func detail(_ id: String, limit: Int? = 80, before: String? = nil, includeSwarm: Bool = false) async throws -> DetailResponse {
         var params: [String] = []
-        if slim { params.append("slim=1") }
         if let limit { params.append("limit=\(limit)") }
         if let before, !before.isEmpty {
             let encoded = before.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? before
             params.append("before=\(encoded)")
         }
-        if let includeSwarm {
-            params.append("include_swarm=\(includeSwarm ? 1 : 0)")
-        }
+        if includeSwarm { params.append("include_swarm=1") }
         let query = params.isEmpty ? "" : "?" + params.joined(separator: "&")
         return try await get("/v1/sessions/\(id)\(query)", timeout: 120)
     }
 
     func swarm(_ coord: String) async throws -> SwarmDetail {
         struct Wrapped: Decodable, Sendable { var swarm: SwarmDetail }
-        let raw = try await data("/v1/swarms/\(coord)", timeout: 60)
-        if let wrapped = try? await Self.decode(Wrapped.self, from: raw) {
-            return wrapped.swarm
-        }
-        do {
-            return try await Self.decode(SwarmDetail.self, from: raw)
-        } catch let error as DecodingError {
-            Self.reportDecode(error, path: "/v1/swarms/\(coord)", data: raw, response: URLResponse())
-            throw error
-        }
+        return try await get("/v1/swarms/\(coord)", as: Wrapped.self, timeout: 60).swarm
     }
 
     func meta() async throws -> Meta { try await get("/v1/meta") }
@@ -248,12 +270,12 @@ struct API {
         return try await get("/v1/sessions/\(session)/items/\(id)", as: R.self).item
     }
 
-    /// `mode`: "chat" or "claude" (a Claude Code conversation).
-    func create(text: String, cwd: String?, model: String?, mode: String, attachments: [Attachment]) async throws -> SessionSummary {
+    /// `mode`: "chat" (the default Antigravity account) or an engine id of either engine
+    /// ("claude", "claude-code", "claude-code-2", "antigravity-2").
+    func create(text: String, model: String?, mode: String, attachments: [Attachment]) async throws -> SessionSummary {
         struct R: Decodable, Sendable { var session: SessionSummary }
         var body: [String: Any] = ["text": text]
-        if mode == "claude" { body["engine"] = "claude" }
-        if let cwd { body["cwd"] = cwd }
+        if mode != "chat" { body["engine"] = mode }
         if let model { body["model"] = model }
         if !attachments.isEmpty { body["attachments"] = Self.encode(attachments) }
         let data = try await post("/v1/sessions", body, timeout: 300)
@@ -302,12 +324,14 @@ struct API {
         try await post("/v1/sessions/\(sessionID)/read", body, timeout: 20)
     }
 
-    func updatePresence(deviceID: String, activeSession: String?, active: Bool) async throws {
+    func updatePresence(deviceID: String, activeSession: String?, active: Bool, liveVisible: Bool? = nil, liveSessions: [String]? = nil) async throws {
         var body: [String: Any] = [
             "device_id": deviceID,
             "active": active,
         ]
         body["active_session"] = activeSession ?? NSNull()
+        if let liveVisible { body["live_visible"] = liveVisible }
+        if let liveSessions { body["live_sessions"] = liveSessions }
         try await post("/v1/presence", body, timeout: 15)
     }
 
@@ -339,12 +363,14 @@ struct API {
         try await postBackground("/v1/sessions/\(sessionID)/read", body, timeout: 15)
     }
 
-    nonisolated static func updateBackgroundPresence(deviceID: String, activeSession: String?, active: Bool) async throws {
+    nonisolated static func updateBackgroundPresence(deviceID: String, activeSession: String?, active: Bool, liveVisible: Bool? = nil, liveSessions: [String]? = nil) async throws {
         var body: [String: Any] = [
             "device_id": deviceID,
             "active": active,
         ]
         body["active_session"] = activeSession ?? NSNull()
+        if let liveVisible { body["live_visible"] = liveVisible }
+        if let liveSessions { body["live_sessions"] = liveSessions }
         try await postBackground("/v1/presence", body, timeout: 12)
     }
 
@@ -443,12 +469,53 @@ struct API {
         return try await get("/v1/sessions/\(sessionID)/artifacts/\(encoded)", as: ArtifactDetailResponse.self)
     }
 
-    /// A text file on the work Mac, for a `file://` link in an answer.
-    func localFile(_ path: String) async throws -> LocalFile {
+    /// The machine a conversation runs on: known from any answer about it, else asked of swarmd with the lightest
+    /// read (a link tapped in a chat whose first page has not come yet, or opened at launch).
+    func resolveMachine(of id: String?) async -> String? {
+        guard let id, !id.isEmpty else { return nil }
+        if let machine = Self.machine(of: id) { return machine }
+        guard let req = try? request("/v1/sessions/\(id)?slim=1&limit=1&include_swarm=0", timeout: 15) else { return nil }
+        _ = try? await load(req)
+        return Self.machine(of: id)
+    }
+
+    /// The machine that has a linked file: swarmd asks each machine in turn and names the one that answered.
+    func fileMachine(_ path: String) async -> String? {
         var allowed = CharacterSet.urlQueryAllowed
         allowed.remove(charactersIn: "&+=#?")
         let q = path.addingPercentEncoding(withAllowedCharacters: allowed) ?? path
-        return try await get("/v1/file?path=\(q)", as: LocalFile.self)
+        guard let req = try? request("/v1/file?path=\(q)", timeout: 20),
+              let (_, response) = try? await load(req) else { return nil }
+        return (response as? HTTPURLResponse)?.value(forHTTPHeaderField: "X-Agentix-Machine")
+    }
+
+    /// A file or directory on whichever machine has it (swarmd asks each, with R2 fallback for `~/artifacts/`).
+    func localFile(_ path: String, machine: String? = nil, offset: Int = 0, limit: Int? = nil, tail: Bool = false) async throws -> LocalFile {
+        var allowed = CharacterSet.urlQueryAllowed
+        allowed.remove(charactersIn: "&+=#?")
+        let q = path.addingPercentEncoding(withAllowedCharacters: allowed) ?? path
+        let on = machine.flatMap { $0.addingPercentEncoding(withAllowedCharacters: allowed) }.map { "&machine=\($0)" } ?? ""
+        var extra = ""
+        if offset > 0 { extra += "&offset=\(offset)" }
+        if let limit, limit > 0 { extra += "&limit=\(limit)" }
+        if tail { extra += "&tail=1" }
+        return try await get("/v1/file?path=\(q)\(on)\(extra)", as: LocalFile.self)
+    }
+
+    /// Read-only listing or single-member extraction for `.zip` / `.tar` archives.
+    func archiveInfo(_ path: String, machine: String? = nil, member: String? = nil) async throws -> ArchiveResponse {
+        var allowed = CharacterSet.urlQueryAllowed
+        allowed.remove(charactersIn: "&+=#?")
+        let q = path.addingPercentEncoding(withAllowedCharacters: allowed) ?? path
+        let on = machine.flatMap { $0.addingPercentEncoding(withAllowedCharacters: allowed) }.map { "&machine=\($0)" } ?? ""
+        let mem = member.flatMap { $0.addingPercentEncoding(withAllowedCharacters: allowed) }.map { "&member=\($0)" } ?? ""
+        return try await get("/v1/archive?path=\(q)\(on)\(mem)", as: ArchiveResponse.self)
+    }
+
+    /// Direct URL and auth headers for streaming `/v1/fs/...` resources (e.g. AVURLAsset with HTTP Range).
+    func rawResourceRequest(_ rawPath: String) -> (url: URL, headers: [String: String])? {
+        guard let req = try? request(rawPath), let url = req.url else { return nil }
+        return (url, req.allHTTPHeaderFields ?? [:])
     }
 
     func artifactFeedback(_ sessionID: String, relPath: String, action: String, text: String? = nil) async throws -> ArtifactFeedbackResponse {
@@ -462,79 +529,84 @@ struct API {
     /// The live event stream on its own URLSession and background decoding task.
     /// Sends `v=3`: incremental `swarm_board` appends and `swarm_members_delta` (only the members that
     /// changed) instead of the whole member list on every change (an older runner treats it as `v=2`).
-    func events(since: Int, boot: String) -> AsyncThrowingStream<ServerEvent, Error> {
+    /// Yields batches via `EventBatchQueue`: single live events arrive with zero delay while replay
+    /// bursts coalesce into one batch per MainActor turn.
+    func events(since: Int, boot: String) -> EventBatchStream<ServerEvent> {
+        let queue = EventBatchQueue<ServerEvent>()
         let req: URLRequest
         do {
             req = try request("/v1/events?v=3&since=\(since)&boot=\(boot)", timeout: 45)
         } catch {
-            return AsyncThrowingStream { $0.finish(throwing: error) }
+            queue.finish(throwing: error)
+            return EventBatchStream(queue: queue)
         }
         let session = Self.sseSession
-        return AsyncThrowingStream { continuation in
-            let task = Task.detached(priority: .utility) {
-                let decoder = Self.makeDecoder()
-                let start = Date()
-                var last = start
-                var maxGap = 0.0
-                var events = 0
-                var connected = false
-                func finish(_ how: String, _ error: Error?) {
-                    var data: [String: Any] = ["ended": how, "events": events, "connected": connected,
-                                               "max_gap_ms": (maxGap * 1000).rounded()]
-                    if let error {
-                        data["error"] = String(describing: error).prefix(300).description
-                        if let u = error as? URLError { data["code"] = u.code.rawValue }
-                    }
-                    Telemetry.log("sse_end", ms: Date().timeIntervalSince(start) * 1000, data)
+        let task = Task.detached(priority: .utility) { [weak queue] in
+            let decoder = Self.makeDecoder()
+            let start = Date()
+            var last = start
+            var maxGap = 0.0
+            var events = 0
+            var connected = false
+            func finish(_ how: String, _ error: Error?) {
+                var data: [String: Any] = ["ended": how, "events": events, "connected": connected,
+                                           "max_gap_ms": (maxGap * 1000).rounded()]
+                if let error {
+                    data["error"] = String(describing: error).prefix(300).description
+                    if let u = error as? URLError { data["code"] = u.code.rawValue }
                 }
-                do {
-                    let (bytes, response) = try await session.bytes(for: req)
-                    if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
-                        throw APIError.status(http.statusCode, "")
-                    }
-                    connected = true
-                    Telemetry.log("sse_connect", ms: Date().timeIntervalSince(start) * 1000)
-                    last = Date()
-                    var eventName: String?
-                    for try await line in bytes.lines {
-                        let gap = Date().timeIntervalSince(last)
-                        last = Date()
-                        maxGap = max(maxGap, gap)
-                        // the runner pings every 15 s: a longer silence means the link held the bytes back.
-                        if gap > 25 { Telemetry.log("sse_stall", ms: gap * 1000) }
-                        if line.isEmpty {
-                            eventName = nil
-                            continue
-                        }
-                        if line.hasPrefix("event:") {
-                            eventName = line.dropFirst(6).trimmingCharacters(in: .whitespaces)
-                            continue
-                        }
-                        guard line.hasPrefix("data:") else { continue }
-                        let json = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
-                        if var event = try? decoder.decode(ServerEvent.self, from: Data(json.utf8)) {
-                            if event.type == nil || event.type?.isEmpty == true {
-                                event.type = eventName
-                            }
-                            eventName = nil
-                            events += 1
-                            Trace.log("sse", ["type": event.type ?? "", "seq": event.seq ?? -1, "session": event.session ?? "",
-                                              "upsert": event.upsert?.count ?? 0, "remove": event.remove?.count ?? 0,
-                                              "working": event.state.map { $0.working } ?? NSNull(),
-                                              "members": event.members?.map { "\($0.name):\($0.state)" } ?? []])
-                            continuation.yield(event)
-                        }
-                    }
-                    finish("closed", nil)
-                    continuation.finish()
-                } catch {
-                    finish(error is CancellationError || Task.isCancelled ? "cancelled" : "error", error)
-                    continuation.finish(throwing: error)
-                }
+                Telemetry.log("sse_end", ms: Date().timeIntervalSince(start) * 1000, data)
             }
-            continuation.onTermination = { _ in task.cancel() }
+            do {
+                let (bytes, response) = try await session.bytes(for: req)
+                if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+                    throw APIError.status(http.statusCode, "")
+                }
+                connected = true
+                Telemetry.log("sse_connect", ms: Date().timeIntervalSince(start) * 1000)
+                last = Date()
+                var eventName: String?
+                for try await line in bytes.lines {
+                    guard let queue else {
+                        finish("cancelled", nil)
+                        return
+                    }
+                    let gap = Date().timeIntervalSince(last)
+                    last = Date()
+                    maxGap = max(maxGap, gap)
+                    // the runner pings every 15 s: a longer silence means the link held the bytes back.
+                    if gap > 25 { Telemetry.log("sse_stall", ms: gap * 1000) }
+                    if line.isEmpty {
+                        eventName = nil
+                        continue
+                    }
+                    if line.hasPrefix("event:") {
+                        eventName = line.dropFirst(6).trimmingCharacters(in: .whitespaces)
+                        continue
+                    }
+                    guard line.hasPrefix("data:") else { continue }
+                    let json = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
+                    if var event = try? decoder.decode(ServerEvent.self, from: Data(json.utf8)) {
+                        if event.type == nil || event.type?.isEmpty == true {
+                            event.type = eventName
+                        }
+                        eventName = nil
+                        events += 1
+                        Trace.log("sse", ["type": event.type ?? "", "seq": event.seq ?? -1, "session": event.session ?? "",
+                                          "upsert": event.upsert?.count ?? 0, "remove": event.remove?.count ?? 0,
+                                          "working": event.state.map { $0.working } ?? NSNull(),
+                                          "members": event.members?.map { "\($0.name):\($0.state)" } ?? []])
+                        queue.push(event)
+                    }
+                }
+                finish("closed", nil)
+                queue?.finish()
+            } catch {
+                finish(error is CancellationError || Task.isCancelled ? "cancelled" : "error", error)
+                queue?.finish(throwing: error)
+            }
         }
+        queue.setOnCancel { task.cancel() }
+        return EventBatchStream(queue: queue)
     }
-
-
 }

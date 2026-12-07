@@ -21,13 +21,14 @@
   ].join(",");
   const ROW = [
     ".checklist", ".artifact-card", ".home-active-row", ".question-opt", ".question-btn", ".earlier-btn",
-    ".live-area", ".pop-item", ".bpanel-row[data-open-board-msg]", ".bm", ".msg-context-menu [role=menuitem]",
+    ".live-card", ".pop-item", ".bpanel-row[data-open-board-msg]", ".bm", ".msg-context-menu [role=menuitem]",
   ].join(",");
   const FIELD = ".composer-box";
   const DIM = [
     ".md-copy-btn", ".md-carousel-btn", ".md-carousel-dot", ".att-remove", ".att-thumb-btn",
     ".pending-retry", ".pending-discard", ".empty-retry",
     ".user-media-tile", ".pending-media-tile", ".member-ref", ".md a", ".board-who[role=link]", "[data-open-member]",
+    ".live-status-btn", ".live-head",
   ].join(",");
 
   // UIControl keeps tracking a touch this far outside its bounds before it counts as outside.
@@ -35,10 +36,16 @@
   // UIScrollView's delaysContentTouches waits about this long before highlighting.
   const SCROLL_DELAY = 90;
 
+  const isInteractive = (el) => {
+    if (!el || !el.isConnected || el.disabled || el.getAttribute("aria-disabled") === "true") return false;
+    const cs = getComputedStyle(el);
+    return cs.visibility !== "hidden" && cs.display !== "none" && cs.pointerEvents !== "none";
+  };
   const find = (target) => {
     if (!target || !target.closest) return null;
     const el = target.closest(`${LIQUID},${ROW},${DIM},${FIELD}`);
-    if (!el || el.disabled || el.getAttribute("aria-disabled") === "true") return null;
+    if (!isInteractive(el)) return null;
+    if (el.classList.contains("live-head") && target.closest(".live-avatar")) return null;
     const kind = el.matches(LIQUID) ? "liquid" : el.matches(ROW) ? "row" : el.matches(FIELD) ? "field" : "dim";
     return { el, kind };
   };
@@ -175,6 +182,15 @@
 
   let suppressClick = null;
 
+  function releaseCapture(el, pointerId) {
+    if (!el || pointerId === null || pointerId === undefined) return;
+    try {
+      if (!el.hasPointerCapture || el.hasPointerCapture(pointerId)) {
+        el.releasePointerCapture(pointerId);
+      }
+    } catch (_) {}
+  }
+
   // Let go of every control still held by a pointer other than `keep`. WebKit does not always finish
   // a touch that its own text interaction takes over (caret placement, loupe, selection, the keyboard
   // coming up): neither pointerup nor pointercancel arrives, and the composer box stayed lit until it
@@ -185,7 +201,9 @@
     let changed = false;
     for (const s of springs.values()) {
       if (s.pointer === null || s.pointer === keep) continue;
+      const pid = s.pointer;
       s.pointer = null;
+      releaseCapture(s.el, pid);
       clearTimeout(s.fieldTimer);
       settle(s);
       changed = true;
@@ -217,7 +235,10 @@
       s.grows = kind === "field" && !el.contains(document.activeElement);
       if (kind !== "field") el.style.willChange = "translate, scale";
       if (!s.glow.isConnected) el.appendChild(s.glow);
-      if (kind === "liquid") try { el.setPointerCapture(e.pointerId); } catch (_) {}
+      // Do not call el.setPointerCapture(e.pointerId): document-level capture listeners already
+      // track drags across the viewport, and on iPadOS trackpad (indirect mouse pointerId 1)
+      // WebKit can leave capture stuck on a button that hides itself on click (e.g. .voice-btn
+      // under .voice-active), hijacking all later clicks on the page.
       clearTimeout(s.fieldTimer);
       if (kind === "field") {
         const id = e.pointerId;
@@ -235,6 +256,10 @@
   }, true);
 
   document.addEventListener("pointermove", (e) => {
+    if (e.isTrusted && e.pointerType === "mouse" && e.buttons === 0) {
+      end(e, true);
+      return;
+    }
     if (held && held.pointer === e.pointerId) {
       // A finger that drifts is a scroll in the making; the scroll itself sends pointercancel.
       if (Math.hypot(e.clientX - held.x, e.clientY - held.y) > 10 && !held.lit) releaseHeld(false);
@@ -261,7 +286,9 @@
     if (held && held.pointer === e.pointerId) releaseHeld(!cancelled);
     for (const s of springs.values()) {
       if (s.pointer !== e.pointerId) continue;
+      const pid = s.pointer;
       s.pointer = null;
+      releaseCapture(s.el, pid);
       clearTimeout(s.fieldTimer);
       if (s.kind === "field") { settle(s); run(); continue; }
       const hit = !cancelled && within(s.rect, e.clientX, e.clientY, CANCEL_MARGIN);
@@ -275,7 +302,7 @@
         let clicked = false;
         const mark = () => { clicked = true; };
         el.addEventListener("click", mark, { once: true, capture: true });
-        setTimeout(() => { el.removeEventListener("click", mark, true); if (!clicked && el.isConnected) el.click(); }, 60);
+        setTimeout(() => { el.removeEventListener("click", mark, true); if (!clicked && isInteractive(el)) el.click(); }, 60);
       }
       settle(s);
       run();
@@ -298,4 +325,8 @@
     }
     suppressClick = null;
   }, true);
+
+  window.SwarmPress = {
+    cancelAll: () => releaseStale(null),
+  };
 })();

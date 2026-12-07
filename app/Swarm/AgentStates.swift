@@ -111,3 +111,79 @@ struct AgentStates: Equatable {
         return pinAsking ? .asking : nil
     }
 }
+
+extension AgentStates {
+    /// Sets only whether `id` waits on a question, keeping what else it last reported: a coordinator's row
+    /// names its asking workers (`asking_workers`) before any of them reported anything here. A worker
+    /// with no report yet is only ever marked asking, never idle. Returns whether anything changed.
+    @discardableResult
+    mutating func asking(_ id: String, _ asking: Bool, seq: Int? = nil) -> Bool {
+        let r = reports[id]
+        guard r != nil || asking, r?.asking != asking else { return false }
+        return report(id, working: r?.working ?? false, pose: r?.pose, asking: asking, seq: seq)
+    }
+}
+
+/// Workers waiting on a question, by the coordinator they work for (app-bugs#100). The chat list floats an
+/// unpinned one under its coordinator's row until it is answered, so the user sees who asks even before he
+/// opened that group and when the worker runs on another machine. It is never a pin: nothing here is
+/// written to `pinned_workers`, the menu still offers Pin, and the Overview's order does not read it.
+///
+/// Who works for whom comes from the coordinator's row (`asking_workers`, which swarmd completes with the
+/// workers of other machines) and from each worker's own report (its `swarm`); whether one still asks is
+/// `AgentStates`, like every other mark.
+struct AskingWorkers: Equatable {
+    struct Owner: Hashable {
+        var coord: String
+        var name: String
+    }
+
+    private(set) var owners: [String: Owner] = [:]
+
+    func coordinator(of id: String) -> String? { owners[id]?.coord }
+
+    /// Learns from what a conversation says of itself. Returns the coordinators whose asking workers may have changed.
+    mutating func learn(_ s: SessionSummary) -> Set<String> {
+        var touched: Set<String> = []
+        for w in s.askingWorkers ?? [] where w.id != s.id {
+            let name = w.name.isEmpty ? (owners[w.id]?.name ?? "worker") : w.name
+            if owners[w.id] != Owner(coord: s.id, name: name) { owners[w.id] = Owner(coord: s.id, name: name) }
+            touched.insert(s.id)
+        }
+        if s.askingWorkers != nil { touched.insert(s.id) }
+        if let coord = s.swarm, !coord.isEmpty, coord != s.id, !s.isSubagent {
+            let name = s.title.isEmpty ? (owners[s.id]?.name ?? "worker") : s.title
+            if let old = owners[s.id]?.coord, old != coord { touched.insert(old) }
+            owners[s.id] = Owner(coord: coord, name: name)
+            touched.insert(coord)
+        }
+        return touched
+    }
+
+    /// The asking workers of `coord`: its loaded swarm's members (`members`, with their own names) first,
+    /// then those learned here. `state` is `AppModel.agentState`; an archived member never shows.
+    /// `previous` keeps the order rows already show in: a new one is only ever added below.
+    func of(_ coord: String, members: [Member], previous: [PinnedWorker] = [],
+            state: (String, Member?) -> AgentState?) -> [PinnedWorker] {
+        var now: [PinnedWorker] = []
+        var seen: Set<String> = [coord]
+        for m in members where !m.isSubagent {
+            guard let id = m.conversation, seen.insert(id).inserted else { continue }
+            if state(id, m) == .asking { now.append(PinnedWorker(id: id, name: m.label, asking: true)) }
+        }
+        for (id, o) in owners.sorted(by: { $0.key < $1.key }) where o.coord == coord && seen.insert(id).inserted {
+            if state(id, nil) == .asking { now.append(PinnedWorker(id: id, name: o.name, asking: true)) }
+        }
+        let byID = Dictionary(now.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        let kept = previous.compactMap { byID[$0.id] }
+        let keptIDs = Set(kept.map(\.id))
+        return kept + now.filter { !keptIDs.contains($0.id) }
+    }
+
+    /// What the chat list floats under a coordinator: its asking workers that are not pinned there. A
+    /// pinned one lights its own pinned row instead, never a second row.
+    static func floating(_ asking: [PinnedWorker], pinned: [PinnedWorker]) -> [PinnedWorker] {
+        let pins = Set(pinned.map(\.id))
+        return asking.filter { !pins.contains($0.id) }
+    }
+}

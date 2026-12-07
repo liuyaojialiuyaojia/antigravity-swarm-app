@@ -23,7 +23,6 @@ struct BoardPane: View {
     private var themeName: String { colorScheme == .dark ? "dark" : "light" }
 
     private var coordinator: [String: Any] {
-        let summary = model.summary(swarm.id)
         let look = model.look(of: swarm.id)
         return [
             "name": "coordinator",

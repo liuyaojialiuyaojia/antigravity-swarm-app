@@ -51,7 +51,7 @@ enum Prefs {
     static let hideRevive = "hideRevive"
     static let showAgentMessages = "showAgentMessages"
     /// Kept on the runner and shared by every device (AppModel.syncSharedPrefs), where agents can change them too
-    /// (the board's `settings` tool). The microphone stays on each device.
+    /// (the board's `settings` tool).
     static let shared = [appearance, textScale, hideThinking, showEvents, hideRevive, showAgentMessages]
 
     /// A shared setting as this device holds it; nil when it was never set here.
@@ -76,47 +76,46 @@ enum Prefs {
     }
 }
 
-/// What the panes read from the runner: agy's settings and the quota.
-@Observable @MainActor
+/// What the panes read from the runner: agy's settings and the quota, each loaded, failing and shown
+/// on its own (the hub's `/v1/usage` sums every machine and takes seconds, `/v1/settings` does not).
+@MainActor
 final class SettingsData {
-    var usage: Usage?
-    var config: AgyConfig?
-    var error: String?
-    var loading = false
-    private var loaded = false
+    let config = SharedFetch<AgyConfig>()
+    let usage = SharedFetch<Usage>()
 
+    /// What is still missing (first open, or after a failure); joins requests already in flight.
     func loadOnce(_ model: AppModel) async {
-        guard !loaded, !loading else { return }
-        await load(model)
+        await load(model, refresh: false)
     }
 
-    func load(_ model: AppModel) async {
-        loading = true
-        defer { loading = false }
-        error = nil
-        async let u: Result<Usage, Error> = {
-            do { return .success(try await model.api.usage()) } catch { return .failure(error) }
-        }()
-        do {
-            config = try await model.api.config()
-            if let q = config?.settings.first(where: { $0.key == "queuedMessages" })?.choice {
+    /// Pull to refresh: fetches both again.
+    func load(_ model: AppModel, refresh: Bool = true) async {
+        let c = loadConfig(model, refresh: refresh)
+        let u = loadUsage(model, refresh: refresh)
+        await c?.value
+        await u?.value
+    }
+
+    @discardableResult
+    func loadUsage(_ model: AppModel, refresh: Bool) -> Task<Void, Never>? {
+        usage.load(refresh: refresh) { try await model.api.usage() }
+    }
+
+    private func loadConfig(_ model: AppModel, refresh: Bool) -> Task<Void, Never>? {
+        config.load(refresh: refresh) {
+            let config = try await model.api.config()
+            if let q = config.settings.first(where: { $0.key == "queuedMessages" })?.choice {
                 model.meta?.steering = (q != "queue")
             }
-            loaded = true
-        } catch {
-            self.error = error.localizedDescription
-        }
-        switch await u {
-        case .success(let value): usage = value
-        case .failure(let failure): if self.error == nil { self.error = failure.localizedDescription }
+            return config
         }
     }
 
     func save(_ model: AppModel, _ key: String, _ value: Any) {
         // Show the change at once; the server's answer is the truth.
-        if let i = config?.settings.firstIndex(where: { $0.key == key }) {
-            if let b = value as? Bool { config?.settings[i].on = b }
-            if let s = value as? String { config?.settings[i].choice = s }
+        if let i = config.value?.settings.firstIndex(where: { $0.key == key }) {
+            if let b = value as? Bool { config.value?.settings[i].on = b }
+            if let s = value as? String { config.value?.settings[i].choice = s }
         }
         if key == "defaultModel", let s = value as? String {
             model.meta?.model = s
@@ -127,17 +126,17 @@ final class SettingsData {
         }
         Task {
             do {
-                config = try await model.api.setConfig(key, value)
-                error = nil
+                config.value = try await model.api.setConfig(key, value)
+                config.error = nil
             } catch {
-                self.error = error.localizedDescription
-                config = try? await model.api.config()
+                if !isCancellation(error) { config.error = error.localizedDescription }
+                if let fresh = try? await model.api.config() { config.value = fresh }
             }
         }
     }
 
     /// The tightest of the limits that run out, for the Usage row's trailing value.
-    var lowest: UsageLimit? { usage?.accounts.flatMap(\.limits).filter(\.key).min { $0.remaining < $1.remaining } }
+    var lowest: UsageLimit? { usage.value?.accounts.flatMap(\.limits).filter(\.key).min { $0.remaining < $1.remaining } }
 }
 
 // MARK: iPhone and iPad
@@ -190,8 +189,10 @@ struct SettingsView: View {
                         .keyboardShortcut(.cancelAction)
                 }
             }
-            .task { await data.loadOnce(model) }
         }
+        // On the sheet, not the list inside the stack: pushing a pane takes the list off screen,
+        // which cancels a `.task` attached to it (app-bugs#136).
+        .task { await data.loadOnce(model) }
         .preferredColorScheme(Prefs.colorScheme(appearance))
     }
 
@@ -227,10 +228,19 @@ struct SettingsPaneContent: View {
         case .connection: ConnectionPane()
         case .about: AboutPane(data: data)
         }
-        if let error = data.error, pane != .display {
+        if let error {
             SettingsSection {
                 Text(error).font(.footnote).foregroundStyle(.red)
             }
+        }
+    }
+
+    /// Only the failure of what this pane shows.
+    private var error: String? {
+        switch pane {
+        case .general, .about: data.config.error
+        case .usage: data.usage.error
+        case .display, .connection: nil
         }
     }
 }
@@ -240,7 +250,6 @@ private struct GeneralPane: View {
     @Environment(\.scenePhase) private var scenePhase
     let data: SettingsData
     private var notifications: NotificationManager { NotificationManager.shared }
-
 
     var body: some View {
         SettingsSection {
@@ -252,15 +261,15 @@ private struct GeneralPane: View {
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {
                 notifications.refreshAuthorizationStatus()
-                }
+            }
         }
-        if let config = data.config {
+        if let config = data.config.value {
             let settings = config.settings
             let model = settings.filter { $0.key == "defaultModel" }
             let choices = settings.filter { $0.key != "defaultModel" && $0.options != nil }
             let switches = settings.filter { $0.options == nil }
             if !model.isEmpty {
-                SettingsSection(footer: "New chats and swarms start with this model.") {
+                SettingsSection(footer: "New chats start with this model.") {
                     ForEach(model) { row($0) }
                 }
             }
@@ -271,7 +280,7 @@ private struct GeneralPane: View {
                 ForEach(switches) { row($0, first: $0.key == switches.first?.key) }
             }
         } else {
-            SettingsLoading(data: data)
+            SettingsLoading(error: data.config.error)
         }
     }
 
@@ -393,12 +402,12 @@ private struct UsagePane: View {
     let data: SettingsData
 
     var body: some View {
-        if let usage = data.usage {
+        if let usage = data.usage.value {
             ForEach(usage.accounts) { account in
                 UsageAccountSection(account: account)
             }
         } else {
-            SettingsLoading(data: data)
+            SettingsLoading(error: data.usage.error)
         }
     }
 }
@@ -530,7 +539,7 @@ private struct ConnectionPane: View {
             SettingsButtons {
                 Button("Reconnect") {
                     apply()
-                    model.restart()
+                    model.restart(fresh: true)
                 }
                 Button("Reset to Default") {
                     base = API.defaultBase
@@ -561,7 +570,7 @@ private struct AboutPane: View {
     var body: some View {
         SettingsSection {
             SettingsRow("Agentix") { Text(AboutInfo.version).foregroundStyle(.secondary) }
-            if let config = data.config {
+            if let config = data.config.value {
                 SettingsRow("Antigravity CLI") { Text(config.version).foregroundStyle(.secondary) }
                 if !config.trusted.isEmpty {
                     SettingsRow("Trusted Folders", stacked: true) {
@@ -574,8 +583,6 @@ private struct AboutPane: View {
                 }
             }
         }
-        SettingsSection {
-        }
     }
 }
 
@@ -587,10 +594,11 @@ enum AboutInfo {
     }
 }
 
+/// A spinner while the pane's data is on its way; nothing once it failed (the pane shows the error).
 private struct SettingsLoading: View {
-    let data: SettingsData
+    let error: String?
     var body: some View {
-        if data.error == nil {
+        if error == nil {
             SettingsSection { ProgressView().frame(maxWidth: .infinity) }
         }
     }
@@ -840,6 +848,7 @@ struct Checkbox: UIViewRepresentable {
 /// that fits them.
 struct MacSettingsWindow: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.dismissWindow) private var dismissWindow
     @State private var data = SettingsData()
     @AppStorage("settingsPane") private var paneID = SettingsPane.general.rawValue
     @AppStorage(Prefs.appearance) private var appearance = "system"
@@ -861,9 +870,17 @@ struct MacSettingsWindow: View {
         .background(SettingsWindowChrome(pane: pane, height: height) { paneID = $0.rawValue })
         .task { await data.loadOnce(model) }
         .onChange(of: pane) { _, p in
-            if p == .usage { Task { await data.load(model) } }
+            if p == .usage { data.loadUsage(model, refresh: true) }
         }
         .preferredColorScheme(Prefs.colorScheme(appearance))
+        .background {
+            Button("Close") { dismissWindow(id: "settings") }
+                .keyboardShortcut("w", modifiers: .command)
+                .hidden()
+            Button("Close") { dismissWindow(id: "settings") }
+                .keyboardShortcut(.cancelAction)
+                .hidden()
+        }
     }
 }
 

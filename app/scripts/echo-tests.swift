@@ -54,5 +54,78 @@ d = SessionDetail(state: state(), items: [user("s6", "继续", ts: 800, ord: 6)]
 d.apply(upsert: [qItem], remove: [])
 check(d.items.count == 2 && d.items.last?.queued == true, "queued repeat must not be dropped as echo")
 
+// --- Stale live error cleanup (app-bugs#58) ---
+
+func makeItem(_ id: String, kind: String, text: String = "", ts: Double? = nil, ord: Double, live: Bool? = nil, local: String? = nil) -> Item {
+    Item(id: id, ord: ord, kind: kind, text: text, ts: ts, live: live, local: local)
+}
+
+// 1. Cross-machine move / runner restart: old live error stays in cache, new runner upserts a new reply without removing old live id.
+d = SessionDetail(state: state(), items: [
+    user("s10", "old msg", ts: 900, ord: 40),
+    makeItem("live42", kind: "error", text: "Internal error: You've hit your 5-hour limit", ts: 905, ord: 2_100_000_042, live: true),
+])
+d.apply(upsert: [
+    user("s11", "接下来你都先派遣 neon agent 吧", ts: 1200, ord: 44),
+    makeItem("s12a", kind: "agent", text: "好，今天起我派的活一律用 neon。", ts: 1210, ord: 49),
+], remove: [])
+check(d.items.map(\.id) == ["s10", "s11", "s12a"], "stale live error dropped when newer reply arrives: \(d.items.map(\.id))")
+
+// 2. Old live error is dropped as soon as a newer thought or tool step arrives.
+d = SessionDetail(state: state(), items: [
+    makeItem("live43", kind: "error", text: "Internal error", ts: 1000, ord: 2_100_000_043, live: true),
+])
+d.apply(upsert: [makeItem("s20t", kind: "thought", text: "thinking", ts: 1002, ord: 80)], remove: [])
+check(d.items.map(\.id) == ["s20t"], "stale live error dropped when newer thought arrives: \(d.items.map(\.id))")
+
+// 3. Old live error is dropped as soon as a new non-queued sending/live user message starts a new turn.
+d = SessionDetail(state: state(), items: [
+    makeItem("live44", kind: "error", text: "Internal error", ts: 1000, ord: 2_100_000_044, live: true),
+])
+d.apply(upsert: [user("local9", "retry", ts: 1001, ord: 3_000_000_009, local: "sending")], remove: [])
+check(d.items.map(\.id) == ["local9"], "stale live error dropped when user starts a new turn: \(d.items.map(\.id))")
+
+// 4. Current failed turn's live error is NOT dropped by its own turn's earlier user/thought/tool items
+//    or by its own user message landing slightly after the error, nor by a failed local message or queued item.
+var queuedMsg = user("live50", "later", ts: 1005, ord: 2_050_000_050, live: true)
+queuedMsg.queued = true
+d = SessionDetail(state: state(), items: [
+    user("s30", "ask", ts: 998, ord: 120),
+    makeItem("s31t", kind: "thought", text: "trying", ts: 999, ord: 124),
+    makeItem("s32", kind: "tool", text: "", ts: 999.5, ord: 128),
+    makeItem("s33", kind: "error", text: "api error", ts: 1000, ord: 132),
+])
+d.apply(upsert: [
+    makeItem("live45", kind: "error", text: "Internal error", ts: 1000, ord: 2_100_000_045, live: true),
+    user("s34", "same turn late flush", ts: 1000.5, ord: 136),
+    user("local10", "offline", ts: 1005, ord: 3_000_000_010, local: "failed"),
+    queuedMsg,
+], remove: [])
+check(d.items.contains(where: { $0.id == "live45" }), "current turn live error must remain visible: \(d.items.map(\.id))")
+
+// 5. Persisted errors (live == nil) are part of transcript history and are NEVER dropped.
+d = SessionDetail(state: state(), items: [
+    makeItem("s40", kind: "error", text: "You've hit your 5-hour limit", ts: 900, ord: 160),
+])
+d.apply(upsert: [makeItem("s41a", kind: "agent", text: "done", ts: 1200, ord: 165)], remove: [])
+check(d.items.map(\.id) == ["s40", "s41a"], "persisted error must stay in history: \(d.items.map(\.id))")
+
+// 6. A newer live error supersedes an older live error instead of stacking two at the bottom.
+d = SessionDetail(state: state(), items: [
+    makeItem("live46", kind: "error", text: "old error", ts: 1000, ord: 2_100_000_046, live: true),
+])
+d.apply(upsert: [
+    makeItem("live47", kind: "error", text: "new error", ts: 1010, ord: 2_100_000_047, live: true),
+], remove: [])
+check(d.items.map(\.id) == ["live47"], "newer live error supersedes older live error: \(d.items.map(\.id))")
+
+// 7. Full refresh (AppModel.load) calling dropStaleLiveErrors directly also clears a stale live error.
+d = SessionDetail(state: state(), items: [
+    makeItem("s50a", kind: "agent", text: "fresh reply", ts: 1500, ord: 201),
+    makeItem("live48", kind: "error", text: "stale", ts: 1000, ord: 2_100_000_048, live: true),
+])
+d.dropStaleLiveErrors()
+check(d.items.map(\.id) == ["s50a"], "dropStaleLiveErrors clears stale error on full load: \(d.items.map(\.id))")
+
 print(failures == 0 ? "echo tests: ok" : "echo tests: \(failures) failed")
 exit(failures == 0 ? 0 : 1)

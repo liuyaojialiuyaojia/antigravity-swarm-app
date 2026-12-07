@@ -113,7 +113,7 @@ struct MembersView: View {
                 Color.paper
             } else {
                 PhoneMemberPane(swarm: swarm, conversation: id)
-                    .overlay(alignment: .top) { topBar { workerCapsule(conversationID: id) } }
+                    .overlay(alignment: .top) { topBar { workerTitle(conversationID: id) } }
             }
         case .web(let id):
             if let tab = nav.webTabs[id] {
@@ -122,15 +122,31 @@ struct MembersView: View {
                 Color.paper
             }
         case .artifact(let relPath):
-            PhoneArtifactPage(sessionID: nav.artifactSessionID ?? scopeID, relPath: relPath, scopeID: scopeID)
+            if !isTop, isDocPane(top) {
+                Color.paper
+            } else {
+                PhoneArtifactPage(sessionID: nav.artifactSessionID ?? scopeID, relPath: relPath, scopeID: scopeID)
+            }
         case .file(let ref):
-            PhoneFilePage(ref: ref, scopeID: scopeID)
+            if !isTop, isDocPane(top) {
+                Color.paper
+            } else {
+                PhoneFilePage(ref: ref, scopeID: scopeID)
+            }
         case .reel:
             if let swarm {
                 PhoneReelPage(swarm: swarm, scopeID: scopeID)
             } else {
                 Color.paper
             }
+        }
+    }
+
+    /// Both `.artifact` and `.file` share `nav.artifactHost`, so an underneath doc layer yields cleanly.
+    private func isDocPane(_ page: Nav.Pane) -> Bool {
+        switch page {
+        case .artifact, .file: return true
+        default: return false
         }
     }
 
@@ -173,14 +189,11 @@ struct MembersView: View {
         .frame(height: Self.topBarHeight)
     }
 
-    private func workerCapsule(conversationID id: String) -> some View {
+    private func workerTitle(conversationID id: String) -> some View {
         let member = swarm?.members.first(where: { $0.conversation == id })
             ?? model.member(for: id)?.member
         let name = member?.label ?? model.summary(id).map { plain($0.title) } ?? "Agent"
-        return ChatHeader(
-            title: name, id: id, height: PaneSafariBar.circleSize, fontSize: 15,
-            titlebarInteractive: false
-        )
+        return ChatHeader(title: name, height: PaneSafariBar.circleSize, fontSize: 15)
     }
 
     private var bottomHomeIndicatorFade: some View {
@@ -197,15 +210,23 @@ struct MembersView: View {
 
 /// Compact iPhone in-place worker conversation hosted on `nav.paneHost` (strictly isolated from
 /// `nav.rootHost`) scrolling cleanly underneath `MembersView.topBar`.
+///
+/// The chat ignores the top safe area, so its web view starts at the screen's top edge while the
+/// top bar sits below the status bar. The web view's own `env(safe-area-inset-top)` is 0 there
+/// (measured on build 425: the drawer's clipped stack hands it no top inset), so a fixed
+/// `topBarHeight + 6` left the first 62 pt of the transcript, the Earlier messages button with it,
+/// under the bar (app-bugs#130). The clearance is the whole distance from the screen's top to below
+/// the bar; `ChatWebHost` subtracts whatever safe area the web view does report, as on the iPad.
 private struct PhoneMemberPane: View {
     @Environment(AppModel.self) private var model
     @Environment(Nav.self) private var nav
     let swarm: SwarmDetail?
     let conversation: String
+    @State private var windowTopInset: CGFloat = WindowTopSafeAreaObserver.initialTopInset
 
     private func applyInsets() {
-        nav.paneHost.minTopClearance = 0
-        nav.paneHost.topInset = Double(MembersView.topBarHeight + 6)
+        nav.paneHost.minTopClearance = Double(windowTopInset + MembersView.topBarHeight + 6)
+        nav.paneHost.topInset = 0
     }
 
     var body: some View {
@@ -214,8 +235,14 @@ private struct PhoneMemberPane: View {
             sharedHost: nav.paneHost,
             inPane: true
         )
+        .background {
+            WindowTopSafeAreaObserver { top in
+                if abs(top - windowTopInset) > 0.5 { windowTopInset = top }
+            }
+        }
         .onAppear { applyInsets() }
         .onChange(of: conversation) { _, _ in applyInsets() }
+        .onChange(of: windowTopInset) { _, _ in applyInsets() }
         .task(id: swarm?.id ?? conversation) {
             if let swarm, swarm.board.isEmpty {
                 await model.ensureSwarm(swarm.id)

@@ -1,20 +1,50 @@
 // The Hub Durable Object: one SQLite database, the runners' WebSockets, the MCP endpoint and the app's API.
 
-import { Board, Refusal } from "./board";
-import { Mirror, mergeSessionLists } from "./mirror";
+import { Board, Refusal, type Row } from "./board";
+import { Mirror, attachAskingWorkers, mergeSessionLists } from "./mirror";
 import { Shared } from "./shared";
+import { AppState } from "./appstate";
+import { EventLog } from "./events";
+import { Configs, Conflict, type ConfigFile } from "./configs";
 import { instructions, TOOLS } from "./prompts";
-import { channelOf } from "./text";
+import { channelOf, retried } from "./text";
+import { Telemetry, limitOf, mergeEvents, mergeSummaries } from "./telemetry";
+import { keepersFirst, mergeCalls, mergeDetail, mergeOverview } from "./plugins";
+import { mergeUsage, USAGE_CACHE_MS, type UsagePayload } from "./usage";
+import { Artifacts } from "./artifacts";
+import { artifactDirPrefixes, artifactKeys, mimeOf } from "./fspage";
 
 
 const json = (body: unknown, status = 200) => Response.json(body, { status });
 
 /** The tag of the sockets the Worker opens for the app's streams of changes (src/feed.ts). */
 const FEED = "feed";
+/** WebSocket.READY_STATE_OPEN / WebSocket.OPEN (1 in both Cloudflare Workers and Node). */
+const WS_OPEN = 1;
 
-/** What a feed socket follows, kept on the socket so it outlives hibernation: the main machine and, per machine,
- *  the id of the runner request whose stream it forwards. */
-interface FeedState { main: string; path: string; tunnels: Record<string, number> }
+/** A runner pings every 20 s; one silent for longer than this is gone, even if its socket never said so. */
+const SILENT_MS = 70_000;
+
+/** What a runner's socket carries across hibernation: whether the machine stays on, and the id of the runner request
+ *  whose stream of changes this object follows (src/events.ts). */
+interface RunnerState {
+  always_on?: boolean;
+  events?: number;
+  /** The machine new conversations start on (the cloud runtime's hello says so; its name is its own config). */
+  default?: boolean;
+  /** Started by swarmd when the default machine was gone (a Cloudflare Container): it gives way to the usual one. */
+  on_demand?: boolean;
+  /** When it was asked to give way (ms): it finishes its turns, saves its state and leaves; nothing new goes to it. */
+  handoff?: number;
+}
+
+/** How long an instance handing off may take before the usual one takes the machine anyway. */
+const HANDOFF_MS = 15 * 60_000;
+
+/** How long the default machine may be gone before swarmd starts it on demand. */
+const FALLBACK_MS = 3 * 60_000;
+/** A runner's message about a request it answers; `z` marks a deflated answer (on its head and each piece of body). */
+type Tunneled = { type: string; id: number; status?: number; headers?: Record<string, string>; data?: string; error?: string; z?: number };
 
 function toBase64(bytes: Uint8Array): string {
   let text = "";
@@ -26,13 +56,88 @@ export class Hub implements DurableObject {
   private board: Board;
   private mirror!: Mirror;
   private shared!: Shared;
+  private appStateStore?: AppState;
 
-  constructor(private ctx: DurableObjectState) {
+  private telemetryStore?: Telemetry;
+
+  /** The app's telemetry (src/telemetry.ts). */
+  private get telemetry(): Telemetry {
+    return (this.telemetryStore ??= new Telemetry(this.ctx.storage.sql as any));
+  }
+
+  private configsStore?: Configs;
+
+  /** The named configuration files (src/configs.ts). */
+  private get configs(): Configs {
+    return (this.configsStore ??= new Configs(this.ctx.storage.sql as any));
+  }
+
+  /** A config file changed: the runners re-read it, the app's open pages are told. */
+  private configChanged(file: ConfigFile): void {
+    for (const ws of this.runners()) {
+      try { ws.send(JSON.stringify({ type: "config", name: file.name, version: file.version })); } catch { /* gone */ }
+    }
+    const text = this.events.emit({ type: "config", name: file.name, version: file.version, by: file.by });
+    for (const feed of this.ctx.getWebSockets(FEED)) {
+      try { feed.send(JSON.stringify({ e: text })); } catch { /* the Worker left */ }
+    }
+  }
+
+  private eventsStore?: EventLog;
+  /** Each machine's stream of changes as it arrives, decoded (a character may be split between two pieces). */
+  private decoders = new Map<string, TextDecoder>();
+
+  /** Every machine's changes, numbered here for the app (src/events.ts). */
+  private get events(): EventLog {
+    return (this.eventsStore ??= new EventLog(this.ctx.storage.sql as any));
+  }
+
+  /** The app's settings and sections (src/appstate.ts). */
+  private get appState(): AppState {
+    return (this.appStateStore ??= new AppState(this.ctx.storage.sql as any));
+  }
+
+  private artifactsStore?: Artifacts;
+
+  /** Offline Overview artifacts from R2 and approval state in DO SQLite (src/artifacts.ts). */
+  private get artifacts(): Artifacts {
+    return (this.artifactsStore ??= new Artifacts(this.ctx.storage.sql as any, this.env.STATE));
+  }
+
+  private artifactKeysFor(sid: string): string[] {
+    const agent = this.board.bySession(sid);
+    const raw = [agent?.name, sid].filter((k): k is string => typeof k === "string" && /^[A-Za-z0-9._-]+$/.test(k));
+    return [...new Set(raw)];
+  }
+
+  private environmentRepos(): string[] {
+    const body = this.configs.get("environment")?.body;
+    const list = Array.isArray(body?.repos) ? body.repos : [];
+    const out: string[] = [];
+    const seen = new Set<string>();
+    for (const entry of list) {
+      if (!entry || typeof entry !== "object") continue;
+      const rec = entry as Record<string, unknown>;
+      const rawName = typeof rec.name === "string" && rec.name.trim()
+        ? rec.name.trim()
+        : typeof rec.url === "string"
+          ? (rec.url.replace(/\/+$/, "").split("/").pop() ?? "").replace(/\.git$/, "")
+          : "";
+      if (!rawName || rawName.toLowerCase() === "none" || seen.has(rawName)) continue;
+      seen.add(rawName);
+      out.push(rawName);
+    }
+    return out;
+  }
+
+  constructor(private ctx: DurableObjectState, private env: { STATE?: R2Bucket } = {}) {
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
     this.board = new Board(ctx.storage.sql as any, {
-      connected: (machine) => ctx.getWebSockets(machine).length > 0,
+      connected: (machine) => this.taking(machine).length > 0,
+      defaultMachine: () => this.appState.defaultMachine(),
+      repos: () => this.environmentRepos(),
       send: (machine, message) => {
-        const sockets = ctx.getWebSockets(machine);
+        const sockets = this.taking(machine);
         if (!sockets.length) return false;
         try {
           sockets[sockets.length - 1].send(JSON.stringify(message));
@@ -47,14 +152,72 @@ export class Hub implements DurableObject {
     });
   }
 
+  /** True when a WebSocket is still open (accepts test mocks that omit readyState). */
+  private isOpen(ws: WebSocket): boolean {
+    return ws.readyState === undefined || ws.readyState === WS_OPEN;
+  }
+
   /** The runners' sockets; the app's feeds (tag FEED) are not machines. */
   private runners(): WebSocket[] {
-    return this.ctx.getWebSockets().filter((ws) => this.ctx.getTags(ws)[0] !== FEED);
+    return this.ctx.getWebSockets().filter((ws) => this.isOpen(ws) && this.ctx.getTags(ws)[0] !== FEED);
+  }
+
+  /** A machine's runner socket, unless it is closing/closed or has gone silent: such a socket is ended here, so that nothing waits on it. */
+  private live(machine: string | undefined): WebSocket | undefined {
+    if (!machine) return undefined;
+    const sockets = this.ctx.getWebSockets(machine);
+    for (let i = sockets.length - 1; i >= 0; i--) {
+      const ws = sockets[i];
+      if (!this.isOpen(ws)) {
+        this.ended(ws);
+        continue;
+      }
+      const last = this.ctx.getWebSocketAutoResponseTimestamp(ws);
+      if (last && Date.now() - last.getTime() > SILENT_MS) {
+        this.trace("runner_silent", { machine, ms: Date.now() - last.getTime() });
+        try { ws.close(1011, "silent"); } catch { /* gone */ }
+        this.webSocketClose(ws);
+        continue;
+      }
+      return ws;
+    }
+    return undefined;
+  }
+
+  /** A machine to answer what any machine can (a folder listing, a file nobody named): a connected server that
+   *  stays on (its runner's hello says `always_on`), else any connected machine. */
+  private mainSocket(): WebSocket | undefined {
+    const names = [...new Set([...this.mirror.machines(), ...this.runners().map((ws) => this.ctx.getTags(ws)[0])])];
+    const sockets = names.map((name) => this.live(name)).filter((ws): ws is WebSocket => !!ws);
+    const alwaysOn = (ws: WebSocket) => Boolean((ws.deserializeAttachment() as RunnerState | null)?.always_on);
+    return sockets.find(alwaysOn) ?? sockets[0];
+  }
+
+  /** The machine a new conversation starts on: the default cloud machine while it is online (including its on-demand
+   *  fallback), else the last machine a conversation started on, else the online one with the fewest agents working. */
+  private newSocket(): WebSocket | undefined {
+    const fixed = this.runners().find((ws) => this.state(ws).default && !this.state(ws).handoff && this.live(this.ctx.getTags(ws)[0]) === ws);
+    if (fixed) return fixed;
+    const def = this.live(this.appState.defaultMachine());
+    if (def && !this.state(def).handoff) return def;
+    const last = this.live(this.appState.lastMachine());
+    if (last) return last;
+    for (const name of this.board.topMachines()) {
+      const ws = this.ctx.getWebSockets(name).length ? this.live(name) : undefined;
+      if (ws) return ws;
+    }
+    const busy = this.board.busy();
+    const sockets = [...new Set(this.runners().map((ws) => this.ctx.getTags(ws)[0]))].sort()
+      .map((name) => this.live(name)).filter((ws): ws is WebSocket => !!ws);
+    const load = (ws: WebSocket) => busy[this.ctx.getTags(ws)[0]] ?? 0;
+    return sockets.reduce<WebSocket | undefined>((best, ws) => (!best || load(ws) < load(best) ? ws : best), undefined);
   }
 
   /** The last minutes of what this object saw (requests carried to the runners, runners and the app's streams coming
    *  and going), in memory only: a bug report from the app (`POST /v1/reports`) takes the seconds around it. */
   private recent: Record<string, unknown>[] = [];
+  private usageCache?: { at: number; payload: UsagePayload };
+  private usageInFlight?: Promise<Response>;
 
   private trace(kind: string, data: Record<string, unknown> = {}): void {
     this.recent.push({ t: Date.now() / 1000, kind, ...data });
@@ -63,18 +226,44 @@ export class Hub implements DurableObject {
 
   /** Posts written for later whose time has come. */
   async alarm(): Promise<void> {
-    const next = this.board.due();
+    let next = this.board.due();
+    const fallback = this.appState.fallbackAt();
+    if (fallback !== undefined) {
+      if (Date.now() >= fallback) await this.fallback();
+      else next = next === null ? fallback : Math.min(next, fallback);
+    }
     if (next !== null) await this.ctx.storage.setAlarm(next);
+  }
+
+  /** Optional fallback hook when the default machine has been offline for FALLBACK_MS. */
+  private async fallback(): Promise<void> {
+    this.appState.setFallbackAt(undefined);
+    const machine = this.appState.defaultMachine();
+    if (!machine || this.live(machine)) return;
+    this.trace("fallback_unavailable", { machine });
+  }
+
+  /** A runner socket's attachment. */
+  private state(ws: WebSocket): RunnerState {
+    return (ws.deserializeAttachment() as RunnerState | null) ?? {};
+  }
+
+  /** A machine's sockets that take new work: open and not handing off. */
+  private taking(machine: string): WebSocket[] {
+    return this.ctx.getWebSockets(machine).filter((ws) => this.isOpen(ws) && !this.state(ws).handoff);
   }
 
   async fetch(request: Request): Promise<Response> {
     this.mirror ??= new Mirror(this.ctx.storage.sql as any);
     this.shared ??= new Shared(this.ctx.storage.sql as any);
-    this.ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS mcp_sessions (id TEXT PRIMARY KEY, agent TEXT, client TEXT NOT NULL DEFAULT '', created INTEGER NOT NULL)");
+    this.ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS mcp_sessions (id TEXT PRIMARY KEY, agent TEXT, client TEXT NOT NULL DEFAULT '', title TEXT NOT NULL DEFAULT '', created INTEGER NOT NULL)");
     const url = new URL(request.url);
     const parts = url.pathname.split("/").filter(Boolean).map(decodeURIComponent);
     try {
-      if (parts[0] === "exec" && parts.length === 2 && parts[1]) return this.accept(parts[1]);
+      if (parts[0] === "exec" && parts.length === 2 && parts[1]) {
+        if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") return json({ error: "websocket upgrade required" }, 400);
+        return this.accept(parts[1], url.searchParams.get("on_demand") === "1");
+      }
       if (parts[0] === "mcp" && parts.length === 1) return await this.plugin(request);
       if (parts[0] === "api") return await this.api(request, parts.slice(1), url);
       if (parts[0] === "sync") return await this.sync(request, parts.slice(1), url);
@@ -88,12 +277,36 @@ export class Hub implements DurableObject {
 
   // Runners --------------------------------------------------------------------------------------
 
-  private accept(machine: string): Response {
-    this.trace("runner_connect", { machine, replaced: this.ctx.getWebSockets(machine).length });
+  private accept(machine: string, onDemand = false): Response {
+    this.trace("runner_connect", { machine, replaced: this.ctx.getWebSockets(machine).length, on_demand: onDemand });
+    // One instance of a machine runs turns at a time. The one started on demand gives way to the usual one: it is
+    // asked to hand off (finish its turns, save its state) and the usual one, refused meanwhile, gets in on a later try.
+    const running = this.live(machine);
+    if (running && !this.state(running).handoff) {
+      const was = this.state(running);
+      if (onDemand && !was.on_demand) return new Response("the machine is running elsewhere\n", { status: 409 });
+      if (!onDemand && was.on_demand) {
+        let asked = false;
+        try {
+          running.serializeAttachment({ ...was, handoff: Date.now() } satisfies RunnerState);
+          running.send(JSON.stringify({ type: "handoff" }));
+          asked = true;
+        } catch {
+          this.webSocketClose(running);
+        }
+        if (asked) {
+          this.trace("handoff_asked", { machine });
+          return new Response("handing off, try again\n", { status: 409 });
+        }
+      }
+    } else if (running && !onDemand && Date.now() - this.state(running).handoff! < HANDOFF_MS) {
+      // Still handing off: asked again, in case the first ask was lost.
+      try { running.send(JSON.stringify({ type: "handoff" })); } catch { /* gone */ }
+      return new Response("handing off, try again\n", { status: 409 });
+    }
     // A runner that restarts connects again before its old socket is seen to close, and `webSocketClose` does not
-    // come for a socket closed from here whose other end is already gone. So what the old socket was answering (the
-    // app's stream of changes) is ended here: after every runner restart the app's stream stayed open and silent
-    // until the app gave up on it 45 s later (2026-11-30, about ten restarts an hour that day).
+    // come for a socket closed from here whose other end is already gone. So what the old socket was answering is
+    // ended here, or the app waited 45 s on it (2026-11-30, about ten restarts an hour that day).
     for (const old of this.ctx.getWebSockets(machine)) {
       this.ended(old);
       try { old.close(1000, "replaced"); } catch { /* already closed */ }
@@ -108,37 +321,45 @@ export class Hub implements DurableObject {
     const [machine] = this.ctx.getTags(ws);
     if (machine === FEED) return;
     const message = JSON.parse(data);
-    if (typeof message.type === "string" && message.type.startsWith("http_")) this.tunneled(message);
+    if (typeof message.type === "string" && message.type.startsWith("http_")) this.tunneled(ws, message);
     else if (message.type === "whose_answer") this.answered(machine, message);
     else {
-      if (message.type === "hello") this.trace("runner_hello", { machine, busy: (message.busy ?? []).length });
+      if (message.type === "handed_off") {
+        // The instance started on demand saved its state and leaves; the usual one gets in on its next try.
+        this.trace("handed_off", { machine });
+        try { ws.close(1000, "handed off"); } catch { /* gone */ }
+        this.webSocketClose(ws);
+        return;
+      }
+      if (message.type === "hello") {
+        this.trace("runner_hello", { machine, busy: (message.busy ?? []).length, always_on: Boolean(message.always_on), default: Boolean(message.default), on_demand: Boolean(message.on_demand) });
+        this.usageCache = undefined;
+        ws.serializeAttachment({ always_on: Boolean(message.always_on), default: Boolean(message.default), on_demand: Boolean(message.on_demand) } satisfies RunnerState);
+        if (message.default) this.appState.setDefaultMachine(machine);
+        // A machine that was away while the settings or sections changed takes them again.
+        this.ctx.waitUntil(this.giveShared(ws));
+        // Its changes are followed again from where they stopped.
+        this.follow(ws);
+      }
       this.board.receive(machine, message);
-      // A runner that (re)connected: the app's open streams of changes take this machine's changes again.
-      if (message.type === "hello") this.reattach(machine);
     }
   }
 
   webSocketClose(ws: WebSocket): void {
     try { ws.close(); } catch { /* already closed */ }
-    if (this.ctx.getTags(ws)[0] === FEED) return this.feedClosed(ws);
+    if (this.ctx.getTags(ws)[0] === FEED) return this.trace("feed_close", { feeds: this.ctx.getWebSockets(FEED).length });
     this.trace("runner_close", { machine: this.ctx.getTags(ws)[0] });
     this.ended(ws);
+    // The default machine left: if it is still gone in a few minutes, it is started on demand (alarm()).
+    if (this.ctx.getTags(ws)[0] === this.appState.defaultMachine()) {
+      const at = Date.now() + FALLBACK_MS;
+      this.appState.setFallbackAt(at);
+      this.ctx.waitUntil(this.ctx.storage.getAlarm().then((set) => (set === null || at < set ? this.ctx.storage.setAlarm(at) : undefined)));
+    }
   }
 
   /** What the machine on `ws` was still answering ends here, so the app asks again on the next connection. */
   private ended(ws: WebSocket): void {
-    const machine = this.ctx.getTags(ws)[0];
-    for (const feed of this.ctx.getWebSockets(FEED)) {
-      const state = feed.deserializeAttachment() as FeedState;
-      if (state.tunnels[machine] === undefined) continue;
-      if (machine === state.main) {
-        this.feedClosed(feed);
-        try { feed.close(1000, "machine left"); } catch { /* gone */ }
-      } else {
-        delete state.tunnels[machine];
-        try { feed.serializeAttachment(state); } catch { /* gone */ }
-      }
-    }
     for (const [id, tunnel] of this.tunnels) {
       if (tunnel.socket !== ws) continue;
       this.tunnels.delete(id);
@@ -152,7 +373,7 @@ export class Hub implements DurableObject {
 
   // The app's /v1 API: the runner's own, carried to the machine that runs it ---------------------------
 
-  private tunnels = new Map<number, { socket: WebSocket; answered: boolean; head: (response: Response) => void; body: ReadableStreamDefaultController<Uint8Array> | null }>();
+  private tunnels = new Map<number, { socket: WebSocket; answered: boolean; head: (response: Response, z?: boolean) => void; body: ReadableStreamDefaultController<Uint8Array> | null }>();
   /** Starts somewhere new each time this object starts (it hibernates now): a runner still finishing an answer from
    *  before sends its last pieces under the old number, and with numbers from 0 again they ended or filled a new
    *  request's answer (a cut 200 the app could not read, 2026-12-02). */
@@ -160,8 +381,16 @@ export class Hub implements DurableObject {
 
   private async v1(request: Request, parts: string[], url: URL): Promise<Response> {
     // The machine is off, or does not answer: what was copied here can still be read.
+    const filterWorkers = (list: any) => {
+      const workers = this.board.workerSessions();
+      if (!workers.size) return list;
+      const keep = (rows: any) => Array.isArray(rows) ? rows.filter((r) => !workers.has(String(r?.id ?? ""))) : rows;
+      return { ...list, sessions: keep(list.sessions), archived: keep(list.archived) };
+    };
     const copied = (): Response => {
-      if (request.method === "GET" && parts.length === 1 && parts[0] === "sessions") return json({ ...this.mirror.list(), agents: this.board.idsBySession() });
+      if (request.method === "GET" && parts.length === 1 && parts[0] === "sessions") {
+        return json({ ...this.appState.dress({ ...filterWorkers(this.mirror.list()), agents: this.board.idsBySession() }), boot: this.events.boot(), seq: this.events.head() });
+      }
       if (request.method === "GET" && parts.length === 2 && parts[0] === "sessions") {
         const limit = url.searchParams.get("limit");
         const page = this.mirror.page(parts[1], limit ? Number(limit) : null, url.searchParams.get("before"));
@@ -169,88 +398,319 @@ export class Hub implements DurableObject {
       }
       return json({ error: "机器离线" }, 503);
     };
-    if ((parts[0] === "sessions" || parts[0] === "swarms") && parts[1]) return this.one(request, parts[1], url, copied);
-    // Anything not about one conversation (a new conversation, settings) goes to the machine with the most
-    // conversations: the user's main one.
-    const online = (machine: string) => this.ctx.getWebSockets(machine).pop();
-    let socket = this.mirror.machines().map(online).find(Boolean) ?? this.runners().pop();
+    if (parts[0] === "sessions" && parts[1] && (parts[2] === "artifacts" || parts[2] === "brain")) {
+      return this.sessionArtifacts(request, parts[1], parts, url, copied);
+    }
+    if ((parts[0] === "sessions" || parts[0] === "swarms" || parts[0] === "requests") && parts[1]) {
+      const response = await this.one(request, parts[1], url, copied);
+      if (request.method === "GET" && parts[0] === "sessions" && parts.length === 2 && response.ok && !response.headers.get("X-Agentix-Machine") && this.env.STATE) {
+        const page: any = await response.json().catch(() => null);
+        if (page?.session) {
+          const arts = await this.artifacts.listArtifacts(parts[1], this.artifactKeysFor(parts[1]));
+          if (arts.length) page.session.artifacts = arts;
+          return json(page);
+        }
+      }
+      return response;
+    }
+    // The app's settings and sections are kept and checked here, then written on every machine; the rest of the
+    // settings are files every machine shares, read and written on any one (`control`).
+    if (request.method === "POST" && parts.length === 1 && (parts[0] === "prefs" || parts[0] === "sections")) {
+      const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+      const answer = parts[0] === "prefs" ? this.appState.setPrefs(body) : { sections: this.appState.setSections(body) };
+      // A rename also moves the conversations filed under it, which each machine does for its own.
+      await this.toEveryMachine(`/v1/${parts[0]}`, parts[0] === "prefs" ? answer : body.rename ? body : answer);
+      return json(answer);
+    }
+    if (parts.length === 1 && parts[0] === "control" && (request.method === "GET" || request.method === "POST")) {
+      const body = request.method === "POST" ? ((await request.json().catch(() => ({}))) as Record<string, unknown>) : undefined;
+      return this.control(body);
+    }
+    // Telemetry, usage, bug reports and the Tools page's numbers need no main machine (2026-12-03, nomain-telemetry).
+    if (parts[0] === "telemetry") return this.telemetryApi(request, parts, url);
+    if (parts[0] === "plugins") return this.pluginsApi(request, parts, url);
+    if (request.method === "GET" && parts.length === 1 && parts[0] === "usage") return this.usageApi(copied);
+    if (request.method === "POST" && parts.length === 1 && parts[0] === "reports") return this.report(request, url, copied);
+    if (request.method === "GET" && parts.length === 1 && parts[0] === "events") return this.feed(request, url);
+    if (parts[0] === "configs") return this.configsApi(request, parts, url);
+    // Remote push notifications (APNs) are omitted in the public snapshot; accept registration as a no-op.
+    if (parts[0] === "devices" && parts[1] === "push") {
+      if (request.method === "POST" && parts.length === 2) return json({ ok: true });
+      if (request.method === "DELETE" && parts.length === 3) return json({ ok: true, removed: true });
+    }
+    // Anything not about one conversation (a new conversation, settings) goes to the main machine.
+    const online = (machine: string) => this.live(machine);
+    let socket = this.mainSocket();
+    // `/v1/file`, `/v1/fs/...`, `/v1/archive` also fall back to R2 for `~/artifacts/` (and legacy `~/durable/`) paths when runners are offline.
+    if (request.method === "GET" && (parts[0] === "file" || parts[0] === "fs" || parts[0] === "archive")) {
+      return this.file(socket, request, url, copied);
+    }
     if (!socket) return copied();
+    if (request.method === "POST" && parts.length === 1 && parts[0] === "presence") {
+      return this.everywhere(socket, request, url, copied);
+    }
+    // Which conversations have a notification still out, or cleared: each machine knows its own.
+    if (request.method === "GET" && parts.length === 2 && parts[0] === "notifications" && parts[1] === "state") {
+      return this.notificationState(url, copied);
+    }
     let sent: Uint8Array = request.body ? new Uint8Array(await request.arrayBuffer()) : new Uint8Array();
-    // A folder on another machine is written `machine:path`, as the folder list below gives it: a new conversation
-    // in it, or a question about it, goes to that machine with the path alone.
-    const elsewhere = (folder: unknown) => {
-      const m = /^([\w.-]+):(.+)$/.exec(typeof folder === "string" ? folder : "");
-      return m && online(m[1]) ? { socket: online(m[1])!, path: m[2] } : null;
-    };
     if (request.method === "POST" && parts.length === 1 && parts[0] === "sessions") {
-      const body = JSON.parse(new TextDecoder().decode(sent) || "{}");
-      const folder = elsewhere(body.cwd);
-      if (folder) {
-        socket = folder.socket;
-        sent = new TextEncoder().encode(JSON.stringify({ ...body, cwd: folder.path === "~" ? undefined : folder.path }));
-      }
+      // Every new conversation starts in the default cloud machine's ~/workspace, ignoring any cwd from older app builds.
+      let body: Record<string, unknown> = {};
+      try {
+        const parsed = JSON.parse(new TextDecoder().decode(sent) || "{}");
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) body = parsed;
+      } catch { /* fall through to runner validation */ }
+      socket = this.newSocket() ?? socket;
+      const rewritten = new TextEncoder().encode(JSON.stringify({ ...body, cwd: "~/workspace" }));
+      const response = await this.carry(socket, "POST", url.pathname + url.search, request.headers.get("Content-Type") || "application/json", rewritten, copied);
+      if (response.ok) this.appState.setLastMachine(this.ctx.getTags(socket)[0]);
+      return response;
     }
-    const asked = elsewhere(url.searchParams.get("cwd"));
-    if (asked) {
-      socket = asked.socket;
-      url.searchParams.set("cwd", asked.path);
-    }
-    if (request.method === "POST" && parts.length === 1 && parts[0] === "reports") return this.report(socket, sent, url, copied);
     const carry = (to: WebSocket, path = url.pathname + url.search) => this.carry(to, request.method, path, request.headers.get("Content-Type"), sent, copied);
-    if (request.method !== "GET" || parts.length !== 1 || !["sessions", "events", "meta"].includes(parts[0])) return carry(socket);
-
-    // The list and the stream of changes cover every machine: the main one's answer, with the others' added.
-    const main = this.ctx.getTags(socket)[0];
-    const names = [...new Set(this.runners().map((ws) => this.ctx.getTags(ws)[0]))].filter((name) => name !== main);
-    const others = names.map((name) => online(name)!);
-    if (parts[0] === "events") {
-      // The Worker holds the app's stream (src/feed.ts) and asks for it as a WebSocket, which this object accepts as
-      // hibernatable: nothing stays open in here. Another machine's changes start from now, since its own numbering
-      // means nothing to the app, which follows the main one's; one whose runner restarts is attached again on `hello`.
-      if (request.headers.get("Upgrade") !== "websocket") return json({ error: "the stream of changes is served by the Worker" }, 400);
-      const pair = new WebSocketPair();
-      this.ctx.acceptWebSocket(pair[1], [FEED]);
-      const state: FeedState = { main, path: `/v1/events?v=${url.searchParams.get("v") ?? 1}&since=-1`, tunnels: {} };
-      state.tunnels[main] = this.open(socket, url.pathname + url.search);
-      for (const name of names) state.tunnels[name] = this.open(online(name)!, state.path);
-      pair[1].serializeAttachment(state);
-      this.trace("feed_open", { feeds: this.ctx.getWebSockets(FEED).length, machines: [main, ...names] });
-      return new Response(null, { status: 101, webSocket: pair[0] });
-    }
-    const late = new Promise<null>((resolve) => setTimeout(() => resolve(null), 5000));
-    const [response, ...rest] = await Promise.all([carry(socket), ...others.map((other) => Promise.race([carry(other), late]))]);
-    if (!response.ok) return response;
-    if (parts[0] === "meta") {
-      // The folders a new conversation can start in: the main machine's, then each other machine's home and folders.
-      const meta: any = await response.json();
-      meta.machine = main;
-      for (const [i, other] of rest.entries()) {
-        if (!other?.ok) continue;
-        const more: any = await other.json();
-        meta.folders.push({ path: `${names[i]}:~`, name: names[i], mtime: 0 });
-        for (const f of more.folders ?? []) meta.folders.push({ ...f, path: `${names[i]}:${f.path}`, name: `${f.name} (${names[i]})` });
-      }
+    if (request.method === "GET" && parts.length === 1 && parts[0] === "meta") {
+      // Meta comes solely from the default cloud machine; no folder list is offered for new conversations.
+      const target = this.newSocket() ?? socket;
+      const answer = await carry(target);
+      if (!answer.ok) return answer;
+      const meta: any = await answer.json();
+      meta.machine = this.ctx.getTags(target)[0];
+      meta.folders = [];
       return json(meta);
     }
-    const primary: any = await response.json();
-    const answered = [main];
-    const moreLists: any[] = [];
-    for (const [i, other] of rest.entries()) {
-      if (!other?.ok) continue;
-      moreLists.push(await other.json());
+    if (request.method !== "GET" || parts.length !== 1 || parts[0] !== "sessions") return carry(socket);
+
+    // The conversation list covers every online machine, merged with mirrored copies for offline ones.
+    const main = this.ctx.getTags(socket)[0];
+    const names = [main, ...new Set(this.runners().map((ws) => this.ctx.getTags(ws)[0]).filter((name) => name !== main && this.live(name)))];
+    // Taken before asking: a change the answers may or may not include comes again on the stream after it.
+    const head = this.events.head();
+    const late = new Promise<null>((resolve) => setTimeout(() => resolve(null), 5000));
+    const answers = await Promise.all(names.map((name, i) => (i === 0 ? carry(socket!) : Promise.race([carry(online(name)!), late]))));
+    // Every machine alike: one that did not answer (the main one too) has its conversations as copied here.
+    const lists: any[] = [];
+    const answered: string[] = [];
+    for (const [i, answer] of answers.entries()) {
+      if (!answer?.ok) {
+        await answer?.body?.cancel();
+        continue;
+      }
+      lists.push(await answer.json());
       answered.push(names[i]);
     }
-    // A machine that is off or did not answer: its conversations as copied here.
-    const list = mergeSessionLists(primary, moreLists, this.mirror.list(answered));
+    const copies = this.mirror.list(answered);
+    const list = this.appState.dress(filterWorkers(attachAskingWorkers(mergeSessionLists(lists[0] ?? copies, lists.slice(1), copies), lists)));
     // The board id of every conversation that is an agent: what the app's Copy ID copies.
     list.agents = this.board.idsBySession();
-    return json(list);
+    return json({ ...list, boot: this.events.boot(), seq: head });
   }
 
-  /** A bug report from the app: what this object saw in the same seconds is added, the runner saves it all in its
-   *  reports folder, and the board posts it in `app-bugs` with no recipient (watchers subscribe via `wait`). */
-  private async report(socket: WebSocket, sent: Uint8Array, url: URL, copied: () => Response): Promise<Response> {
-    const body: any = JSON.parse(new TextDecoder().decode(sent) || "{}");
+  /** The app's stream of changes (`GET /v1/events?since=&boot=`), every machine's in this object's numbering. The
+   *  Worker holds the app's request (src/feed.ts) and takes the stream over a WebSocket this object accepts as
+   *  hibernatable, so nothing stays open in here: what was missed since `since` first, then each change as it comes. */
+  /** The config files (src/configs.ts): `GET /v1/configs` lists them (`?export=1` with their bodies), `GET` and
+   *  `PUT /v1/configs/<name>` ({body, version?}) read and write one, `/history` its earlier versions, and
+   *  `POST /v1/configs/import` ({configs: {name: body}}) writes an export back. */
+  private async configsApi(request: Request, parts: string[], url: URL): Promise<Response> {
+    const name = parts[1];
+    if (request.method === "GET" && !name) {
+      return json(url.searchParams.get("export") ? { configs: this.configs.export() } : { configs: this.configs.list() });
+    }
+    if (request.method === "POST" && name === "import" && parts.length === 2) {
+      const body: any = await request.json().catch(() => ({}));
+      const changed = this.configs.import(body.configs, "app");
+      for (const file of changed) this.configChanged(file);
+      return json({ changed: changed.map(({ body: _, ...rest }) => rest) });
+    }
+    if (request.method === "GET" && name && parts.length === 2) {
+      const file = this.configs.get(name);
+      return file ? json({ ...file, status: this.configs.status(name) }) : json({ error: `no config named ${name}` }, 404);
+    }
+    if (request.method === "GET" && name && parts[2] === "history") return json({ history: this.configs.history(name) });
+    if (request.method === "GET" && name && parts[2] === "status") return json(this.configs.status(name));
+    if (request.method === "DELETE" && name && parts.length === 2) return json({ deleted: this.configs.delete(name) });
+    if (request.method === "PUT" && name && parts.length === 2) {
+      const body: any = await request.json().catch(() => ({}));
+      const before = this.configs.get(name)?.version;
+      try {
+        const file = this.configs.put(name, body.body, "app", typeof body.version === "number" ? body.version : undefined);
+        if (file.version !== before) this.configChanged(file);
+        return json(file);
+      } catch (e) {
+        if (e instanceof Conflict) return json({ error: e.message, current: this.configs.get(name) }, 409);
+        throw e;
+      }
+    }
+    return json({ error: "not found" }, 404);
+  }
+
+  private feed(request: Request, url: URL): Response {
+    if (request.headers.get("Upgrade") !== "websocket") return json({ error: "the stream of changes is served by the Worker" }, 400);
+    const pair = new WebSocketPair();
+    this.ctx.acceptWebSocket(pair[1], [FEED]);
+    const since = Number(url.searchParams.get("since") ?? -1);
+    const missed = this.events.since(Number.isFinite(since) ? since : -1, url.searchParams.get("boot") ?? "");
+    pair[1].send(JSON.stringify({ h: 200, headers: { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" } }));
+    const replay = missed ?? [this.events.reset()];
+    for (let i = 0; i < replay.length; ) {
+      let text = "";
+      while (i < replay.length && text.length < 256 * 1024) text += replay[i++];
+      pair[1].send(JSON.stringify({ e: text }));
+    }
+    this.trace("feed_open", { feeds: this.ctx.getWebSockets(FEED).length, since, missed: missed?.length ?? null });
+    return new Response(null, { status: 101, webSocket: pair[0] });
+  }
+
+  /** A request every connected machine gets (a device's push token, its presence); the main machine's answer is the
+   *  answer, the others get 10 s. */
+  private async everywhere(main: WebSocket, request: Request, url: URL, copied: () => Response): Promise<Response> {
+    const sent = request.body ? new Uint8Array(await request.arrayBuffer()) : new Uint8Array();
+    const path = url.pathname + url.search;
+    const type = request.headers.get("Content-Type");
+    const mainName = this.ctx.getTags(main)[0];
+    const others = [...new Set(this.runners().map((ws) => this.ctx.getTags(ws)[0]))]
+      .filter((name) => name !== mainName).map((name) => this.live(name)).filter((ws): ws is WebSocket => !!ws);
+    const late = new Promise<null>((resolve) => setTimeout(() => resolve(null), 10_000));
+    const [answer] = await Promise.all([
+      this.carry(main, request.method, path, type, sent, copied),
+      ...others.map((ws) => Promise.race([this.carry(ws, request.method, path, type, sent, copied).then((r) => r.body?.cancel()), late])),
+    ]);
+    return answer;
+  }
+
+  /** Every connected machine's `/v1/notifications/state`, as one: the ids put together, the unread counts added. */
+  private async notificationState(url: URL, copied: () => Response): Promise<Response> {
+    const sockets = [...new Set(this.runners().map((ws) => this.ctx.getTags(ws)[0]))].map((name) => this.live(name)).filter((ws): ws is WebSocket => !!ws);
+    const late = new Promise<null>((resolve) => setTimeout(() => resolve(null), 8000));
+    const answers = await Promise.all(sockets.map((ws) => Promise.race([
+      this.carry(ws, "GET", url.pathname + url.search, null, new Uint8Array(), copied).then(async (r) => (r.ok ? ((await r.json()) as Record<string, any>) : null)).catch(() => null),
+      late,
+    ])));
+    const merged: Record<string, any> = {};
+    for (const answer of answers) {
+      if (!answer) continue;
+      for (const [key, value] of Object.entries(answer)) {
+        if (Array.isArray(value)) merged[key] = [...new Set([...(merged[key] ?? []), ...value])];
+        else if (typeof value === "number") merged[key] = (merged[key] ?? 0) + value;
+        else if (!(key in merged)) merged[key] = value;
+      }
+    }
+    return json(merged);
+  }
+
+  /** Each online runner, named: the machines that stay on (their hello said `always_on`) first, and among either kind
+   *  the one with the most conversations first. A CodeLab container also says `always_on` but holds a few
+   *  conversations and is suspended at times; the first bug report after 2026-12-03 landed on it. */
+  private liveRunners(): [string, WebSocket][] {
+    // The mirror lists the machines by how many conversations each has.
+    const names = [...new Set([...this.mirror.machines(), ...this.runners().map((ws) => this.ctx.getTags(ws)[0])])];
+    const live = names.map((name) => [name, this.live(name)] as [string, WebSocket | undefined]).filter((e): e is [string, WebSocket] => !!e[1]);
+    return keepersFirst(live, ([, ws]) => Boolean((ws.deserializeAttachment() as RunnerState | null)?.always_on));
+  }
+
+  /** Every online runner's JSON answer to one request, in `liveRunners` order; one that fails or takes over 8 s is
+   *  left out. */
+  private async askAll(method: string, path: string, sent = new Uint8Array(), type: string | null = null): Promise<[string, any][]> {
+    const offline = () => json({ error: "机器离线" }, 503);
+    const late = () => new Promise<null>((resolve) => setTimeout(() => resolve(null), 8000));
+    const answers = await Promise.all(this.liveRunners().map(([name, ws]) => Promise.race([
+      this.carry(ws, method, path, type, sent, offline)
+        .then(async (r) => (r.ok ? [name, await r.json()] as [string, any] : (await r.body?.cancel(), null))).catch(() => null),
+      late(),
+    ])));
+    return answers.filter((a): a is [string, any] => !!a);
+  }
+
+  /** `POST /v1/telemetry` is stored here; the reads add every online machine's own events (src/telemetry.ts). */
+  private async telemetryApi(request: Request, parts: string[], url: URL): Promise<Response> {
+    if (request.method === "POST" && parts.length === 1) {
+      return json({ stored: this.telemetry.add(await request.json().catch(() => ({}))) });
+    }
+    if (request.method === "GET" && parts.length === 1) {
+      const answers = await this.askAll("GET", url.pathname + url.search);
+      return json({ events: mergeEvents(this.telemetry.query(url.searchParams), answers.map(([m, a]) => [m, a.events ?? []]), limitOf(url.searchParams)) });
+    }
+    if (request.method === "GET" && parts.length === 2 && parts[1] === "summary") {
+      const hours = Number(url.searchParams.get("hours")) || 24;
+      const answers = await this.askAll("GET", `/v1/telemetry/summary?hours=${hours}`);
+      return json({ hours, kinds: mergeSummaries(this.telemetry.summary(hours), answers.map(([m, a]) => [m, a.kinds ?? []])) });
+    }
+    return json({ error: "not found" }, 404);
+  }
+
+  /** Settings > Usage: ask every online runner, merge accounts (healthy OAuth over setup-token 429, keep asleep
+   *  machines' last valid snapshot), and cache briefly so multiple devices share one read (src/usage.ts). */
+  private async usageApi(copied: () => Response): Promise<Response> {
+    const now = Date.now();
+    if (this.usageCache && now - this.usageCache.at < USAGE_CACHE_MS) {
+      return json(this.usageCache.payload);
+    }
+    if (this.usageInFlight) {
+      return (await this.usageInFlight).clone();
+    }
+    const work = (async () => {
+      const answers = await this.askAll("GET", "/v1/usage");
+      const prev = this.appState.usageCache();
+      const at = Date.now();
+      const { payload, stored } = mergeUsage(answers, prev, at);
+      if (!answers.length && !payload.accounts.length) return copied();
+      this.appState.setUsageCache(stored);
+      this.usageCache = { at, payload };
+      return json(payload);
+    })();
+    this.usageInFlight = work;
+    try {
+      return (await work).clone();
+    } finally {
+      if (this.usageInFlight === work) this.usageInFlight = undefined;
+    }
+  }
+
+  /** The Tools page: every machine's plugin numbers put together (src/plugins.ts). A check runs on the machine that
+   *  stays on; a switch is flipped on every machine. */
+  private async pluginsApi(request: Request, parts: string[], url: URL): Promise<Response> {
+    const path = url.pathname + url.search;
+    const none = () => json({ error: "机器离线" }, 503);
+    if (request.method === "GET" && parts.length === 2 && parts[1] === "overview") {
+      return json({ plugins: mergeOverview((await this.askAll("GET", path)).map(([m, a]) => [m, a.plugins ?? []])) });
+    }
+    if (request.method === "GET" && parts.length === 3 && parts[2] === "icon") {
+      let response: Response | undefined;
+      for (const [, ws] of this.liveRunners()) {
+        if (response) await response.body?.cancel();
+        response = await this.carry(ws, "GET", path, null, new Uint8Array(), none);
+        if (response.ok) return response;
+      }
+      return response ?? none();
+    }
+    if (request.method === "GET" && parts.length === 3 && parts[2] === "calls") {
+      const limit = Math.max(1, Math.min(Number(url.searchParams.get("limit")) || 50, 200));
+      return json({ calls: mergeCalls((await this.askAll("GET", path)).map(([m, a]) => [m, a.calls ?? []]), limit) });
+    }
+    if (request.method === "GET" && parts.length === 2) {
+      const merged = mergeDetail(await this.askAll("GET", path));
+      return merged ? json(merged) : json({ error: "not found" }, 404);
+    }
+    if (request.method === "POST" && parts.length === 3 && parts[2] === "check") {
+      const keeper = this.liveRunners()[0];
+      return keeper ? this.carry(keeper[1], "POST", path, request.headers.get("Content-Type"), new Uint8Array(await request.arrayBuffer()), none) : none();
+    }
+    if (request.method === "POST" && parts.length === 2) {
+      const answers = await this.askAll("POST", path, new Uint8Array(await request.arrayBuffer()), request.headers.get("Content-Type"));
+      const [row] = mergeOverview(answers.map(([m, a]) => [m, a.plugin ? [a.plugin] : []]));
+      return row ? json({ plugin: row }) : none();
+    }
+    return json({ error: "not found" }, 404);
+  }
+
+  /** A bug report from the app: what this object saw in the same seconds is added, and a machine that stays on saves
+   *  it all in its runner's reports folder (no longer the main machine: 2026-12-03); the board posts it in `app-bugs`
+   *  to bug-watch with the path as `machine:path`. */
+  private async report(request: Request, url: URL, copied: () => Response): Promise<Response> {
+    const keeper = this.liveRunners()[0];
+    if (!keeper) return copied();
+    const [machine, socket] = keeper;
+    const body: any = JSON.parse(new TextDecoder().decode(new Uint8Array(await request.arrayBuffer())) || "{}");
     const t = Number(body.t) || Date.now() / 1000;
     const device = String(body.device ?? "app").replace(/[^a-z0-9-]/gi, "").slice(0, 20) || "app";
     // Hong Kong time, as the reports are read.
@@ -263,7 +723,6 @@ export class Hub implements DurableObject {
       tunnels: this.tunnels.size,
       events: this.recent.filter((e) => (e.t as number) >= t - 20 && (e.t as number) <= t + 3),
     };
-    const machine = this.ctx.getTags(socket)[0];
     const response = await this.carry(socket, "POST", url.pathname, "application/json", new TextEncoder().encode(JSON.stringify(body)), copied);
     if (!response.ok) return response;
     const saved: any = await response.json();
@@ -275,8 +734,283 @@ export class Hub implements DurableObject {
       `${device}, build ${body.build}${ctx.chat ? `, chat ${ctx.chat}` : ""}`,
       `Report: ${machine}:${saved.path}/ (read timeline.txt first, then screenshot.jpg; report.json has everything)`,
     ];
-    this.board.post("agentix", "app-bugs", `App bug：${note.split("\n")[0].slice(0, 40) || "没有备注"}`, lines.join("\n"), []);
+    // Addressed to bug-watch so a report wakes it at once (a channel wait alone missed #43–#45).
+    this.board.post("agentix", "app-bugs", `App bug：${note.split("\n")[0].slice(0, 40) || "没有备注"}`, lines.join("\n"), ["bug-watch"]);
     return json(saved);
+  }
+
+  /** A file an agent linked (`/v1/file?path=`, `/v1/fs/<path>`, `/v1/archive?path=`) is on the machine the agent
+   *  runs on. The app names it (`?machine=`, from the conversation's `X-Agentix-Machine` or a `machine:/path` link)
+   *  when it knows; that machine is asked first, then the main one, then each other online one, and the first that
+   *  has it answers (`X-Agentix-Machine`). When all runners are offline or answer 404/503/5xx, `~/artifacts/` (and
+   *  legacy `~/durable/`) paths fall back directly to the STATE R2 bucket so artifacts stay readable offline. */
+  private async file(main: WebSocket | undefined, request: Request, url: URL, copied: () => Response): Promise<Response> {
+    const named = url.searchParams.get("machine");
+    url.searchParams.delete("machine");
+    const range = request.headers.get("Range");
+    const first = named ? this.live(named) : undefined;
+    const sockets = [...(first ? [first] : []), ...(main ? [main] : []), ...this.runners().filter((ws) => ws !== main)];
+    const seen = new Set<string>();
+    let response: Response | undefined;
+    for (const socket of sockets) {
+      const machine = this.ctx.getTags(socket)[0];
+      if (seen.has(machine)) continue;
+      seen.add(machine);
+      if (response) await response.body?.cancel();
+      response = await this.carry(socket, "GET", url.pathname + url.search, null, new Uint8Array(), copied, range);
+      if (response.status !== 404 && response.status !== 503 && response.status < 500) return withMachine(response, machine);
+    }
+    if (this.env.STATE) {
+      const fallback = await this.fileFromR2(url, range);
+      if (fallback) {
+        if (response) await response.body?.cancel();
+        return fallback;
+      }
+    }
+    return response ?? copied();
+  }
+
+  /** Offline R2 fallback for `/v1/fs/<~/artifacts/...>` and `/v1/file?path=<~/artifacts/...>` (plus legacy `~/durable/...`). */
+  private async fileFromR2(url: URL, rangeHdr: string | null): Promise<Response | null> {
+    const bucket = this.env.STATE;
+    if (!bucket) return null;
+    if (url.pathname.startsWith("/v1/fs/")) {
+      let decoded: string;
+      try { decoded = decodeURIComponent(url.pathname.slice("/v1/fs".length)); } catch { return null; }
+      const keys = artifactKeys(decoded);
+      if (!keys.length) return null;
+      const rangeOpt = this.parseR2Range(rangeHdr);
+      let obj: R2ObjectBody | null = null;
+      for (const key of keys) {
+        obj = await bucket.get(key, rangeOpt ? { range: rangeOpt } : undefined);
+        if (obj) break;
+      }
+      if (!obj) return null;
+      const type = obj.httpMetadata?.contentType || obj.customMetadata?.contentType || mimeOf(decoded);
+      const headers = new Headers({
+        "Content-Type": type,
+        "Accept-Ranges": "bytes",
+        "Cache-Control": "no-store",
+        "X-Agentix-Source": "r2",
+      });
+      if (rangeOpt && obj.range) {
+        const r: any = obj.range;
+        const start = typeof r.offset === "number" ? r.offset : Math.max(0, obj.size - (r.suffix ?? 0));
+        const len = typeof r.length === "number" ? r.length : (obj.size - start);
+        headers.set("Content-Range", `bytes ${start}-${Math.max(start, start + len - 1)}/${obj.size}`);
+        headers.set("Content-Length", String(len));
+        return new Response(obj.body, { status: 206, headers });
+      }
+      headers.set("Content-Length", String(obj.size));
+      return new Response(obj.body, { status: 200, headers });
+    }
+    if (url.pathname === "/v1/file") {
+      let raw = (url.searchParams.get("path") ?? "").trim();
+      if (raw.toLowerCase().startsWith("file://")) {
+        try { raw = decodeURIComponent(new URL(raw).pathname); } catch { return null; }
+      }
+      if (!raw) return null;
+      const keys = artifactKeys(raw);
+      if (keys.length) {
+        let obj: R2ObjectBody | null = null;
+        for (const key of keys) {
+          obj = await bucket.get(key);
+          if (obj) break;
+        }
+        if (obj) {
+          const maxBytes = 2 * 1024 * 1024;
+          const off = Math.max(0, Number(url.searchParams.get("offset") || 0) || 0);
+          const limParam = Number(url.searchParams.get("limit") || 0);
+          const lim = limParam > 0 ? Math.max(4096, Math.min(limParam, 4 * 1024 * 1024)) : maxBytes;
+          const tail = ["1", "true", "yes"].includes((url.searchParams.get("tail") ?? "").toLowerCase());
+          const all = new Uint8Array(await obj.arrayBuffer());
+          const size = all.byteLength;
+          const modified = (obj.uploaded ? obj.uploaded.toISOString() : new Date().toISOString()).replace(/\.\d{3}Z$/, "Z");
+          const mime = obj.httpMetadata?.contentType || obj.customMetadata?.contentType || mimeOf(raw);
+          const name = raw.split("/").pop() ?? raw;
+          let isBin = false;
+          for (let i = 0; i < Math.min(8192, size); i++) {
+            if (all[i] === 0) { isBin = true; break; }
+          }
+          if (isBin) {
+            return json({
+              path: raw, name, size, modified, mime, is_dir: false, binary: true,
+              truncated: false, text: "", offset: 0, next_offset: 0, has_prev: false, has_more: false, source: "r2",
+            });
+          }
+          let start = tail ? Math.max(0, size - lim) : Math.min(off, size);
+          let end = Math.min(size, start + lim);
+          let slice = all.subarray(start, end);
+          if (start > 0) {
+            const nl = slice.indexOf(10);
+            if (nl >= 0 && nl < slice.length - 1) { slice = slice.subarray(nl + 1); start += nl + 1; }
+          }
+          if (start + slice.length < size) {
+            const lastNl = slice.lastIndexOf(10);
+            if (lastNl > 0) slice = slice.subarray(0, lastNl + 1);
+          }
+          const nextOffset = Math.min(size, start + slice.length);
+          let lineStart = 1;
+          for (let i = 0; i < start; i++) if (all[i] === 10) lineStart++;
+          return json({
+            path: raw, name, size, modified, mime, is_dir: false, binary: false,
+            truncated: start > 0 || nextOffset < size,
+            text: new TextDecoder().decode(slice),
+            offset: start, next_offset: nextOffset, has_prev: start > 0, has_more: nextOffset < size,
+            line_start: lineStart, source: "r2",
+          });
+        }
+      }
+      // Directory listing fallback from R2 artifacts/ (and legacy durable/) prefixes.
+      const prefixes = artifactDirPrefixes(raw);
+      if (!prefixes.length) return null;
+      const cleanRaw = raw.replace(/\/+$/, "");
+      const dirsByName = new Map<string, { name: string; path: string; is_dir: boolean; size: number; modified: string; mime: string }>();
+      const filesByName = new Map<string, { name: string; path: string; is_dir: boolean; size: number; modified: string; mime: string }>();
+      let truncated = false;
+      for (const prefix of prefixes) {
+        const page = await bucket.list({ prefix, delimiter: "/", limit: 500, include: ["customMetadata", "httpMetadata"] } as R2ListOptions);
+        if (page.truncated) truncated = true;
+        for (const p of page.delimitedPrefixes ?? []) {
+          const sub = p.slice(prefix.length).replace(/\/$/, "");
+          if (sub && !dirsByName.has(sub)) {
+            dirsByName.set(sub, {
+              name: sub, path: `${cleanRaw}/${sub}`, is_dir: true, size: 0, modified: "", mime: "inode/directory",
+            });
+          }
+        }
+        for (const o of page.objects) {
+          const rel = o.key.slice(prefix.length);
+          if (!rel || rel.includes("/") || rel.endsWith(".metadata.json") || filesByName.has(rel)) continue;
+          filesByName.set(rel, {
+            name: rel,
+            path: `${cleanRaw}/${rel}`,
+            is_dir: false,
+            size: o.size,
+            modified: (o.uploaded ? o.uploaded.toISOString() : "").replace(/\.\d{3}Z$/, "Z"),
+            mime: o.httpMetadata?.contentType || o.customMetadata?.contentType || mimeOf(rel),
+          });
+        }
+      }
+      const dirs = [...dirsByName.values()];
+      const files = [...filesByName.values()];
+      if (!dirs.length && !files.length) return null;
+      dirs.sort((a, b) => a.name.localeCompare(b.name));
+      files.sort((a, b) => a.name.localeCompare(b.name));
+      return json({
+        path: cleanRaw,
+        name: cleanRaw.split("/").pop() || "artifacts",
+        size: 0, modified: "", mime: "inode/directory",
+        is_dir: true, binary: false, truncated: false, text: "",
+        entries: [...dirs, ...files], entries_truncated: truncated, source: "r2",
+      });
+    }
+    return null;
+  }
+
+  private parseR2Range(hdr: string | null): R2Range | undefined {
+    if (!hdr || !hdr.startsWith("bytes=")) return undefined;
+    const spec = hdr.slice(6).split(",")[0].trim();
+    const dash = spec.indexOf("-");
+    if (dash < 0) return undefined;
+    const s = spec.slice(0, dash).trim();
+    const e = spec.slice(dash + 1).trim();
+    if (!s && e) {
+      const suffix = Number(e);
+      return Number.isFinite(suffix) && suffix > 0 ? { suffix } : undefined;
+    }
+    const start = Number(s);
+    if (!Number.isFinite(start) || start < 0) return undefined;
+    if (!e) return { offset: start };
+    const end = Number(e);
+    if (!Number.isFinite(end) || end < start) return undefined;
+    return { offset: start, length: end - start + 1 };
+  }
+
+  /** Overview artifacts and controlled brain files: forwards to the owning runner when online, records approvals in
+   *  Hub DO, and falls back directly to R2 artifacts/<key>/ (or legacy durable/<key>/) when the owning machine is offline or returns 404/503. */
+  private async sessionArtifacts(request: Request, id: string, parts: string[], url: URL, copied: () => Response): Promise<Response> {
+    // POST /v1/sessions/<id>/artifacts/<rel...>/feedback
+    if (request.method === "POST" && parts[2] === "artifacts" && parts.length >= 5 && parts[parts.length - 1] === "feedback") {
+      const rawBody = await request.arrayBuffer();
+      let action = "";
+      try { action = String((JSON.parse(new TextDecoder().decode(rawBody) || "{}") as any).action ?? "").trim().toLowerCase(); } catch { /* runner validates */ }
+      const response = await this.one(new Request(request.url, { method: request.method, headers: request.headers, body: rawBody }), id, url, copied);
+      if (response.ok && action === "proceed") {
+        const text = await response.text();
+        try {
+          const res: any = JSON.parse(text);
+          if (res?.ok) {
+            const relPath = typeof res?.artifact?.relPath === "string" ? res.artifact.relPath : parts.slice(3, -1).join("/");
+            this.artifacts.approve(id, relPath, Number(res?.artifact?.approvedAt) || undefined, Number(res?.artifact?.mtime) || 0);
+          }
+        } catch { /* pass through as-is */ }
+        return new Response(text, { status: response.status, statusText: response.statusText, headers: response.headers });
+      }
+      return response;
+    }
+
+    if (request.method !== "GET") return this.one(request, id, url, copied);
+
+    const owner = this.board.machineOf(id) ?? this.found.get(id) ?? this.mirror.owner(id);
+    const ownerOffline = Boolean(owner && !this.live(owner));
+    const keys = this.artifactKeysFor(id);
+
+    // GET /v1/sessions/<id>/artifacts
+    if (parts[2] === "artifacts" && parts.length === 3) {
+      if (!ownerOffline) {
+        const response = await this.one(request, id, url, copied);
+        if (response.ok) {
+          const data: any = await response.json().catch(() => null);
+          if (data && Array.isArray(data.artifacts)) {
+            if (!data.artifacts.length && this.env.STATE) {
+              const r2Arts = await this.artifacts.listArtifacts(id, keys);
+              if (r2Arts.length) {
+                return json({ boot: this.events.boot(), seq: this.events.head(), session: id, artifacts: r2Arts });
+              }
+            }
+            this.artifacts.mergeApprovals(id, data.artifacts);
+            return new Response(JSON.stringify(data), { status: response.status, statusText: response.statusText, headers: response.headers });
+          }
+          return new Response(JSON.stringify(data ?? {}), { status: response.status, statusText: response.statusText, headers: response.headers });
+        }
+        if (response.status !== 404 && response.status !== 503 && response.status < 500) return response;
+        await response.body?.cancel();
+      }
+      if (!this.env.STATE) return copied();
+      return this.artifacts.listResponse(id, keys, this.events.boot(), this.events.head());
+    }
+
+    // GET /v1/sessions/<id>/artifacts/<rel...>
+    if (parts[2] === "artifacts" && parts.length >= 4) {
+      const relParts = parts.slice(3);
+      if (!ownerOffline) {
+        const response = await this.one(request, id, url, copied);
+        if (response.ok) {
+          const data: any = await response.json().catch(() => null);
+          if (data?.artifact) this.artifacts.mergeApproval(id, data.artifact);
+          return new Response(JSON.stringify(data ?? {}), { status: response.status, statusText: response.statusText, headers: response.headers });
+        }
+        if (response.status !== 404 && response.status !== 503 && response.status < 500) return response;
+        await response.body?.cancel();
+      }
+      if (!this.env.STATE) return copied();
+      return this.artifacts.detailResponse(id, keys, relParts);
+    }
+
+    // GET /v1/sessions/<id>/brain/<rel...>
+    if (parts[2] === "brain" && parts.length >= 4) {
+      const relParts = parts.slice(3);
+      if (!ownerOffline) {
+        const response = await this.one(request, id, url, copied);
+        if (response.status !== 404 && response.status !== 503 && response.status < 500) return response;
+        await response.body?.cancel();
+      }
+      if (!this.env.STATE) return copied();
+      return this.artifacts.fileResponse(id, keys, relParts, request.headers.get("If-None-Match"));
+    }
+
+    return this.one(request, id, url, copied);
   }
 
   /** Which machine answered for a conversation last time: a new one is not on the board or copied here yet. */
@@ -288,11 +1022,13 @@ export class Hub implements DurableObject {
   private async one(request: Request, id: string, url: URL, copied: () => Response): Promise<Response> {
     const hint = this.board.machineOf(id) ?? this.found.get(id) ?? this.mirror.owner(id);
     const order = [...new Set([hint, ...this.mirror.machines(), ...this.runners().map((ws) => this.ctx.getTags(ws)[0])])];
-    const sockets = order.map((name) => name && this.ctx.getWebSockets(name).pop()).filter((ws): ws is WebSocket => !!ws);
+    const sockets = order.map((name) => this.live(name ?? undefined)).filter((ws): ws is WebSocket => !!ws);
     if (!sockets.length) return copied();
     const sent = request.body ? new Uint8Array(await request.arrayBuffer()) : new Uint8Array();
     if (request.method === "POST" && url.pathname.endsWith("/organize")) {
       const change = JSON.parse(new TextDecoder().decode(sent) || "{}");
+      if ("pinned" in change) this.board.pinConversation(id, change.pinned);
+      this.board.restyleConversation(id, change);
       if (typeof change.archived === "boolean") {
         const state = this.board.archiveConversation(id, change.archived);
         if (state === "pending" && Object.keys(change).every((k) => k === "archived" || k === "pinned")) {
@@ -303,12 +1039,24 @@ export class Hub implements DurableObject {
     if (request.method === "POST" && url.pathname.endsWith("/messages")) {
       this.board.cancelPendingArchive(id);
     }
+    if (request.method === "POST" && url.pathname.endsWith("/cancel")) {
+      this.board.markStopped(id);
+    }
     let response: Response | undefined;
     for (const [i, socket] of sockets.entries()) {
       response = await this.carry(socket, request.method, url.pathname + url.search, request.headers.get("Content-Type"), sent, copied);
       if (response.status !== 404) {
-        this.found.set(id, this.ctx.getTags(socket)[0]);
-        return response;
+        const machine = this.ctx.getTags(socket)[0];
+        this.found.set(id, machine);
+        // A conversation's detail is a snapshot at the runner's number: the app keeps the changes the stream brought
+        // while it loaded that are numbered after it, in this object's numbering.
+        if (request.method === "GET" && response.ok && /^\/v1\/sessions\/[^/]+$/.test(url.pathname)) {
+          const detail: any = await response.json();
+          if (typeof detail.seq === "number") detail.seq = this.events.number(machine, detail.seq);
+          if (typeof detail.boot === "string") detail.boot = this.events.boot();
+          return withMachine(new Response(JSON.stringify(detail), { status: response.status, headers: response.headers }), machine);
+        }
+        return withMachine(response, machine);
       }
       // The last 404 is the answer; its body must still be readable ("Body has already been used", 2026-12-02).
       if (i < sockets.length - 1) await response.body?.cancel();
@@ -317,17 +1065,22 @@ export class Hub implements DurableObject {
   }
 
   /** One request made to a machine's runner; the answer streams back as it arrives. */
-  private carry(socket: WebSocket, method: string, path: string, contentType: string | null, sent: Uint8Array, copied: () => Response): Promise<Response> {
+  private carry(socket: WebSocket, method: string, path: string, contentType: string | null, sent: Uint8Array, copied: () => Response, range: string | null = null): Promise<Response> {
     const id = ++this.tunnelId;
     const started = Date.now();
     const machine = this.ctx.getTags(socket)[0];
     const traced = !path.startsWith("/v1/telemetry");
     const size = 256 * 1024;
     const chunks = Math.ceil(sent.length / size);
-    socket.send(JSON.stringify({ type: "http", id, method, path, content_type: contentType, chunks }));
-    for (let i = 0; i < chunks; i++) socket.send(JSON.stringify({ type: "http_data", id, data: toBase64(sent.subarray(i * size, (i + 1) * size)) }));
+    try {
+      socket.send(JSON.stringify({ type: "http", id, method, path, content_type: contentType, chunks, z: 1, ...(range ? { range } : {}) }));
+      for (let i = 0; i < chunks; i++) socket.send(JSON.stringify({ type: "http_data", id, data: toBase64(sent.subarray(i * size, (i + 1) * size)) }));
+    } catch {
+      this.webSocketClose(socket);
+      return Promise.resolve(copied());
+    }
     return new Promise<Response>((resolve) => {
-      const tunnel = { socket, answered: false, head: (_: Response) => {}, body: null as ReadableStreamDefaultController<Uint8Array> | null };
+      const tunnel = { socket, answered: false, head: (_: Response, _z?: boolean) => {}, body: null as ReadableStreamDefaultController<Uint8Array> | null };
       const stream = new ReadableStream<Uint8Array>({
         start: (controller) => { tunnel.body = controller; },
         cancel: () => {
@@ -341,67 +1094,66 @@ export class Hub implements DurableObject {
         this.trace("no_answer", { machine, method, path: path.slice(0, 160) });
         this.tunnels.delete(id);
         resolve(copied());
-        socket.close(1011, "no answer");
+        try { socket.close(1011, "no answer"); } catch { /* gone */ }
         this.webSocketClose(socket);
       }, 45_000);
-      tunnel.head = (response) => {
+      tunnel.head = (response, z) => {
         if (tunnel.answered) return;
         tunnel.answered = true;
         clearTimeout(silent);
         if (traced) this.trace("v1", { machine, method, path: path.slice(0, 160), status: response.status, ms: Date.now() - started });
-        resolve(new Response(response.status === 204 || response.status === 304 ? null : stream, response));
+        // A runner that was asked to (`z` on the request) sends the answer deflated: it is inflated here.
+        const body = z ? stream.pipeThrough(new DecompressionStream("deflate-raw")) : stream;
+        resolve(new Response(response.status === 204 || response.status === 304 ? null : body, response));
       };
       this.tunnels.set(id, tunnel);
     });
   }
 
-  /** A GET whose answer streams to a feed socket rather than to a request held here. Ids are random so that they stay
-   *  unique across hibernation, which forgets any counter. */
-  private open(socket: WebSocket, path: string): number {
+  /** Follows a machine's stream of changes from where this object last stopped on it (src/events.ts). The runner
+   *  sends it undeflated: one deflate stream would not outlive this object's hibernation between two changes. */
+  private follow(ws: WebSocket): void {
+    const machine = this.ctx.getTags(ws)[0];
+    const state = (ws.deserializeAttachment() as RunnerState | null) ?? {};
+    if (state.events !== undefined) try { ws.send(JSON.stringify({ type: "http_abort", id: state.events })); } catch { /* gone */ }
+    this.events.ended(machine);
+    this.decoders.delete(machine);
     const id = 1e9 + Math.floor(Math.random() * 2 ** 50);
-    socket.send(JSON.stringify({ type: "http", id, method: "GET", path, content_type: null, chunks: 0 }));
-    return id;
+    try {
+      ws.send(JSON.stringify({ type: "http", id, method: "GET", path: this.events.path(machine), content_type: null, chunks: 0 }));
+      ws.serializeAttachment({ ...state, events: id } satisfies RunnerState);
+    } catch { /* gone */ }
   }
 
-  /** The feed socket and machine a runner's streamed answer belongs to. */
-  private feedOf(id: number): { feed: WebSocket; state: FeedState; machine: string } | null {
-    for (const feed of this.ctx.getWebSockets(FEED)) {
-      const state = feed.deserializeAttachment() as FeedState;
-      for (const [machine, tid] of Object.entries(state.tunnels)) if (tid === id) return { feed, state, machine };
+  /** A piece of a machine's stream of changes: numbered and passed to every app watching. */
+  private followed(ws: WebSocket, m: Tunneled): void {
+    const machine = this.ctx.getTags(ws)[0];
+    if (m.type === "http_body") {
+      let decoder = this.decoders.get(machine);
+      if (!decoder) this.decoders.set(machine, (decoder = new TextDecoder()));
+      const text = this.events.take(machine, decoder.decode(Uint8Array.from(atob(m.data!), (c) => c.charCodeAt(0)), { stream: true })).join("");
+      if (!text) return;
+      for (const feed of this.ctx.getWebSockets(FEED)) {
+        try { feed.send(JSON.stringify({ e: text })); } catch { /* the Worker left */ }
+      }
+    } else if (m.type === "http_head" && m.status !== 200) {
+      this.trace("follow_failed", { machine, status: m.status });
+    } else if (m.type === "http_end") {
+      // The runner ends its stream every 10 minutes; a failed one is asked again a little later.
+      if (m.error) this.trace("follow_failed", { machine, error: m.error });
+      setTimeout(() => {
+        if (this.ctx.getWebSockets(machine).pop() === ws && (ws.deserializeAttachment() as RunnerState | null)?.events === m.id) this.follow(ws);
+      }, m.error ? 5000 : 1000);
     }
-    return null;
   }
 
-  /** A runner (re)connected: every feed takes its changes again, and the app reloads what it missed. */
-  private reattach(machine: string): void {
-    const socket = this.ctx.getWebSockets(machine).pop();
-    if (!socket) return;
-    for (const feed of this.ctx.getWebSockets(FEED)) {
-      const state = feed.deserializeAttachment() as FeedState;
-      if (machine === state.main) continue;
-      const old = state.tunnels[machine];
-      if (old !== undefined) try { socket.send(JSON.stringify({ type: "http_abort", id: old })); } catch { /* gone */ }
-      state.tunnels[machine] = this.open(socket, state.path);
-      feed.serializeAttachment(state);
-      try { feed.send(JSON.stringify({ r: machine })); } catch { /* the Worker left */ }
-    }
-  }
-
-  /** The app left (or its stream ended): the runners stop streaming to it. */
-  private feedClosed(feed: WebSocket): void {
-    const state = feed.deserializeAttachment() as FeedState | null;
-    if (!state) return;
-    for (const [machine, id] of Object.entries(state.tunnels)) {
-      try { this.ctx.getWebSockets(machine).pop()?.send(JSON.stringify({ type: "http_abort", id })); } catch { /* gone */ }
-    }
-    try { feed.serializeAttachment({ ...state, tunnels: {} }); } catch { /* already closed */ }
-    this.trace("feed_close", { feeds: this.ctx.getWebSockets(FEED).length });
-  }
-
-  private tunneled(m: { type: string; id: number; status?: number; headers?: Record<string, string>; data?: string; error?: string }): void {
+  private tunneled(ws: WebSocket, m: Tunneled): void {
     const tunnel = this.tunnels.get(m.id);
-    if (!tunnel) return this.toFeed(m);
-    if (m.type === "http_head") tunnel.head(new Response(null, { status: m.status, headers: m.headers }));
+    if (!tunnel) {
+      if ((ws.deserializeAttachment() as RunnerState | null)?.events === m.id) this.followed(ws, m);
+      return;
+    }
+    if (m.type === "http_head") tunnel.head(new Response(null, { status: m.status, headers: m.headers }), !!m.z);
     else if (m.type === "http_body") tunnel.body?.enqueue(Uint8Array.from(atob(m.data!), (c) => c.charCodeAt(0)));
     else if (m.type === "http_end") {
       this.tunnels.delete(m.id);
@@ -414,35 +1166,12 @@ export class Hub implements DurableObject {
    *  is broken off as an error, never closed as if complete: a closed body ended a 200 halfway, and the app read the
    *  cut JSON as "isn't in the correct format" (96 chats a day failed to open, 2026-12-02, each time the runner's
    *  link dropped or a read failed mid-answer). */
-  private fail(tunnel: { answered: boolean; head: (r: Response) => void; body: ReadableStreamDefaultController<Uint8Array> | null }, error: string, status: number): void {
+  private fail(tunnel: { answered: boolean; head: (r: Response, z?: boolean) => void; body: ReadableStreamDefaultController<Uint8Array> | null }, error: string, status: number): void {
     if (!tunnel.answered) {
       tunnel.head(json({ error }, status));
       try { tunnel.body?.close(); } catch { /* the app already left */ }
     } else {
       try { tunnel.body?.error(new Error(error)); } catch { /* the app already left */ }
-    }
-  }
-
-  private toFeed(m: { type: string; id: number; status?: number; headers?: Record<string, string>; data?: string; error?: string }): void {
-    const found = this.feedOf(m.id);
-    if (!found) return;
-    const { feed, state, machine } = found;
-    const main = machine === state.main;
-    try {
-      if (m.type === "http_head" && main) feed.send(JSON.stringify({ h: m.status, headers: m.headers }));
-      else if (m.type === "http_body") feed.send(JSON.stringify({ m: main ? null : machine, d: m.data }));
-      else if (m.type === "http_end") {
-        if (main) {
-          if (m.error) feed.send(JSON.stringify({ h: 502, headers: {} }));
-          this.feedClosed(feed);
-          try { feed.close(1000, "ended"); } catch { /* gone */ }
-        } else {
-          delete state.tunnels[machine];
-          try { feed.serializeAttachment(state); } catch { /* gone */ }
-        }
-      }
-    } catch {
-      this.feedClosed(feed);
     }
   }
 
@@ -461,14 +1190,22 @@ export class Hub implements DurableObject {
       this.shared.put(body.put ?? {}, body.gone ?? []);
       // The other machines fetch what this one changed.
       for (const ws of this.runners()) {
-        if (this.ctx.getTags(ws)[0] !== machine) ws.send(JSON.stringify({ type: "shared" }));
+        if (this.ctx.getTags(ws)[0] !== machine) {
+          try { ws.send(JSON.stringify({ type: "shared" })); } catch { /* gone */ }
+        }
       }
       return json({ ok: true });
     }
-    if (request.method === "POST" && parts[0] === "meta") {
-      this.mirror.setMeta(machine, await request.json());
+    if (request.method === "POST" && parts[0] === "push") return json({ sent: 0, devices: 0 });
+    if (request.method === "POST" && parts[0] === "configs" && parts[1] && parts[2] === "status") {
+      this.configs.report(parts[1], machine, await request.json());
+      const text = this.events.emit({ type: "config_status", name: parts[1], machine });
+      for (const feed of this.ctx.getWebSockets(FEED)) {
+        try { feed.send(JSON.stringify({ e: text })); } catch { /* the Worker left */ }
+      }
       return json({ ok: true });
     }
+    if (request.method === "GET" && parts[0] === "configs" && parts[1]) return json(this.configs.get(parts[1]) ?? { error: `no config named ${parts[1]}` }, this.configs.get(parts[1]) ? 200 : 404);
     return json({ error: "not found" }, 404);
   }
 
@@ -490,8 +1227,9 @@ export class Hub implements DurableObject {
     if (message.method === "initialize") {
       session = [...crypto.getRandomValues(new Uint8Array(16))].map((b) => b.toString(16).padStart(2, "0")).join("");
       headers["Mcp-Session-Id"] = session;
-      const client = message.params?.clientInfo?.name;
-      this.ctx.storage.sql.exec("INSERT OR REPLACE INTO mcp_sessions (id, agent, client, created) VALUES (?, NULL, ?, ?)", session, String(client ?? ""), Date.now());
+      const info = message.params?.clientInfo ?? {};
+      this.ctx.storage.sql.exec("INSERT OR REPLACE INTO mcp_sessions (id, agent, client, title, created) VALUES (?, NULL, ?, ?, ?)",
+        session, String(info.name ?? ""), String(info.title ?? ""), Date.now());
     }
     const reply = (result: unknown) => Response.json({ jsonrpc: "2.0", id: message.id, result }, { headers });
     const me = await this.caller(meta, session, message.method === "tools/call");
@@ -508,24 +1246,97 @@ export class Hub implements DurableObject {
       case "tools/list":
         return reply({ tools: TOOLS });
       case "tools/call": {
-        if (!me) return reply({ content: [{ type: "text", text: "The board could not tell who is calling: this client gives no conversation id and keeps no MCP session." }], isError: true });
+        if (!me) {
+          const conversation = String(meta["antigravity.google/conversation_id"] ?? meta["agentix/session_id"] ?? "");
+          const text = conversation && this.board.isRetired(conversation)
+            ? "This conversation was retired when its agent moved to a new one: it is no longer on the board. Stop here."
+            : "The board could not tell who is calling: this client gives no conversation id and keeps no MCP session.";
+          return reply({ content: [{ type: "text", text }], isError: true });
+        }
         const result = message.params?.name === "settings"
           ? await this.settings(message.params?.arguments ?? {})
-          : this.board.call(me, message.params?.name, message.params?.arguments ?? {});
+          : message.params?.name === "configs"
+            ? this.configsTool(String((me as any).name ?? "agent"), message.params?.arguments ?? {})
+            : this.board.call(me, message.params?.name, message.params?.arguments ?? {});
         return reply({ content: [{ type: "text", text: result.text }], isError: result.isError });
       }
     }
     return Response.json({ jsonrpc: "2.0", id: message.id, error: { code: -32601, message: `method not found: ${message.method}` } }, { headers });
   }
 
-  /** The board's `settings` tool: the app's settings, which the runner on the main machine keeps (GET/POST /v1/control). */
+  /** The `configs` tool: lists the files, reads one, or writes one whole. */
+  private configsTool(agent: string, args: Record<string, unknown>): { text: string; isError: boolean } {
+    try {
+      const name = typeof args.name === "string" ? args.name.trim() : "";
+      if (!name) {
+        const files = this.configs.list();
+        return { text: files.length ? files.map((f) => `- ${f.name}: version ${f.version}, ${new Date(f.updated).toISOString()} by ${f.by}`).join("\n") : "No config files yet.", isError: false };
+      }
+      if (args.body === undefined) {
+        const file = this.configs.get(name);
+        return file ? { text: `${name}, version ${file.version}:\n${JSON.stringify(file.body, null, 2)}`, isError: false } : { text: `There is no config named ${name}.`, isError: true };
+      }
+      const body = typeof args.body === "string" ? JSON.parse(args.body) : args.body;
+      const before = this.configs.get(name)?.version;
+      const file = this.configs.put(name, body, agent, typeof args.version === "number" ? args.version : undefined);
+      if (file.version === before) return { text: `${name} is unchanged (version ${file.version}).`, isError: false };
+      this.configChanged(file);
+      return { text: `${name} is now version ${file.version}; the machines and the app were told.`, isError: false };
+    } catch (e) {
+      return { text: e instanceof Refusal ? e.message : `could not write it: ${(e as Error).message}`, isError: true };
+    }
+  }
+
+  /** A machine to read and write the settings that are files every machine shares (agy's settings, plugins,
+   *  instructions, rules): any connected one, one that stays on first. The shared sync takes a change to the rest. */
+  private settingsSocket(): WebSocket | undefined {
+    const sockets = [...new Set(this.runners().map((ws) => this.ctx.getTags(ws)[0]))].map((name) => this.live(name)).filter((ws): ws is WebSocket => !!ws);
+    return sockets.find((ws) => Boolean((ws.deserializeAttachment() as { always_on?: boolean } | null)?.always_on)) ?? sockets[0];
+  }
+
+  /** Writes one of the app's settings on every connected machine, which tells its open apps. */
+  private async toEveryMachine(path: string, body: unknown): Promise<void> {
+    const sent = new TextEncoder().encode(JSON.stringify(body));
+    const late = new Promise<null>((resolve) => setTimeout(() => resolve(null), 10_000));
+    const sockets = [...new Set(this.runners().map((ws) => this.ctx.getTags(ws)[0]))].map((name) => this.live(name)).filter((ws): ws is WebSocket => !!ws);
+    await Promise.all(sockets.map((ws) => Promise.race([
+      this.carry(ws, "POST", path, "application/json", sent, () => json({ error: "no answer" }, 503)).then((r) => r.body?.cancel()).catch(() => undefined),
+      late,
+    ])));
+  }
+
+  /** `GET /v1/control`: every setting the app offers, in one list; `POST {key, value}` changes one and answers its
+   *  row. The app's settings and sections are answered here; the rest by one machine (`settingsSocket`). */
+  private async control(body?: Record<string, unknown>): Promise<Response> {
+    const key = typeof body?.key === "string" ? body.key.trim() : "";
+    if (body && AppState.owns(key)) {
+      try {
+        const { row, path, body: sent } = this.appState.change(key, body.value);
+        await this.toEveryMachine(path, sent);
+        return json(row);
+      } catch (error) {
+        return json({ error: (error as Error).message }, 400);
+      }
+    }
+    const socket = this.settingsSocket();
+    const sent = body ? new TextEncoder().encode(JSON.stringify({ ...body, key })) : new Uint8Array();
+    const offline = () => json({ error: "no machine is connected, so only the app's settings and sections can be read or changed now" }, 503);
+    if (!socket) return body ? offline() : json({ settings: this.appState.rows(), offline: true });
+    const response = await this.carry(socket, body ? "POST" : "GET", "/v1/control", body ? "application/json" : null, sent, offline);
+    if (body || !response.ok) return response;
+    // An older runner lists the app's settings and sections too, from its own copy: this object's take their place,
+    // after the Agents group.
+    const theirs = (((await response.json().catch(() => ({}))) as Row).settings ?? []) as Row[];
+    const rest = theirs.filter((r) => r.group !== "App" && !AppState.owns(String(r.key)));
+    const agents = rest.filter((r) => r.group === "Agents");
+    return json({ settings: [...agents, ...this.appState.rows(), ...rest.filter((r) => r.group !== "Agents")] });
+  }
+
+  /** The board's `settings` tool: `/v1/control`, put in words. */
   private async settings(args: Record<string, any>): Promise<{ text: string; isError: boolean }> {
-    const socket = this.mirror.machines().map((m) => this.ctx.getWebSockets(m).pop()).find(Boolean) ?? this.runners().pop();
-    if (!socket) return { text: "the main machine is offline, so its settings cannot be read or changed now.", isError: true };
     const key = typeof args.key === "string" ? args.key.trim() : "";
-    const ask = async (method: string, body?: unknown) => {
-      const sent = body === undefined ? new Uint8Array() : new TextEncoder().encode(JSON.stringify(body));
-      const response = await this.carry(socket, method, "/v1/control", body === undefined ? null : "application/json", sent, () => json({ error: "no answer" }, 503));
+    const ask = async (body?: Record<string, unknown>) => {
+      const response = await this.control(body);
       const answer: any = await response.json().catch(() => ({}));
       if (response.status === 404) throw new Error(`there is no setting ${key}; settings() lists them`);
       if (!response.ok) throw new Error(answer.error ?? `HTTP ${response.status}`);
@@ -533,24 +1344,46 @@ export class Hub implements DurableObject {
     };
     try {
       if (args.value !== undefined && !key) return { text: "key is required to change a setting", isError: true };
-      if (args.value !== undefined) return { text: `Set ${key}.\n\n${settingLine(await ask("POST", { key, value: settingValue(key, args.value) }), true)}`, isError: false };
-      const rows: any[] = (await ask("GET")).settings ?? [];
+      if (args.value !== undefined) {
+        const row = await ask({ key, value: settingValue(key, args.value) });
+        return { text: `Set ${key}.\n\n${settingLine(row, true)}`, isError: false };
+      }
+      const answer = await ask();
+      const rows: any[] = answer.settings ?? [];
+      const note = answer.offline ? "\n\nNo machine is connected: the agents' settings, plugins and instructions cannot be read now." : "";
       if (key) {
-        const row = rows.find((r) => r.key === key || r.key === `${key}.md`);
-        return row ? { text: settingLine(row, true), isError: false } : { text: `there is no setting ${key}; settings() lists them`, isError: true };
+        const lookup = key === "instructions" ? "instructions:gemini" : key;
+        const row = rows.find((r) => r.key === lookup || r.key === `${lookup}.md`);
+        return row ? { text: settingLine(row, true), isError: false } : { text: `there is no setting ${key}; settings() lists them${note}`, isError: true };
       }
       const groups = [...new Set(rows.map((r) => r.group))];
-      return { text: groups.map((g) => `## ${g}\n${rows.filter((r) => r.group === g).map((r) => settingLine(r, false)).join("\n")}`).join("\n\n"), isError: false };
+      return { text: groups.map((g) => `## ${g}\n${rows.filter((r) => r.group === g).map((r) => settingLine(r, false)).join("\n")}`).join("\n\n") + note, isError: false };
     } catch (error) {
       return { text: (error as Error).message, isError: true };
     }
+  }
+
+  /** What the app shares, written on one machine (one that connected). */
+  private async giveShared(ws: WebSocket): Promise<void> {
+    const no = () => json({ error: "no answer" }, 503);
+    const send = async (path: string, body: unknown) => {
+      const late = new Promise<null>((resolve) => setTimeout(() => resolve(null), 15_000));
+      const response = await Promise.race([this.carry(ws, "POST", path, "application/json", new TextEncoder().encode(JSON.stringify(body)), no), late]);
+      await response?.body?.cancel();
+    };
+    try {
+      const prefs = this.appState.prefs();
+      const sections = this.appState.sections();
+      if (prefs) await send("/v1/prefs", prefs);
+      if (sections) await send("/v1/sections", { sections });
+    } catch { /* it left again; the next hello brings it */ }
   }
 
   /** The agent making an MCP call to the plugin's address, made one when its conversation is new to the board. `act`:
    *  the call does something, so a client known only by its MCP session becomes an agent too. */
   private async caller(meta: Record<string, unknown>, session: string, act: boolean): Promise<Record<string, any> | undefined> {
     const sql = this.ctx.storage.sql;
-    const bound = session ? sql.exec("SELECT agent, client FROM mcp_sessions WHERE id = ?", session).toArray()[0] : undefined;
+    const bound = session ? sql.exec("SELECT agent, client, title FROM mcp_sessions WHERE id = ?", session).toArray()[0] : undefined;
     const bind = (a: Record<string, any> | undefined) => {
       if (a && session) sql.exec("UPDATE mcp_sessions SET agent = ? WHERE id = ?", a.name, session);
       return a;
@@ -558,7 +1391,13 @@ export class Hub implements DurableObject {
     // Only a call that does something puts a new conversation on the board; starting (the hooks' initialize) only
     // finds the agent a conversation already is, or one a runner is starting it for.
     const conversation = String(meta["antigravity.google/conversation_id"] ?? meta["agentix/session_id"] ?? "");
-    if (conversation) return bind(this.board.bySession(conversation) ?? await this.adoptConversation({ conversation_id: conversation }, act, conversation));
+    if (conversation) {
+      const known = this.board.bySession(conversation);
+      if (known) return bind(known);
+      // A retired conversation (its agent moved on) is nobody on the board: its calls are refused, never adopted.
+      if (this.board.isRetired(conversation)) return undefined;
+      return bind(await this.adoptConversation({ conversation_id: conversation }, act, conversation));
+    }
     const toolUse = String(meta["claudecode/toolUseId"] ?? "");
     const held = bound?.agent ? this.board.agent(String(bound.agent)) : undefined;
     // A session held by an outside agent is asked again while its calls name a tool call: a Claude Code worker's
@@ -566,13 +1405,27 @@ export class Hub implements DurableObject {
     // agent for good, its progress and posts going to an offline stranger (2026-12-01).
     if (held && !(toolUse && held.machine === "external")) return held;
     if (toolUse) {
-      const found = await this.adoptConversation({ tool_use_id: toolUse }, act);
+      // Claude Code writes a call to its transcript a moment after making it, so a conversation's first call is often
+      // not there yet when the machines look; ask again before taking it for an outside client. Answering at once
+      // made a stray agent (pogaf, sinob …) of nearly every Claude Code worker's first call, its post included
+      // (2026-12-03).
+      // Parallel tool calls reach the transcript one after another, the later ones 3 to 6 s after they were made
+      // (cloud-cleanup's posts #21 and #27 went out as the strays bezud and supum, 2026-12-05): look for up to 10 s.
+      const found = await retried(() => this.adoptConversation({ tool_use_id: toolUse }, act), held || !act ? [] : Hub.TOOL_USE_RETRY);
       if (found) return bind(found);
+      // A call made alongside this one, in the same MCP session, may have found the conversation meanwhile: keep that
+      // rather than binding the session to a new outside agent.
+      const now = session ? sql.exec("SELECT agent FROM mcp_sessions WHERE id = ?", session).toArray()[0] : undefined;
+      const peer = now?.agent ? this.board.agent(String(now.agent)) : undefined;
+      if (peer && peer.machine !== "external") return peer;
     }
     if (held) return held;
     if (!act || !session) return undefined;
-    // Nothing names a conversation: an outside client, an agent for as long as its MCP session lasts.
-    const made = this.board.adopt("external", { engine: String(bound?.client || "external") });
+    // Nothing names a conversation: an outside client, an agent for as long as its MCP session lasts. It is shown by
+    // the client's own name ("Work-Macbook CLI", "claude-ai"), not by its random id, which reads like an agent's
+    // (fisif, 2026-12-03).
+    const client = String(bound?.client || "external");
+    const made = this.board.adopt("external", { engine: client, display_name: String(bound?.title || client) });
     return bind(this.board.agent(made.name));
   }
 
@@ -584,16 +1437,22 @@ export class Hub implements DurableObject {
     if (!sid) return undefined;
     const known = this.board.bySession(sid);
     if (known) return known;
+    if (this.board.isRetired(sid)) return undefined;
     if (found?.agent && this.board.agent(found.agent)) {
-      // A conversation the board started, whose id the runner has not reported yet.
-      this.board.adopt(found.machine, { name: found.agent, session_id: sid, model: found.model });
-      return this.board.agent(found.agent);
+      // A conversation the board started, whose id the runner has not reported yet: it becomes the agent's only if
+      // the agent has no conversation yet and runs on the same engine.
+      this.board.adopt(found.machine, { name: found.agent, session_id: sid, model: found.model, engine: found.engine });
+      const a = this.board.agent(found.agent);
+      return a?.session_id === sid ? a : undefined;
     }
     if (!create) return undefined;
     const machine = found?.machine ?? this.mirror.owner(sid) ?? "external";
     const made = this.board.adopt(machine, { session_id: sid, cwd: found?.cwd, engine: found?.engine, model: found?.model });
     return this.board.agent(made.name);
   }
+
+  /** How long a Claude Code call that names only its tool call waits for the transcript to show it (ms between looks). */
+  static TOOL_USE_RETRY = [500, 1500, 3000, 5000];
 
   private asks = new Map<number, (answer: any) => void>();
   private askId = 0;
@@ -629,6 +1488,9 @@ export class Hub implements DurableObject {
 
   private async api(request: Request, parts: string[], url: URL): Promise<Response> {
     const body: any = request.method === "POST" ? JSON.parse((await request.text()) || "{}") : null;
+    if (request.method === "POST" && parts.length === 2 && parts[0] === "agents" && parts[1] === "archive-batch") {
+      return json(this.board.adminArchiveBatch(Array.isArray(body?.names) ? body.names : []));
+    }
     const route = `${request.method} ${parts[0]}${parts.length > 1 ? "/*" : ""}${parts[2] ? `/${parts[2]}` : ""}`;
     const agent = () => this.board.agent(parts[1]) ?? (() => { throw new Refusal(`no agent named ${parts[1]}`); })();
     switch (route) {
@@ -640,6 +1502,10 @@ export class Hub implements DurableObject {
         return json(this.board.start(body));
       case "GET agents/*":
         return json({ ...agent(), state: this.board.state(agent()) });
+      case "POST agents/*/move":
+        return json(this.board.adminMove(agent().name, body ?? {}));
+      case "POST agents/*/cwd":
+        return json(this.board.adminSetCwd(agent().name, String(body?.cwd ?? "")));
       case "POST agents/*/messages":
         this.board.say(agent().name, String(body.text));
         return json({ ok: true });
@@ -651,7 +1517,9 @@ export class Hub implements DurableObject {
       case "GET agents/*/steps":
         return json(this.board.conversation(agent().name, Number(url.searchParams.get("from") ?? 0)));
       case "GET posts":
-        return json(this.board.feed(channelOf(url.searchParams.get("channel") ?? "") ?? "", Number(url.searchParams.get("since") ?? 0)));
+        return json(this.board.feed(channelOf(url.searchParams.get("channel") ?? "") ?? "", Number(url.searchParams.get("since") ?? 0), Number(url.searchParams.get("limit") ?? 0), Number(url.searchParams.get("before") ?? 0), url.searchParams.get("user") === "1"));
+      case "GET channels":
+        return json(this.board.channels(Math.min(24 * 30, Math.max(1, Number(url.searchParams.get("hours") ?? 24))), url.searchParams.get("user") === "1"));
     }
     return json({ error: "not found" }, 404);
   }
@@ -667,6 +1535,15 @@ function settingLine(row: any, whole: boolean): string {
 
 /** A value as the model sent it: a string such as "true", "1.16" or ["Work"] is read as JSON, except for text settings. */
 function settingValue(key: string, value: unknown): unknown {
-  if (typeof value !== "string" || key === "instructions" || key.startsWith("rule:")) return value;
+  if (typeof value !== "string" || key === "instructions" || key.startsWith("instructions:") || key.startsWith("rule:")) return value;
   try { return JSON.parse(value); } catch { return value; }
+}
+
+/** The answer with the machine that gave it in `X-Agentix-Machine`: the app opens a conversation's localhost and
+ *  `file://` links on that machine. */
+function withMachine(response: Response, machine: string): Response {
+  if (response.status === 101 || (response as any).webSocket) return response;
+  const headers = new Headers(response.headers);
+  headers.set("X-Agentix-Machine", machine);
+  return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
 }

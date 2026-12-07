@@ -6,8 +6,9 @@ are used.
 - Check: a real call of one side-effect-free tool over MCP (initialize, tools/list, tools/call) whose
   result is inspected, every 30 minutes (paid tools less often). A server that answers but returns an
   error, nothing, or stale data fails the check.
-- Calls: every MCP tool call agents made, read from the conversation files (step 132,
-  call_mcp_tool), with its latency, outcome, the returned text and an estimate of its tokens.
+- Calls: every MCP tool call agents made, read from the conversation files (agy: step 132,
+  call_mcp_tool; Claude Code: mcp__<server>__<tool> tool_use and its tool_result in the transcripts under
+  ~/.claude/projects), with its latency, outcome, the returned text and an estimate of its tokens.
 
 Everything lives in STATE/plugins.db. Standard library only, Python 3.9.
 """
@@ -26,6 +27,7 @@ import urllib.request
 HOME = os.path.expanduser("~")
 PLUGINS_DIR = os.path.join(HOME, ".gemini", "config", "plugins")
 HOOKS_FILE = os.path.join(HOME, ".gemini", "config", "hooks.json")
+CLAUDE_PROJECTS = os.path.join(HOME, ".claude", "projects")
 CHECK_EVERY = 30 * 60
 SCAN_EVERY = 60
 SCAN_DAYS = 30
@@ -54,8 +56,8 @@ def _matches(pattern, problem):
     return lambda text: None if re.search(pattern, text) else problem
 
 
-# plugin name -> (tool, arguments, extra check or None, seconds between checks): a side-effect-free tool to call
-# as a plugin's check, and what its result must show. A plugin without an entry is checked by listing its tools.
+# plugin name -> (tool, arguments, extra check or None, seconds between checks)
+# Add your own MCP health-check canaries here if desired.
 CANARIES = {}
 
 ERROR_TEXT = re.compile(r"\A\s*(error|exception|traceback|failed|internal server error)\b", re.I)
@@ -94,6 +96,16 @@ def mcp_of(name):
         if isinstance(conf, dict) and conf.get("url"):
             return server, conf["url"]
     return None, None
+
+
+def mcp_headers_of(name):
+    """Extra HTTP headers configured for a plugin's MCP server, or {}."""
+    servers = (_read_json(os.path.join(PLUGINS_DIR, name, "mcp_config.json"), {}) or {}).get("mcpServers") or {}
+    for conf in servers.values():
+        if isinstance(conf, dict) and conf.get("url"):
+            hdrs = conf.get("headers")
+            return dict(hdrs) if isinstance(hdrs, dict) else {}
+    return {}
 
 
 def inventory(enabled=None):
@@ -146,12 +158,13 @@ class McpError(Exception):
 class Mcp:
     """A minimal streamable-HTTP MCP client: JSON or SSE answers, keeps Mcp-Session-Id."""
 
-    def __init__(self, url, timeout=45):
+    def __init__(self, url, timeout=45, headers=None):
         self.url, self.timeout, self.session, self.seq = url, timeout, None, 0
+        self.headers = dict(headers) if isinstance(headers, dict) else {}
 
     def _post(self, payload):
         headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream",
-                   "User-Agent": UA, "MCP-Protocol-Version": "2025-06-18"}
+                   "User-Agent": UA, "MCP-Protocol-Version": "2025-06-18", **self.headers}
         if self.session:
             headers["Mcp-Session-Id"] = self.session
         req = urllib.request.Request(self.url, json.dumps(payload).encode(), headers, method="POST")
@@ -217,15 +230,17 @@ def probe(name):
     server, url = mcp_of(name)
     if not url:
         return None
+    headers = mcp_headers_of(name)
     t0 = time.time()
-    out = {"ts": t0, "tool": canary[0] if canary else "tools/list", "ok": False, "error": "", "text": "", "tools": None}
+    canary_tool = canary[0] if canary and canary[0] else None
+    out = {"ts": t0, "tool": canary_tool or "tools/list", "ok": False, "error": "", "text": "", "tools": None}
     try:
-        c = Mcp(url)
+        c = Mcp(url, headers=headers)
         c.open()
         listed = c.call("tools/list")
         out["tools"] = [{"name": t.get("name"), "description": (t.get("description") or "").strip()}
                         for t in listed.get("tools") or []]
-        if canary:
+        if canary_tool:
             tool, args, check, _ = canary
             if tool not in [t["name"] for t in out["tools"]]:
                 raise McpError("%s is not offered" % tool)
@@ -272,11 +287,39 @@ def _pct(values, p):
     return round(s[min(len(s) - 1, int(round(p * (len(s) - 1))))], 2)
 
 
+def plugin_of_server(server, by_server):
+    """The plugin a Claude Code MCP server name belongs to: `plugin_example-infra_infra` (installed plugin),
+    `claude_ai_infra` or `claude_ai_infra_2` (claude.ai connector), `agentix` (a server of its own); by_server maps
+    a plugin's server name, lowercased, to the plugin. None when it is no plugin's (Google Calendar, Notion...)."""
+    m = re.match(r"plugin_(.+?)_[^_]+$", server)
+    if m:
+        return m.group(1)
+    name = re.sub(r"_\d+$", "", re.sub(r"^claude_ai_", "", server)).lower()
+    return by_server.get(name)
+
+
+def _result_text(content):
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(str(b.get("text") or "") for b in content if isinstance(b, dict) and b.get("type") == "text")
+    return ""
+
+
+def _when(stamp):
+    try:
+        return datetime.datetime.fromisoformat(str(stamp).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
 class PluginStats:
-    def __init__(self, path, conv_dirs, with_db, msg, enabled=None):
+    def __init__(self, path, conv_dirs, with_db, msg, enabled=None, claude_dir=CLAUDE_PROJECTS):
         """conv_dirs: agy data dirs whose conversations/*.db are scanned; with_db/msg: the runner's
-        read-only db helper and protobuf reader; enabled: () -> {plugin: bool}."""
+        read-only db helper and protobuf reader; enabled: () -> {plugin: bool}; claude_dir: Claude Code's
+        projects folder, whose transcripts (and their subagents') are scanned too."""
         self.path, self.conv_dirs, self.with_db, self.Msg = path, conv_dirs, with_db, msg
+        self.claude_dir = claude_dir
         self.enabled = enabled or (lambda: {})
         self.lock = threading.Lock()
         self.checking = set()
@@ -367,6 +410,90 @@ class PluginStats:
                     db.executemany("INSERT OR REPLACE INTO calls VALUES (?,?,?,?,?,?,?,?,?,?,?)", out)
                     db.execute("INSERT OR REPLACE INTO scanned VALUES (?,?,?)", (path, mtime, next_idx))
 
+    def scan_claude(self):
+        """Read new MCP tool calls from Claude Code transcripts changed in the last SCAN_DAYS days. A call is stored
+        once its result is in; `scanned.next_idx` is the byte offset to read on from, never past a call still open.
+        Before 2026-12-03 only agy conversations were counted, so the Tools page missed every Claude Code agent."""
+        if not self.claude_dir or not os.path.isdir(self.claude_dir):
+            return
+        by_server = {}
+        for p in inventory():
+            if p["server"]:
+                by_server.setdefault(str(p["server"]).lower(), p["name"])
+        cutoff = time.time() - SCAN_DAYS * 86400
+        with self._db() as db:
+            seen = {r["path"]: (r["mtime"], r["next_idx"]) for r in db.execute("SELECT * FROM scanned")}
+        paths = glob.glob(os.path.join(self.claude_dir, "*", "*.jsonl"))
+        paths += glob.glob(os.path.join(self.claude_dir, "*", "*", "subagents", "*.jsonl"))
+        for path in paths:
+            try:
+                mtime = os.path.getmtime(path)
+            except OSError:
+                continue
+            if mtime < cutoff or seen.get(path, (None,))[0] == mtime:
+                continue
+            start = seen.get(path, (0, 0))[1]
+            conv = os.path.splitext(os.path.basename(path))[0]
+            open_calls, out = {}, []
+            offset = start
+            try:
+                with open(path, "rb") as f:
+                    f.seek(start)
+                    for raw in f:
+                        at = offset
+                        if not raw.endswith(b"\n"):
+                            break
+                        offset += len(raw)
+                        if b'"tool_use' not in raw:
+                            continue
+                        try:
+                            m = json.loads(raw)
+                        except ValueError:
+                            continue
+                        content = (m.get("message") or {}).get("content") if isinstance(m, dict) else None
+                        if not isinstance(content, list):
+                            continue
+                        for i, b in enumerate(content):
+                            if not isinstance(b, dict):
+                                continue
+                            if b.get("type") == "tool_use" and str(b.get("name") or "").startswith("mcp__"):
+                                parts = b["name"].split("__", 2)
+                                plugin = plugin_of_server(parts[1], by_server) if len(parts) == 3 else None
+                                if plugin:
+                                    open_calls[b.get("id")] = (at * 16 + min(i, 15), at, _when(m.get("timestamp")),
+                                                               plugin, parts[2], b.get("input"))
+                            elif b.get("type") == "tool_result" and b.get("tool_use_id") in open_calls:
+                                idx, _, t0, plugin, tool, args = open_calls.pop(b["tool_use_id"])
+                                t1 = _when(m.get("timestamp"))
+                                text = _result_text(b.get("content"))
+                                size_text = text
+                                # Claude Code keeps a result too large for the context in a file and says so; the call
+                                # itself worked.
+                                big = re.match(r"Error: result \([\d,]+ characters\) exceeds maximum allowed tokens", text)
+                                saved = re.search(r"saved to:? (/\S+?)\.?(?:\s|$)", text)
+                                if saved:
+                                    try:
+                                        with open(saved.group(1), encoding="utf-8", errors="replace") as g:
+                                            size_text = g.read(4 * 1024 * 1024)
+                                    except OSError:
+                                        pass
+                                error = text[:300] if b.get("is_error") else ""
+                                ok = not error and (bool(big) or not ERROR_TEXT.match(text))
+                                if not ok and not error:
+                                    error = text[:300] or "failed"
+                                out.append((conv, idx, t0 or t1 or mtime, plugin, tool,
+                                            round(t1 - t0, 2) if t0 and t1 and t1 >= t0 else None, int(ok),
+                                            tokens_of(size_text),
+                                            json.dumps(args, ensure_ascii=False)[:ARGS_MAX] if args else "",
+                                            text[:PREVIEW_MAX], error[:500]))
+            except OSError:
+                continue
+            # A call still waiting for its result is read again next time, from its own line.
+            next_idx = min([c[1] for c in open_calls.values()] + [offset])
+            with self._db() as db:
+                db.executemany("INSERT OR REPLACE INTO calls VALUES (?,?,?,?,?,?,?,?,?,?,?)", out)
+                db.execute("INSERT OR REPLACE INTO scanned VALUES (?,?,?)", (path, mtime, next_idx))
+
     # -- checks --
 
     def check(self, name):
@@ -412,6 +539,7 @@ class PluginStats:
         while True:
             try:
                 self.scan()
+                self.scan_claude()
                 for name in self.due():
                     self.check(name)
                 if time.time() - last_prune > 86400:
@@ -429,7 +557,9 @@ class PluginStats:
 
     # -- what the app reads --
 
-    def overview(self):
+    def overview(self, only=None):
+        """Every installed plugin with its last check, the day's check strip and 7-day call counts; `only` limits
+        it to one plugin. One database connection for all of it."""
         since = time.time() - 7 * 86400
         day = time.time() - 86400
         with self._db() as db:
@@ -439,13 +569,24 @@ class PluginStats:
             strips = {}
             for r in db.execute("SELECT plugin, ts, ok FROM checks WHERE ts >= ? ORDER BY ts", (day,)):
                 strips.setdefault(r["plugin"], []).append(bool(r["ok"]))
+            last = {r["plugin"]: self._check_json(r) for r in db.execute(
+                "SELECT c.* FROM checks c JOIN (SELECT plugin, MAX(ts) ts FROM checks GROUP BY plugin) m "
+                "ON c.plugin = m.plugin AND c.ts = m.ts")}
         out = []
         for p in inventory(self.enabled()):
+            if only and p["name"] != only:
+                continue
             u = usage.get(p["name"])
-            p.update(check=self.last_check(p["name"]) if p["server"] else None, recent=strips.get(p["name"], []),
+            p.update(check=last.get(p["name"]) if p["server"] else None, recent=strips.get(p["name"], []),
                      calls=u["n"] if u else 0, fails=u["fails"] if u else 0, tools_count=counts.get(p["name"], 0))
             out.append(p)
         return out
+
+    def row(self, name):
+        got = self.overview(only=name)
+        if not got:
+            raise KeyError(name)
+        return got[0]
 
     def detail(self, name, days=7):
         p = next((x for x in inventory(self.enabled()) if x["name"] == name), None)

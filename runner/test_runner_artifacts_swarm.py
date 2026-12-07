@@ -112,6 +112,102 @@ class SwarmdBrainAndArtifactsTest(_SwarmdHTTPTestBase):
         self.assertEqual(self.request("GET", f"/v1/sessions/{sid}/brain/huge.md")[0], 413)
         self.assertEqual(self.request("GET", f"/v1/sessions/{sid}/brain/missing.md")[0], 404)
 
+    def test_artifacts_folder_by_board_id_merges_with_brain(self):
+        sid = "conv-own-art"
+        self._create_cli_session(sid, [(0, 14, 3, _make_user_step(text="hello"))])
+        brain = os.path.join(self.cli_dir, "brain", sid)
+        os.makedirs(brain, exist_ok=True)
+        with open(os.path.join(brain, "plan.md"), "w", encoding="utf-8") as f:
+            f.write("# brain plan")
+        with open(os.path.join(brain, "both.md"), "w", encoding="utf-8") as f:
+            f.write("brain copy")
+        runner.STORE.board_names["file-home"] = sid
+        own = os.path.join(self.artifacts_dir, "file-home")
+        os.makedirs(os.path.join(own, "shots"), exist_ok=True)
+        os.makedirs(os.path.join(own, ".cache"), exist_ok=True)
+        with open(os.path.join(own, "both.md"), "w", encoding="utf-8") as f:
+            f.write("own copy")
+        with open(os.path.join(own, "shots", "a.png"), "wb") as f:
+            f.write(_make_png())
+        with open(os.path.join(own, ".cache", "b.png"), "wb") as f:
+            f.write(_make_png())
+        with open(os.path.join(own, "notes.py"), "w", encoding="utf-8") as f:
+            f.write("x = 1")
+
+        code, _, body = self.request("GET", f"/v1/sessions/{sid}/artifacts")
+        self.assertEqual(code, 200)
+        rels = sorted(a["relPath"] for a in json.loads(body)["artifacts"])
+        self.assertEqual(rels, ["both.md", "plan.md", "shots/a.png"])
+        code, _, body = self.request("GET", f"/v1/sessions/{sid}/brain/both.md")
+        self.assertEqual((code, body), (200, b"own copy"))
+        code, _, _ = self.request("GET", f"/v1/sessions/{sid}/brain/shots/a.png")
+        self.assertEqual(code, 200)
+        code, _, _ = self.request("GET", f"/v1/sessions/{sid}/brain/.cache/b.png")
+        self.assertEqual(code, 403)
+
+        # A conversation with no board id and no brain folder: its folder is named for the conversation.
+        other = "conv-no-name"
+        os.makedirs(os.path.join(self.artifacts_dir, other))
+        with open(os.path.join(self.artifacts_dir, other, "r.html"), "w", encoding="utf-8") as f:
+            f.write("<p>hi</p>")
+        code, _, body = self.request("GET", f"/v1/sessions/{other}/artifacts")
+        self.assertEqual([a["relPath"] for a in json.loads(body)["artifacts"]], ["r.html"])
+
+    def test_artifacts_dir_priority_16mb_limit_sync_trigger_and_legacy_durable_path_fallback(self):
+        self.assertEqual(runner.BRAIN_MAX_BYTES, 16 * 1024 * 1024)
+        sid = "conv-art-dir-1"
+        self._create_cli_session(sid, [(0, 14, 3, _make_user_step(text="hello"))])
+        runner.STORE.board_names["ws-art"] = sid
+
+        # 1) artifacts_dir_for always resolves to ~/artifacts/<key>
+        art_dir = os.path.join(self.artifacts_dir, "ws-art")
+        self.assertEqual(runner.STORE.artifacts_dir_for(sid), art_dir)
+        os.makedirs(art_dir, exist_ok=True)
+        with open(os.path.join(art_dir, "new.md"), "w", encoding="utf-8") as f:
+            f.write("# Artifact\n")
+        with open(os.path.join(art_dir, "data.csv"), "w", encoding="utf-8") as f:
+            f.write("a,b\n1,2\n")
+        with open(os.path.join(art_dir, "notes.txt"), "w", encoding="utf-8") as f:
+            f.write("plain text\n")
+        self.assertEqual(runner.STORE.artifacts_dir_for(sid), art_dir)
+        code, _, body = self.request("GET", f"/v1/sessions/{sid}/artifacts")
+        self.assertEqual(code, 200)
+        self.assertEqual(sorted(a["relPath"] for a in json.loads(body)["artifacts"]), ["data.csv", "new.md", "notes.txt"])
+        code_txt, _, raw_txt = self.request("GET", f"/v1/sessions/{sid}/artifacts/notes.txt")
+        self.assertEqual(code_txt, 200)
+        self.assertEqual(json.loads(raw_txt)["content"], "plain text\n")
+
+        # 2) emit_artifacts(quiet=False) triggers r2state.sync_artifacts with the board key
+        synced = []
+        orig_sync = runner.r2state.sync_artifacts
+        runner.r2state.sync_artifacts = lambda scope=None: synced.append(scope)
+        try:
+            runner.STORE.emit_artifacts(quiet=False)
+            self.assertEqual(synced, ["ws-art"])
+        finally:
+            runner.r2state.sync_artifacts = orig_sync
+
+        # 3) Missing artifacts dir still resolves to ~/artifacts/<key>
+        sid2 = "conv-art-dir-2"
+        self._create_cli_session(sid2, [(0, 14, 3, _make_user_step(text="hi"))])
+        runner.STORE.board_names["sym-agent"] = sid2
+        self.assertEqual(runner.STORE.artifacts_dir_for(sid2), os.path.join(self.artifacts_dir, "sym-agent"))
+
+        # 4) Legacy ~/durable/... path maps transparently to ~/artifacts/... when missing on disk
+        self.assertEqual(
+            runner._legacy_durable_to_artifacts("/home/alice/durable/demo/index.html"),
+            "/home/alice/artifacts/demo/index.html",
+        )
+        self.assertEqual(
+            runner._legacy_durable_to_artifacts("/Users/alice/durable/demo/index.html"),
+            "/Users/alice/artifacts/demo/index.html",
+        )
+        self.assertEqual(
+            runner._legacy_durable_to_artifacts("/home/alice/durable"),
+            "/home/alice/artifacts",
+        )
+        self.assertIsNone(runner._legacy_durable_to_artifacts("/home/alice/workspace/durable/a.md"))
+
     def test_artifact_scan_slim_tool_keys_detail_feedback_and_mtime_reset(self):
         sid = "conv-art-1"
         brain = os.path.join(self.cli_dir, "brain", sid)
@@ -245,7 +341,7 @@ class SwarmdBrainAndArtifactsTest(_SwarmdHTTPTestBase):
             self.assertTrue(res_p["artifact"]["approved"])
             self.assertIsNotNone(res_p["artifact"]["approvedAt"])
             self.assertEqual(sent_prompts[-1][1], "Proceed")
-            evs = runner.EVENTS.since(seq0, 0.05, version=2)
+            evs = runner.EVENTS.since(seq0, 0.05)
             self.assertTrue(any(e["type"] == "artifacts" and e["session"] == sid for e in evs))
 
             # 7) File mtime update automatically clears approved
@@ -336,17 +432,14 @@ class SwarmProtocolExtensionsTest(_SwarmdHTTPTestBase):
         swarm_frame = os.path.join(swarm_dir, "snap.png")
         with open(swarm_frame, "wb") as f:
             f.write(_make_png((200, 50, 50)))
+        with open(os.path.join(swarm_dir, "secret.json"), "w") as f:
+            f.write("{}")
 
-        with open(os.path.join(swarm_dir, "members.json"), "w") as f:
-            json.dump({
-                "title": "UI Overhaul",
-                "members": {
-                    "coordinator": {"conversation_id": coord, "role": "coordinator", "phase": "RUNNING"},
-                    "ui-eng": {"conversation_id": worker_a, "role": "worker", "phase": "RUNNING"},
-                    "api-eng": {"conversation_id": worker_b, "role": "worker", "phase": "RUNNING"},
-                    "monitor": {"conversation_id": mon, "role": "monitor", "phase": "RUNNING"},
-                },
-            }, f)
+        group_members = [
+            {"name": "ui-eng", "session": worker_a, "role": "worker"},
+            {"name": "api-eng", "session": worker_b, "role": "worker"},
+            {"name": "monitor", "session": mon, "role": "monitor"},
+        ]
 
         board_lines = [
             # Coordinator quotes Screenshot format -> MUST be excluded from frames!
@@ -378,16 +471,15 @@ class SwarmProtocolExtensionsTest(_SwarmdHTTPTestBase):
             "time": "2026-11-24 10:35:00",
         })
 
-        with open(os.path.join(swarm_dir, "board.jsonl"), "w") as f:
-            for row in board_lines:
-                f.write(json.dumps(row) + "\n")
-
-        # 1) Without plan.json or view.json -> degrades cleanly (plan=None)
-        runner.STORE.scan()
+        # 1) Channels, frames, attention
+        self.assertEqual(
+            self.request("POST", "/v1/board", body={"session": coord, "title": "UI Overhaul", "members": group_members, "posts": board_lines})[0],
+            200,
+        )
         code, _, raw = self.request("GET", f"/v1/swarms/{coord}")
         self.assertEqual(code, 200)
         sw = json.loads(raw)["swarm"]
-        self.assertIsNone(sw["plan"])
+        self.assertNotIn("plan", sw)
         self.assertEqual([c["name"] for c in sw["channels"]], ["main", "design"])
         self.assertEqual(sw["channels"][1]["topic"], "Visual reviews")
         self.assertEqual(sw["board"][0]["channel"], "main")
@@ -414,63 +506,34 @@ class SwarmProtocolExtensionsTest(_SwarmdHTTPTestBase):
         self.assertEqual(sc, 200)
         self.assertTrue(sb.startswith(b"\x89PNG\r\n\x1a\n"))
         # Unregistered file in .system_generated/swarm/ is still 403
-        self.assertEqual(self.request("GET", f"/v1/sessions/{coord}/brain/.system_generated/swarm/members.json")[0], 403)
+        self.assertEqual(self.request("GET", f"/v1/sessions/{coord}/brain/.system_generated/swarm/secret.json")[0], 403)
 
         # Attention includes both monitor [stall] and api-eng quota alert
         att_kinds = {(a["kind"], a["agent"]) for a in sw["attention"]}
         self.assertIn(("stall", "monitor"), att_kinds)
         self.assertIn(("quota", "api-eng"), att_kinds)
 
-        # 2) Fallback to view.json when plan.json is absent
-        with open(os.path.join(swarm_dir, "view.json"), "w") as f:
-            json.dump({
-                "goal": {"title": "View Goal", "line": "From view.json"},
-                "workstreams": [{"id": "w1", "title": "Build panels", "owners": ["ui-eng"]}],
-                "threads": [{"id": "th-1", "title": "UI Thread", "goal": "Ship panels", "workstreams": ["w1"], "state": "active"}],
-                "reel": {"frames": [{"path": shot_paths[2], "seq": 5, "agent": "ui-eng", "caption": "From view reel"}]},
-            }, f)
-        runner.STORE.scan()
-        sw_v = json.loads(self.request("GET", f"/v1/swarms/{coord}")[2])["swarm"]
-        self.assertEqual(sw_v["plan"]["source"], "view")
-        self.assertEqual(sw_v["plan"]["goal"]["title"], "View Goal")
-        self.assertEqual(sw_v["plan"]["tasks"]["ui-eng"], "Build panels")
-        self.assertEqual(sw_v["plan"]["threads"][0]["tasks"], ["ui-eng"])
-        self.assertEqual(len(sw_v["frames"]), 1)
-        self.assertEqual(sw_v["frames"][0]["caption"], "From view reel")
-
-        # 3) plan.json takes priority over view.json (and preserves thread.state)
-        with open(os.path.join(swarm_dir, "plan.json"), "w") as f:
-            json.dump({
-                "goal": {"title": "Ship Artifacts UI", "line": "Backend, Web and SwiftUI"},
-                "tasks": {"ui-eng": "Render panels", "api-eng": "Expose endpoints"},
-                "threads": [
-                    {"id": "t-main", "title": "Core delivery", "goal": "End to end", "tasks": ["ui-eng", "api-eng"], "state": "done"},
-                ],
-            }, f)
+        # 2) Newer team post supersedes @monitor [stall], and archive control marks channel archived
         with runner.STORE.lock:
             runner.STORE.emit_swarms(quiet=True)
         seq_meta = runner.EVENTS.seq
-        runner.STORE.scan()
-        with runner.STORE.lock:
-            runner.STORE.emit_swarms(quiet=False)
-        evs = runner.EVENTS.since(seq_meta, 0.05, version=2)
-        self.assertTrue(any(e["type"] == "swarm_meta" and e["plan"]["source"] == "plan" for e in evs))
-        sw_p = json.loads(self.request("GET", f"/v1/swarms/{coord}")[2])["swarm"]
-        self.assertEqual(sw_p["plan"]["source"], "plan")
-        self.assertEqual(sw_p["plan"]["goal"]["title"], "Ship Artifacts UI")
-        self.assertEqual(sw_p["plan"]["threads"][0]["tasks"], ["ui-eng", "api-eng"])
-        self.assertEqual(sw_p["plan"]["threads"][0]["state"], "done")
-
-        # 4) Newer team post supersedes @monitor [stall], and archive control marks channel archived
-        with open(os.path.join(swarm_dir, "board.jsonl"), "a") as f:
-            f.write(json.dumps({
+        board_lines.extend([
+            {
                 "seq": seq + 1, "agent": "coordinator", "channel": "design",
                 "text": "Archived #design", "control": {"op": "archive", "channel": "design"},
-            }) + "\n")
-            f.write(json.dumps({
+            },
+            {
                 "seq": seq + 2, "agent": "coordinator", "text": "[done] Shipped everything",
-            }) + "\n")
-        runner.STORE.scan()
+            },
+        ])
+        self.assertEqual(
+            self.request("POST", "/v1/board", body={"session": coord, "title": "UI Overhaul", "members": group_members, "posts": board_lines})[0],
+            200,
+        )
+        with runner.STORE.lock:
+            runner.STORE.emit_swarms(quiet=False)
+        evs = runner.EVENTS.since(seq_meta, 0.05)
+        self.assertTrue(any(e["type"] == "swarm_meta" for e in evs))
         sw_done = json.loads(self.request("GET", f"/v1/swarms/{coord}")[2])["swarm"]
         ch_design = next(c for c in sw_done["channels"] if c["name"] == "design")
         self.assertTrue(ch_design["archived"])
@@ -489,18 +552,17 @@ class SwarmdSubprocessE2ETest(unittest.TestCase):
         _write_db(os.path.join(cli_dir, "conversations", f"{coord}.db"), [(0, 14, 3, _make_user_step(text="Run e2e"))])
         _write_db(os.path.join(cli_dir, "conversations", f"{worker}.db"), [(0, 14, 3, _make_user_step(text="Worker e2e"))])
 
-        swarm_dir = os.path.join(cli_dir, "brain", coord, ".system_generated", "swarm")
-        os.makedirs(swarm_dir, exist_ok=True)
-        with open(os.path.join(swarm_dir, "members.json"), "w") as f:
-            json.dump({
-                "title": "E2E Swarm",
-                "members": {
-                    "coordinator": {"conversation_id": coord, "role": "coordinator", "phase": "RUNNING"},
-                    "ui-eng": {"conversation_id": worker, "role": "worker", "phase": "RUNNING"},
-                },
-            }, f)
-        with open(os.path.join(swarm_dir, "board.jsonl"), "w") as f:
-            f.write(json.dumps({"seq": 1, "agent": "coordinator", "text": "Start"}) + "\n")
+        os.makedirs(os.path.join(cli_dir, "brain", coord), exist_ok=True)
+        base_group = {
+            "session": coord,
+            "title": "E2E Swarm",
+            "members": [{"name": "ui-eng", "session": worker}],
+            "posts": [{"seq": 1, "agent": "coordinator", "text": "Start"}],
+        }
+        state_dir = os.path.join(fake_home, ".local", "share", "agentix")
+        os.makedirs(state_dir, exist_ok=True)
+        with open(os.path.join(state_dir, "groups.json"), "w", encoding="utf-8") as f:
+            json.dump({coord: base_group}, f)
 
         port = _free_port()
         env = dict(os.environ, HOME=fake_home, RUNNER_PORT=str(port), RUNNER_NO_AGY="1")
@@ -518,6 +580,15 @@ class SwarmdSubprocessE2ETest(unittest.TestCase):
             if proc.stdout:
                 proc.stdout.close()
         self.addCleanup(_cleanup_proc)
+
+        def post_board(payload):
+            c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            raw = json.dumps(payload).encode("utf-8")
+            c.request("POST", "/v1/board", body=raw, headers={"Content-Type": "application/json", "Content-Length": str(len(raw))})
+            r = c.getresponse()
+            r.read()
+            c.close()
+            self.assertEqual(r.status, 200)
 
         # Wait for /v1/health
         boot = None
@@ -538,14 +609,14 @@ class SwarmdSubprocessE2ETest(unittest.TestCase):
                 time.sleep(0.1)
         self.assertIsNotNone(boot, "isolated runner failed to start")
 
-        # Open SSE v2 stream in background thread
+        # Open SSE stream in background thread
         received = []
         sse_ready = threading.Event()
         stop_sse = threading.Event()
 
         def read_sse():
             c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
-            c.request("GET", f"/v1/events?v=2&since={seq}&boot={boot}")
+            c.request("GET", f"/v1/events?since={seq}&boot={boot}")
             r = c.getresponse()
             sse_ready.set()
             try:
@@ -565,20 +636,15 @@ class SwarmdSubprocessE2ETest(unittest.TestCase):
         t.start()
         self.assertTrue(sse_ready.wait(3.0))
 
-        # Now write plan.json, screenshot in worker brain, board post, and artifact in coord brain
+        # Now write screenshot in worker brain, push updated board, and write artifact in coord brain
         worker_brain = os.path.join(cli_dir, "brain", worker)
         os.makedirs(worker_brain, exist_ok=True)
         shot = os.path.join(worker_brain, "frame1.jpg")
         with open(shot, "wb") as f:
             f.write(_make_jpeg_bytes())
-        with open(os.path.join(swarm_dir, "plan.json"), "w") as f:
-            json.dump({
-                "goal": {"title": "E2E Live Goal", "line": "Verify SSE v2 live push"},
-                "tasks": {"ui-eng": "Post screenshot"},
-                "threads": [{"id": "t1", "title": "E2E", "goal": "Done", "tasks": ["ui-eng"]}],
-            }, f)
-        with open(os.path.join(swarm_dir, "board.jsonl"), "a") as f:
-            f.write(json.dumps({"seq": 2, "agent": "ui-eng", "text": f"Done\nScreenshot: {shot} | Live frame"}) + "\n")
+        post_board(dict(base_group, posts=base_group["posts"] + [
+            {"seq": 2, "agent": "ui-eng", "text": f"Done\nScreenshot: {shot} | Live frame"},
+        ]))
         coord_art = os.path.join(cli_dir, "brain", coord, "summary.md")
         with open(coord_art, "w", encoding="utf-8") as f:
             f.write("# Summary\nAll good.\n")
@@ -596,8 +662,7 @@ class SwarmdSubprocessE2ETest(unittest.TestCase):
         self.assertIn("swarm_meta", types, f"missing swarm_meta in {received}")
         self.assertIn("artifacts", types, f"missing artifacts in {received}")
 
-        meta_ev = next(e for e in received if e.get("type") == "swarm_meta" and e.get("plan"))
-        self.assertEqual(meta_ev["plan"]["goal"]["title"], "E2E Live Goal")
+        meta_ev = next(e for e in received if e.get("type") == "swarm_meta" and e.get("frames"))
         self.assertEqual(len(meta_ev["frames"]), 1)
 
         # Fetch the frame over HTTP and verify JPEG + ETag + no gzip

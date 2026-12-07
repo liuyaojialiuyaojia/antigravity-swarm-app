@@ -1,6 +1,7 @@
 import Foundation
 import Observation
 import UIKit
+import Network
 
 /// Everything the app shows, kept current from the runner's event stream.
 @MainActor
@@ -27,6 +28,67 @@ final class AppModel {
 
     func isPinnedWorker(_ id: String, in swarmID: String) -> Bool {
         pinnedWorkers[swarmID]?.contains { $0.id == id } == true
+    }
+
+    func pinnedWorkerCoordinator(for id: String) -> String? {
+        pinnedWorkers.first { $0.value.contains { $0.id == id } }?.key
+    }
+
+    /// Workers waiting on a question, by coordinator id, pinned or not, kept by `AskingWorkers`
+    /// (app-bugs#100). Observed per coordinator, so a chat-list row wakes only for its own.
+    let askingWorkers = Keyed<[PinnedWorker]>()
+    @ObservationIgnored private var askingRoster = AskingWorkers()
+
+    /// The rows the chat list floats under coordinator `coord`: its asking workers that are not pinned
+    /// there. They are not pins: Pin stays in their menu and nothing of them is saved.
+    func floatingWorkers(of coord: String) -> [PinnedWorker] {
+        AskingWorkers.floating(askingWorkers[coord] ?? [], pinned: pinnedWorkers[coord] ?? [])
+    }
+
+    /// The workers of `coord` waiting on a question, pinned or floating: a folded chat shows one in place of its chevron.
+    func askingWorkerIDs(of coord: String) -> Set<String> {
+        Set((askingWorkers[coord] ?? []).map(\.id) + (pinnedWorkers[coord] ?? []).filter { $0.asking == true }.map(\.id))
+    }
+
+    /// Whether a worker of `coord` other than those in `shown` waits on a question: the orange dot on the ⊞
+    /// right-pane button (closed pane, iPhone toolbar, and the open pane while it shows something else).
+    func hasAskingWorker(in coord: String, besides shown: Set<String> = []) -> Bool {
+        (askingWorkers[coord] ?? []).contains { !shown.contains($0.id) }
+            || (swarms[coord]?.members ?? []).contains { m in
+                guard let id = m.conversation, id != coord, !shown.contains(id) else { return false }
+                return agentState(m) == .asking
+            }
+    }
+
+    /// The coordinator of a worker known to have asked (its swarm need not be loaded), and its name.
+    func askingCoordinator(for id: String) -> String? { askingRoster.coordinator(of: id) }
+    func askingName(of id: String) -> String? { askingRoster.owners[id]?.name }
+
+    /// The coordinator a worker belongs to as far as the chat list knows before its swarm loads: its pin, else
+    /// the coordinator it asked under.
+    func listedWorkerCoordinator(for id: String) -> String? {
+        pinnedWorkerCoordinator(for: id) ?? askingCoordinator(for: id)
+    }
+
+    private func refreshAsking(_ coord: String) {
+        let previous = askingWorkers.peek(coord) ?? []
+        let now = askingRoster.of(coord, members: swarms.peek(coord)?.members ?? [], previous: previous) { id, m in
+            self.agentStates.state(id, member: m.map { ($0.state, $0.pose) })
+        }
+        askingWorkers[coord] = now.isEmpty ? nil : now
+    }
+
+    func isWorker(_ id: String) -> Bool {
+        SwarmRouting.isWorker(
+            id,
+            summary: summary(id),
+            memberCoordinator: member(for: id)?.swarm.id,
+            pinnedCoordinator: listedWorkerCoordinator(for: id)
+        )
+    }
+
+    func isTopLevelSession(_ id: String) -> Bool {
+        listed[id] != nil || archived.contains { $0.id == id }
     }
 
     /// Conversations whose archive was requested while they were in a turn: they stay active until
@@ -58,26 +120,27 @@ final class AppModel {
 
     /// The mark each member conversation last showed, kept on the device so a worker draws the same
     /// mark at launch, before its lead's swarm has loaded (the chat list's pinned rows, the `@` menu).
+    /// "agentLooks" since marks follow the agent's id (2026-12-03); older keys held marks of another rule.
     @ObservationIgnored private var savedLooks: [String: [String]] =
-        UserDefaults.standard.dictionary(forKey: "memberLooks") as? [String: [String]]
-        ?? UserDefaults.standard.dictionary(forKey: "pinLooks") as? [String: [String]] ?? [:]
+        UserDefaults.standard.dictionary(forKey: "agentLooks") as? [String: [String]] ?? [:]
 
     /// An agent's mark by its conversation id. Every native view and every page that draws an agent
     /// gets the mark here (or from `looks(of:)` for a whole swarm) and nowhere else, so one agent has
-    /// one mark everywhere: a member's comes from its swarm's layout (`Looks.members`: hand picks,
-    /// the runner's colors, shapes kept unique), a top-level conversation's from its own summary.
-    /// `design-lint.js` fails on a Swift file outside Icons.swift and AppModel.swift that makes a
-    /// mark itself.
+    /// one mark everywhere. What nobody picked by hand is drawn from the agent's board id alone
+    /// (`Looks`), so it holds through restarts, a new engine and another parent; a chat that is no
+    /// agent draws from its conversation id. `design-lint.js` fails on a Swift file outside
+    /// Icons.swift and AppModel.swift that makes a mark itself.
     func look(of id: String) -> Look {
         // A lead listed among its own members (the coordinator row) takes its own mark below:
         // `looks(of:)` asks for the lead's, which would come back here forever.
         if let (sw, m) = member(for: id), sw.id != id { return looks(of: sw)[m.name] ?? Looks.member(m) }
+        if let s = summary(id) { return Looks.session(s, agent: boardIDs[id]) }
         if let saved = savedLooks[id], saved.count == 3 { return Look(shape: saved[0], face: saved[1], hex: saved[2]) }
-        if let s = summary(id) { return Looks.session(s) }
-        return Look(hex: IconPalette.auto[IconPalette.start(id)])
+        if let agent = boardIDs[id] { return Look(shape: Look.firstWorkerShape(agent), face: Look.autoFace(agent), hex: Look.autoColor(agent)) }
+        return Look(hex: Look.autoColor(id))
     }
 
-    /// Whether a worker's mark is remembered from its swarm (`memberLooks`).
+    /// Whether a worker's mark is remembered from its swarm (`agentLooks`).
     func hasSavedLook(_ id: String) -> Bool { savedLooks[id]?.count == 3 }
 
     /// Every member's mark in a swarm, by member name; `coordinator` is the lead's own.
@@ -96,10 +159,16 @@ final class AppModel {
     /// since): `known` false, a gray mark and the id itself.
     func agentRef(_ token: String) -> AgentRef {
         let id = token.hasPrefix("@") ? String(token.dropFirst()) : token
+        if id.lowercased() == "user" {
+            return AgentRef(id: "user", name: "the user", conversation: nil,
+                            look: Look(shape: "cercle", face: "heureux", hex: "#007AFF"), known: true)
+        }
         var conv: String?
         var board = id
         if let name = boardIDs[id] { conv = id; board = name }
         else if let c = boardIDs.first(where: { $0.value == id })?.key { conv = c }
+        // A conversation the agent left behind: it is that agent, and `conv` below is the one it has now.
+        else if let name = boardRetired[id] { board = name }
         else if let a = boardLabels.first(where: { $0.value.label == id }) { board = a.key; conv = a.value.session }
         if conv == nil, let s = boardLabels[board]?.session { conv = s }
         let label = conv.flatMap { member(for: $0)?.member.label } ?? boardLabels[board]?.label
@@ -112,7 +181,13 @@ final class AppModel {
     }
 
     /// An @id, bare or alone in backticks (agents write `@id`); the backticks go with it.
-    private static let agentIDPattern = try! NSRegularExpression(pattern: #"(?<![\w@./&#-])(`?)@([A-Za-z][\w-]*[A-Za-z0-9])\1"#)
+    /// The same shape as the page's (`app.js` AGENT_ID_RE, `markdown.js`): the id is an agent's, which swarmd
+    /// builds from letters, digits and hyphens, and may start with a digit or be one character (`@c`). The
+    /// characters that make an @id something else are spelled out in ASCII, not `\w`: ICU counts a Chinese
+    /// character as a word character, which left every mention written straight after Chinese unresolved
+    /// (回帖@parser).
+    private static let agentIDPattern = try! NSRegularExpression(
+        pattern: #"(?<![A-Za-z0-9_@./&#-])(`?)@([A-Za-z0-9](?:[A-Za-z0-9_-]*[A-Za-z0-9])?)\1"#)
 
     /// `text` split around the @ids of agents the app knows (`all`: every @id, as where the text is
     /// known to name agents, a board tool's target).
@@ -143,6 +218,11 @@ final class AppModel {
         if boardLabels != rows { boardLabels = rows }
     }
 
+    /// The conversations agents have left behind, by retired conversation id (`Mentions`).
+    func setBoardRetired(_ rows: [String: String]) {
+        if boardRetired != rows { boardRetired = rows }
+    }
+
     private func rememberLooks(_ coord: String) {
         guard let sw = swarms.peek(coord), !sw.members.isEmpty else { return }
         let looks = looks(of: sw)
@@ -152,7 +232,7 @@ final class AppModel {
             let saved = [look.shape, look.face, look.hex]
             if savedLooks[conv] != saved { savedLooks[conv] = saved; changed = true }
         }
-        if changed { UserDefaults.standard.set(savedLooks, forKey: "memberLooks") }
+        if changed { UserDefaults.standard.set(savedLooks, forKey: "agentLooks") }
     }
 
     /// Single source of truth shared by `ThreadsView` unread blue dots and the app icon badge.
@@ -276,6 +356,9 @@ final class AppModel {
     var boardIDs: [String: String] = [:]
     /// Every board agent's display name and conversation by board id (`Mentions`), for `agentRef`.
     var boardLabels: [String: BoardLabel] = [:]
+    /// The board id of each conversation an agent left behind (a move to another engine or machine), by that
+    /// retired conversation's id: what an older `conversation://<id>` in a message still points at.
+    var boardRetired: [String: String] = [:]
     /// Every loaded chat, by id. A view observes the chats it reads, not the others (`Keyed`).
     let details = Keyed<SessionDetail>()
     /// Incremented whenever `load(id, force: true)` replaces an already-loaded session detail so
@@ -298,8 +381,19 @@ final class AppModel {
         for gone in (membersIndexed[coord] ?? []).subtracting(now) where swarmOfMember.peek(gone) == coord {
             swarmOfMember[gone] = nil
         }
+        // Drop any synthetic subagent-only swarm previously stored under a member's own id
+        // before re-indexing, so its subagents point to this owning swarm.
+        for id in now where id != coord && swarms.peek(id) != nil {
+            swarms[id] = nil
+        }
         for id in now { swarmOfMember[id] = coord }
         membersIndexed[coord] = now
+        refreshAsking(coord)
+        // Drop any member that slipped into the top-level sidebar list before its swarm arrived.
+        let members = now.subtracting([coord])
+        if !members.isEmpty, sessions.contains(where: { members.contains($0.id) }) {
+            sessions.removeAll { members.contains($0.id) }
+        }
         rememberLooks(coord)
     }
     /// What every conversation's own runner last said it is doing: the single source of each agent's
@@ -310,11 +404,36 @@ final class AppModel {
     @ObservationIgnored private var agentStates = AgentStates()
     private var agentStatesVersion = 0
     private func report(_ s: SessionSummary, seq: Int?) {
-        if agentStates.report(s, seq: seq) { agentStatesVersion += 1 }
+        var changed = agentStates.report(s, seq: seq)
+        // A coordinator's row names its asking workers before they report anything themselves.
+        for w in s.askingWorkers ?? [] where w.id != s.id {
+            if agentStates.asking(w.id, true, seq: seq) { changed = true }
+        }
+        if changed { agentStatesVersion += 1 }
+        var coords = askingRoster.learn(s)
+        if changed, let coord = askingRoster.coordinator(of: s.id) ?? swarmOfMember.peek(s.id) { coords.insert(coord) }
+        for coord in coords { refreshAsking(coord) }
+    }
+
+    /// The list is every machine's snapshot at `seq`: a worker it no longer names under a coordinator that
+    /// sent `asking_workers` was answered meanwhile (while the stream was down).
+    private func settleAsking(_ list: [SessionSummary], seq: Int) {
+        var changed = false
+        var coords: Set<String> = []
+        for row in list {
+            guard let named = row.askingWorkers.map({ Set($0.map(\.id)) }) else { continue }
+            for (id, owner) in askingRoster.owners where owner.coord == row.id && !named.contains(id) {
+                if agentStates.asking(id, false, seq: seq) { changed = true; coords.insert(row.id) }
+            }
+        }
+        if changed { agentStatesVersion += 1 }
+        for coord in coords { refreshAsking(coord) }
     }
     var artifactsBySession: [String: [ArtifactSummary]] = [:]
     /// What each conversation's agent reports with the board's `progress` tool.
     var progressBySession: [String: WorkProgress] = [:]
+    /// Incremental Chinese live summaries beside each conversation's working avatar (per-chat `Keyed`).
+    let liveSummaries = Keyed<LiveSummary>()
     var meta: Meta?
     var connected = false { didSet { if connected != oldValue { updateConnectionTrouble() } } }
     var reconnecting = false { didSet { if reconnecting != oldValue { updateConnectionTrouble() } } }
@@ -386,30 +505,49 @@ final class AppModel {
     /// A model picked in the new-conversation composer, for the next conversation only.
     /// Nil means the runner's Default Model from Settings.
     var newModel: String?
-    var newFolder: String? {
-        didSet { UserDefaults.standard.set(newFolder, forKey: "newFolder") }
+    static func isClaudeMode(_ mode: String) -> Bool {
+        mode == "claude" || mode.hasPrefix("claude-")
     }
-    /// The new-conversation composer's mode: "chat" or "claude" (a Claude Code conversation).
+    /// An Antigravity account other than the default one, whose mode is its engine id.
+    static func isAgyAccountMode(_ mode: String) -> Bool {
+        mode == "antigravity" || mode.hasPrefix("antigravity-")
+    }
+
+    /// The new-conversation composer's mode: "chat" (Antigravity) or a Claude Code engine id ("claude", "claude-code", "claude-code-2").
     var newMode: String {
         didSet {
             UserDefaults.standard.set(newMode, forKey: "newMode")
             if newMode != oldValue { newModel = nil }
         }
     }
-    /// Models and default for the composer's current mode: Claude Code has its own.
-    var newModels: [ModelInfo] { newMode == "claude" ? (meta?.claudeModels ?? []) : (meta?.models ?? []) }
-    var newDefaultModel: String? { newMode == "claude" ? meta?.claudeModel : meta?.model }
+    /// Models and default for the composer's current mode: every account of either engine has its own.
+    private var newEngine: ClaudeEngine? {
+        if let eng = meta?.claudeEngines?.first(where: { $0.id == newMode || (newMode == "claude" && $0.id == "claude-code") }) {
+            return eng
+        }
+        return meta?.agyEngines?.first(where: { $0.id == newMode })
+    }
+    var newModels: [ModelInfo] {
+        if let eng = newEngine { return eng.models }
+        return Self.isClaudeMode(newMode) ? (meta?.claudeEngines?.first?.models ?? []) : (meta?.models ?? [])
+    }
+    var newDefaultModel: String? {
+        if let eng = newEngine { return eng.model }
+        return Self.isClaudeMode(newMode) ? meta?.claudeEngines?.first?.model : meta?.model
+    }
 
     var base: String {
         didSet {
             UserDefaults.standard.set(base, forKey: "base")
             restart()
+            NotificationManager.shared.syncPushRegistrationIfNeeded()
         }
     }
     var token: String {
         didSet {
             UserDefaults.standard.set(token, forKey: "token")
             restart()
+            NotificationManager.shared.syncPushRegistrationIfNeeded()
         }
     }
 
@@ -424,15 +562,22 @@ final class AppModel {
     private var stale = Set<String>()
     /// Cached swarms invalidated by a reconnect/reset; refreshed when visible or opened.
     private var staleSwarms = Set<String>()
+    /// Sequence watermarks for `refreshList()` and loaded `details[id]` snapshots so stale SSE
+    /// replays never overwrite fresher state or re-trigger `markRead` / redundant resets.
+    @ObservationIgnored private var watermarks = StreamWatermarks()
     /// SSE item updates received while an HTTP `load(id)` is in flight, replayed if `event.seq > response.seq`.
-    @ObservationIgnored private var pendingSSEDuringLoad: [String: [(seq: Int, upsert: [Item], remove: [String])]] = [:]
+    @ObservationIgnored private var pendingSSEDuringLoad: [String: [(seq: Int?, upsert: [Item], remove: [String])]] = [:]
+    /// Latest SSE `state` received while an HTTP `load(id)` is in flight, replayed if `event.seq > response.seq`.
+    @ObservationIgnored private var pendingStateDuringLoad: [String: (seq: Int?, state: SessionState)] = [:]
     /// Most-recently-used order for cached `details` to bound memory footprint.
     @ObservationIgnored private var detailAccessOrder: [String] = []
     /// Every chat the user switches between stays loaded: one is about 80 slim items, so 150 cost a few
     /// MB. With 24, walking the list evicted the chats further down and each one fetched again.
     @ObservationIgnored private let maxCachedDetails = 150
     /// How far down the list `warmDetails` loads ahead, and how many of those it refreshes after a reconnect.
-    @ObservationIgnored private let warmCount = 40
+    /// A phone killed in the background starts with nothing cached and loads all of them again, so on cellular
+    /// it loads fewer (iPhone 2026-12-03: about 30 loads after each launch).
+    private var warmCount: Int { Cellular.now ? 15 : 40 }
     @ObservationIgnored private let warmStaleCount = 12
     @ObservationIgnored private nonisolated(unsafe) var memoryWarningObserver: NSObjectProtocol?
     @ObservationIgnored private nonisolated(unsafe) var prefsObserver: NSObjectProtocol?
@@ -460,14 +605,15 @@ final class AppModel {
     #endif
 
     init() {
+        _ = Cellular.now  // starts the monitor, so the first warm-up knows the network
         Task.detached(priority: .background) { ChatMediaCache.trimDisk() }
         let d = UserDefaults.standard
         base = API.configuredBase
         token = API.configuredToken
-        newFolder = d.string(forKey: "newFolder")
-        newMode = d.string(forKey: "newMode") == "claude" ? "claude" : "chat"
+        let savedMode = d.string(forKey: "newMode") ?? "chat"
+        newMode = (Self.isClaudeMode(savedMode) || Self.isAgyAccountMode(savedMode)) ? savedMode : "chat"
         swarms.onChange = { [weak self] coord in self?.swarmChanged(coord) }
-        Looks.sessionLook = { [weak self] id in self?.summary(id).map(Looks.session) }
+        Looks.sessionLook = { [weak self] id in self.flatMap { m in m.summary(id).map { Looks.session($0, agent: m.boardIDs[id]) } } }
         details.onChange = { [weak self] id in self?.refreshSummary(id) }
         listed.onChange = { [weak self] id in self?.refreshSummary(id) }
         prefsObserver = NotificationCenter.default.addObserver(
@@ -508,6 +654,7 @@ final class AppModel {
         for id in detailAccessOrder {
             if remaining > limit, !protected.contains(id), details.peek(id) != nil {
                 details[id] = nil
+                watermarks.evictDetail(id)
                 stale.remove(id)
                 shownItems[id] = nil
                 remaining -= 1
@@ -535,10 +682,16 @@ final class AppModel {
         loop = nil
     }
 
-    func restart() {
+    /// Reconnects. The stream picks up where it stopped when the runner is the same one (`boot`), so a
+    /// return to the app fetches only what is on screen; `fresh` forgets that and loads everything again.
+    func restart(fresh: Bool = false) {
         loop?.cancel()
         loop = nil
-        boot = ""
+        if fresh {
+            boot = ""
+            watermarks.reset()
+            agentStates.restartStream()
+        }
         if loadedOnce {
             reconnecting = true
             lastError = nil
@@ -553,11 +706,25 @@ final class AppModel {
             do {
                 if needBootstrap {
                     if loadedOnce && lastError == nil { reconnecting = true }
+                    let held = (boot: boot, seq: seq, loaded: loadedOnce)
                     try await refreshList()
+                    // Same runner as before the drop and only a small gap since `held.seq`: the stream replays
+                    // what was missed (or says `reset` if a runner restarted), so nothing off screen needs
+                    // fetching again. Larger gaps skip the replay and refresh off-screen caches over HTTP so
+                    // reconnects never slow-replay thousands of historical events (app-bugs#72).
+                    let resumed = StreamWatermarks.canResume(
+                        heldBoot: held.boot,
+                        heldSeq: held.seq,
+                        loaded: held.loaded,
+                        currentBoot: boot,
+                        currentSeq: seq
+                    )
+                    if resumed { seq = held.seq }
                     if let m = try? await api.meta() {
                         meta = m
+                        API.mainMachine = m.machine
                     }
-                    await refreshActiveAfterReconnect()
+                    await refreshActiveAfterReconnect(everything: !resumed)
                     Task(priority: .utility) { [weak self] in await self?.warmDetails() }
                     needBootstrap = false
                 }
@@ -567,10 +734,10 @@ final class AppModel {
                 delay = 1
                 let streamStart = Date()
                 var receivedAny = false
-                for try await event in api.events(since: seq, boot: boot) {
+                for try await batch in api.events(since: seq, boot: boot) {
                     if Task.isCancelled { return }
                     receivedAny = true
-                    apply(event)
+                    applyBatch(batch)
                 }
                 // Normal SSE EOF (e.g. the runner 600s rotation): seamlessly resume from old `seq` with
                 // zero delay, without marking sessions stale or skipping events.
@@ -648,9 +815,23 @@ final class AppModel {
     }
 
     /// Marks off-screen cached sessions and swarms stale, and refreshes all currently visible sessions + their swarms.
-    private func refreshActiveAfterReconnect() async {
-        stale.formUnion(details.keys)
-        staleSwarms.formUnion(swarms.keys)
+    /// `everything` (a new runner, a stream that could not resume) also refetches the recent chats and every
+    /// swarm held, which otherwise wait until they are opened.
+    private func refreshActiveAfterReconnect(everything: Bool = true) async {
+        // A stream that resumed replayed what every machine changed meanwhile (swarmd numbers them all, 2026-12-03), so
+        // nothing held went stale; one that could not resume leaves every held chat stale.
+        if everything {
+            stale.formUnion(details.keys)
+            staleSwarms.formUnion(swarms.keys)
+        }
+        guard everything else {
+            await withTaskGroup(of: Void.self) { group in
+                for id in visibleSessionIDs where details[id] != nil || failed[id] != nil {
+                    group.addTask { await self.load(id, force: true) }
+                }
+            }
+            return
+        }
         // Every return from the background reconnects. Refresh the chats opened most recently in the
         // background too, so switching to one shows its current transcript at once instead of the
         // cached one followed, a moment later, by the fetched one.
@@ -711,7 +892,7 @@ final class AppModel {
         }
     }
 
-    /// The shared settings as last agreed with the runner, so a change made here (Settings, ⌘K Appearance) goes
+    /// The shared settings as last agreed with the runner, so a change made here (Settings, ⌘P Appearance) goes
     /// up and one that came down does not go back.
     @ObservationIgnored private var sharedPrefs: [String: PrefValue] = [:]
     /// Nothing goes up before the runner's values came down: they may be newer than this device's.
@@ -737,26 +918,50 @@ final class AppModel {
         Perf.begin("refreshList")
         defer { Perf.end("refreshList") }
         // Written only when different: a write wakes every view that reads the list.
-        let listed = sortSessions(list.sessions.map(applyingOptimisticRead))
+        // Never allow workers/subagents into the top-level sidebar list even during a runner race.
+        let incomingPinnedByWorker: [String: String] = Dictionary(
+            list.sessions.flatMap { coord in (coord.pinnedWorkers ?? []).map { ($0.id, coord.id) } },
+            uniquingKeysWith: { first, _ in first }
+        )
+        let topLevel = list.sessions.filter { s in
+            SwarmRouting.isTopLevelRow(
+                s,
+                memberCoordinator: member(for: s.id)?.swarm.id,
+                pinnedCoordinator: incomingPinnedByWorker[s.id] ?? pinnedWorkerCoordinator(for: s.id)
+            )
+        }
+        let listed = sortSessions(topLevel.map(applyingOptimisticRead))
         if sessions != listed { sessions = listed }
         if archived != list.archived ?? [] { archived = list.archived ?? [] }
         if !pendingArchive.isEmpty {
             let archivedIDs = Set(archived.map(\.id))
             pendingArchive.subtract(archivedIDs)
         }
-        if boot != list.boot { agentStates.restartStream() }
+        // "hub" is the hub's own copy, answered while the main machine's runner is away (the seconds after a
+        // swarmd deploy restarts the hub). Taking it as a new runner made every device reload everything, and
+        // again when the runner came back (2026-12-03): the runner's boot is kept until it answers itself.
+        let fromHub = list.boot == "hub"
+        if !fromHub && boot != list.boot {
+            agentStates.restartStream()
+            watermarks.reset()
+        }
         for s in list.sessions { report(s, seq: list.seq) }
+        settleAsking(list.sessions, seq: list.seq)
         if sections != list.sections ?? [] { sections = list.sections ?? [] }
         if let ids = list.agents, boardIDs != ids {
             boardIDs = ids
             Task { await Mentions.refresh(self) }
         }
         // The list is a snapshot at list.seq: the stream picks up from there.
-        if boot != list.boot {
+        if fromHub && !boot.isEmpty {
+            // keep boot and seq: the stream resumes from them once the runner is back
+        } else if boot != list.boot {
             boot = list.boot
             seq = list.seq
+            watermarks.recordList(seq: list.seq)
         } else {
             seq = max(seq, list.seq)
+            watermarks.recordList(seq: list.seq)
         }
         #if DEBUG
         let drop = UserDefaults.standard.double(forKey: "dropAfter")
@@ -807,6 +1012,7 @@ final class AppModel {
         let gen = (loadGeneration[id] ?? 0) + 1
         loadGeneration[id] = gen
         pendingSSEDuringLoad[id] = []
+        pendingStateDuringLoad[id] = nil
         let needSwarm = coord.map { swarms[$0] == nil || staleSwarms.contains($0) } ?? false
         let cached = details[id] != nil
         let existingNonLocal = details[id]?.items.filter { $0.local == nil }.count ?? 0
@@ -814,17 +1020,28 @@ final class AppModel {
         let task = Task {
             let started = Date()
             do {
-                let r = try await api.detail(id, slim: true, limit: fetchLimit, before: nil, includeSwarm: needSwarm)
+                let r = try await api.detail(id, limit: fetchLimit, before: nil, includeSwarm: needSwarm)
                 guard loadGeneration[id] == gen else { return }
                 Perf.count(cached ? "load.cached" : "load.new")
                 Telemetry.log("load", session: id, ms: Date().timeIntervalSince(started) * 1000,
                               ["cached": cached, "items": r.detail.items.count, "swarm": needSwarm, "warm": warm])
                 var incoming = r.detail
+                var appliedSeq = r.seq
                 // Replay any SSE items newer than this snapshot that arrived while the HTTP request was in flight.
                 if let buffered = pendingSSEDuringLoad[id], !buffered.isEmpty {
-                    for delta in buffered where delta.seq > r.seq {
+                    for delta in buffered where delta.seq.map({ $0 > r.seq }) ?? true {
                         incoming.apply(upsert: delta.upsert, remove: delta.remove)
+                        if let s = delta.seq, s > appliedSeq { appliedSeq = s }
                     }
+                }
+                if let pendingState = pendingStateDuringLoad[id],
+                   pendingState.seq.map({ $0 > r.seq }) ?? true {
+                    var st = pendingState.state
+                    if st.models == nil { st.models = incoming.state.models ?? meta?.models }
+                    let updated = applyingOptimisticRead(st.summary)
+                    st.readAt = updated.readAt
+                    incoming.state = st
+                    if let s = pendingState.seq, s > appliedSeq { appliedSeq = s }
                 }
                 // Preserve already-loaded older pages and unsent/sending local items across a refresh.
                 if let existing = details[id] {
@@ -847,24 +1064,37 @@ final class AppModel {
                 // go to the page as the patch the stream would have sent, and the same transcript is
                 // not written at all. Every reconnect used to redraw the open chat in full.
                 incoming.dropEchoes()
+                incoming.dropStaleLiveErrors()
                 let had = details[id]
                 details[id] = incoming
-                report(incoming.state.summary, seq: r.seq)
+                if r.boot != "hub", (boot.isEmpty || r.boot == boot), appliedSeq > 0 {
+                    watermarks.recordDetail(id, seq: appliedSeq)
+                }
+                report(incoming.state.summary, seq: appliedSeq)
                 if let had, Self.changedItems(from: had.items, to: incoming.items) > 3 {
                     detailSnapshotVersion[id, default: 0] += 1
                 }
                 if artifactsBySession[id] != incoming.artifacts { artifactsBySession[id] = incoming.artifacts }
                 if progressBySession[id] != incoming.progress { progressBySession[id] = incoming.progress }
+                if liveSummaries.peek(id) != incoming.liveSummary { liveSummaries[id] = incoming.liveSummary }
                 touchDetail(id)
                 evictDetails()
                 if let sw = r.swarm {
-                    swarms[sw.id] = keepingOlderPosts(sw)
-                    if let p = sw.progress, progressBySession[sw.id] != p { progressBySession[sw.id] = p }
-                    staleSwarms.remove(sw.id)
+                    let owner = incoming.state.swarm.flatMap { $0.isEmpty ? nil : $0 }
+                    if owner == nil || sw.id == owner {
+                        if !isWorker(sw.id) {
+                            swarms[sw.id] = keepingOlderPosts(sw)
+                            if let p = sw.progress, progressBySession[sw.id] != p { progressBySession[sw.id] = p }
+                            staleSwarms.remove(sw.id)
+                        }
+                    } else if let owner, swarms[owner] == nil || staleSwarms.contains(owner) {
+                        Task { await self.ensureSwarm(owner) }
+                    }
                 } else if let swID = incoming.state.swarm, !swID.isEmpty,
                           swarms[swID] == nil || staleSwarms.contains(swID) {
                     Task { await self.ensureSwarm(swID) }
-                } else if (incoming.state.subagents ?? 0) > 0, swarms[id] == nil {
+                } else if !incoming.state.isWorker, !incoming.state.isSubagent,
+                          (incoming.state.subagents ?? 0) > 0, swarms[id] == nil {
                     // Opened before the list said it has subagents at work (a launch straight into it).
                     Task { await self.ensureSwarm(id) }
                 }
@@ -885,6 +1115,7 @@ final class AppModel {
             if loadGeneration[id] == gen {
                 loading[id] = nil
                 pendingSSEDuringLoad[id] = nil
+                pendingStateDuringLoad[id] = nil
             }
         }
         loading[id] = task
@@ -908,7 +1139,7 @@ final class AppModel {
         loadingOlder.insert(id)
         defer { loadingOlder.remove(id) }
         do {
-            let r = try await api.detail(id, slim: true, limit: 80, before: before, includeSwarm: false)
+            let r = try await api.detail(id, limit: 80, before: before)
             // Guard against a concurrent `load(force: true)` having replaced `details[id]` while fetching.
             guard (loadGeneration[id] ?? 0) == gen, details[id]?.oldestId == before else { return }
             details[id]?.prepend(r.detail.items, hasOlder: r.detail.hasOlder, oldestId: r.detail.oldestId)
@@ -929,16 +1160,16 @@ final class AppModel {
 
     /// Ensures full swarm detail (including board history) is loaded when opening the Board tab or missing locally.
     func ensureSwarm(_ coord: String) async {
+        if isWorker(coord) {
+            if let owner = coordinatorID(for: coord), owner != coord, !isWorker(owner) {
+                await ensureSwarm(owner)
+            }
+            return
+        }
         guard !loadingSwarm.contains(coord) else { return }
         loadingSwarm.insert(coord)
         defer { loadingSwarm.remove(coord) }
-        if let sw = try? await api.swarm(coord) {
-            swarms[sw.id] = sw
-            staleSwarms.remove(sw.id)
-            return
-        }
-        // Fallback for an older runner without GET /v1/swarms/<coord>.
-        if let r = try? await api.detail(coord, slim: true, limit: 1, before: nil, includeSwarm: true), let sw = r.swarm {
+        if let sw = try? await api.swarm(coord), !isWorker(sw.id) {
             swarms[sw.id] = sw
             staleSwarms.remove(sw.id)
         }
@@ -976,26 +1207,79 @@ final class AppModel {
         }
     }
 
-    private func apply(_ e: ServerEvent) {
-        Perf.time("event." + (e.type ?? "")) { applyEvent(e) }
+    private func applyBatch(_ events: [ServerEvent]) {
+        var needsSort = false
+        var needsListRefresh = false
+        var badgeDirty = false
+        var badgeForce = false
+        for e in events {
+            Perf.time("event." + (e.type ?? "")) {
+                applyEvent(
+                    e,
+                    needsSort: &needsSort,
+                    needsListRefresh: &needsListRefresh,
+                    badgeDirty: &badgeDirty,
+                    badgeForce: &badgeForce
+                )
+            }
+        }
+        if needsSort { sessions = sortSessions(sessions) }
+        if badgeDirty { syncBadge(force: badgeForce) }
+        if needsListRefresh { Task { try? await refreshList() } }
     }
 
-    private func applyEvent(_ e: ServerEvent) {
-        if let s = e.seq { seq = s }
+    /// One reload for the resets that come together. After the hub restarts (a swarmd deploy) each runner that
+    /// connects again sends every device a reset within seconds; each was a full reload, and together they were
+    /// hundreds of requests that overloaded the hub, which then refused agents' posts (1101, 2026-12-03). The
+    /// reload waits for the resets to settle, a little longer on some devices than others.
+    @ObservationIgnored private var resetReload: Task<Void, Never>?
+
+    private func reloadAfterReset() {
+        resetReload?.cancel()
+        resetReload = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(2 + Double.random(in: 0...2)))
+            guard !Task.isCancelled, let self else { return }
+            Task {  // not cancelled by a later reset once it runs
+                try? await self.refreshList()
+                await self.refreshActiveAfterReconnect()
+                await self.warmDetails()
+            }
+        }
+    }
+
+    private func applyEvent(
+        _ e: ServerEvent,
+        needsSort: inout Bool,
+        needsListRefresh: inout Bool,
+        badgeDirty: inout Bool,
+        badgeForce: inout Bool
+    ) {
+        if e.type != "reset", let s = e.seq, s > seq { seq = s }
         switch e.type ?? "" {
         case "reset":
-            if let b = e.boot { boot = b }
-            agentStates.restartStream()
-            removedItems.removeAll()
-            Task {
-                try? await refreshList()
-                await refreshActiveAfterReconnect()
-                await warmDetails()
+            switch watermarks.shouldHandleReset(eventBoot: e.boot, currentBoot: boot, seq: e.seq) {
+            case .ignore:
+                return
+            case .reloadKeepingWatermarks:
+                if let b = e.boot { boot = b }
+                if let s = e.seq, s > seq { seq = s }
+                removedItems.removeAll()
+                reloadAfterReset()
+            case .reloadAndResetWatermarks:
+                if let b = e.boot { boot = b }
+                if let s = e.seq { seq = s }
+                watermarks.reset()
+                agentStates.restartStream()
+                removedItems.removeAll()
+                reloadAfterReset()
             }
         case "list":
-            Task { try? await refreshList() }
+            guard watermarks.shouldApplyToList(seq: e.seq) else { return }
+            needsListRefresh = true
         case "items":
             guard let id = e.session else { return }
+            let hasDetail = details.peek(id) != nil
+            if hasDetail && !watermarks.acceptDetail(id, seq: e.seq) { return }
             if let sent = awaitingReply[id], (e.upsert ?? []).contains(where: { $0.kind != "user" }) {
                 awaitingReply[id] = nil
                 Telemetry.log("first_reply", session: id, ms: Date().timeIntervalSince(sent) * 1000)
@@ -1005,13 +1289,32 @@ final class AppModel {
                 for item in gone { removedItems.insert("\(id)/\(item)") }
             }
             if pendingSSEDuringLoad[id] != nil {
-                pendingSSEDuringLoad[id]?.append((seq: e.seq ?? Int.max, upsert: e.upsert ?? [], remove: e.remove ?? []))
+                pendingSSEDuringLoad[id]?.append((seq: e.seq, upsert: e.upsert ?? [], remove: e.remove ?? []))
             }
-            details[id]?.apply(upsert: e.upsert ?? [], remove: e.remove ?? [])
+            if hasDetail {
+                details[id]?.apply(upsert: e.upsert ?? [], remove: e.remove ?? [])
+            }
         case "state":
             guard var st = e.state else { return }
+            let hasDetail = details.peek(st.id) != nil
+            let freshForDetail = hasDetail && watermarks.acceptDetail(st.id, seq: e.seq)
+            let freshForList = watermarks.shouldApplyToList(seq: e.seq) && (!hasDetail || freshForDetail)
+            if pendingSSEDuringLoad[st.id] != nil {
+                let prevSeq = pendingStateDuringLoad[st.id]?.seq
+                if let s = e.seq {
+                    if prevSeq == nil || s >= prevSeq! {
+                        pendingStateDuringLoad[st.id] = (seq: s, state: st)
+                    }
+                } else {
+                    pendingStateDuringLoad[st.id] = (seq: nil, state: st)
+                }
+            }
+            guard freshForDetail || freshForList else {
+                report(st.summary, seq: e.seq)
+                return
+            }
             if st.models == nil {
-                st.models = details[st.id]?.state.models ?? meta?.models
+                st.models = details.peek(st.id)?.state.models ?? meta?.models
             }
             if let existing = sessions.first(where: { $0.id == st.id }) {
                 if st.sortAt == nil { st.sortAt = existing.sortAt }
@@ -1021,51 +1324,56 @@ final class AppModel {
             }
             let updatedSummary = applyingOptimisticRead(st.summary)
             st.readAt = updatedSummary.readAt
-            // A loaded chat that started a subagent: its overview (where the subagent shows) was not
-            // loaded with it, since a chat leading no board has none until then.
-            if (st.subagents ?? 0) > 0, details[st.id] != nil, swarms[st.id] == nil {
+            // A loaded standalone chat that started a subagent: its overview (where the subagent shows)
+            // was not loaded with it, since a chat leading no board has none until then. A worker's
+            // subagents live under its coordinator's swarm, never under its own id.
+            if freshForDetail, !st.isWorker, !st.isSubagent, (st.swarm ?? "").isEmpty,
+               (st.subagents ?? 0) > 0, swarms.peek(st.id) == nil {
                 Task { await self.ensureSwarm(st.id) }
             }
-            details[st.id]?.state = st
+            if freshForDetail {
+                details[st.id]?.state = st
+            }
             report(st.summary, seq: e.seq)
             var wasUnreadBefore = false
             var inTopLevelList = false
-            if let i = sessions.firstIndex(where: { $0.id == st.id }) {
-                let prev = sessions[i]
-                wasUnreadBefore = isUnread(prev)
-                inTopLevelList = true
-                if prev != updatedSummary { sessions[i] = updatedSummary }
-                if prev.effectiveSortAt != updatedSummary.effectiveSortAt || prev.isPinned != updatedSummary.isPinned
-                    || prev.pinnedAt != updatedSummary.pinnedAt {
-                    sessions = sortSessions(sessions)
+            if freshForList, let i = sessions.firstIndex(where: { $0.id == st.id }) {
+                if !SwarmRouting.isTopLevelRow(
+                    updatedSummary,
+                    memberCoordinator: member(for: st.id)?.swarm.id,
+                    pinnedCoordinator: listedWorkerCoordinator(for: st.id)
+                ) {
+                    sessions.remove(at: i)
+                } else {
+                    let prev = sessions[i]
+                    wasUnreadBefore = isUnread(prev)
+                    inTopLevelList = true
+                    if prev != updatedSummary { sessions[i] = updatedSummary }
+                    if prev.effectiveSortAt != updatedSummary.effectiveSortAt || prev.isPinned != updatedSummary.isPinned
+                        || prev.pinnedAt != updatedSummary.pinnedAt {
+                        needsSort = true
+                    }
                 }
             }
             let isUnreadAfter = isUnread(updatedSummary)
-            if visibleSessionIDs.contains(st.id), NotificationManager.shared.isAppActive, isUnreadAfter {
+            let freshForRead = hasDetail ? freshForDetail : freshForList
+            if freshForRead, visibleSessionIDs.contains(st.id), NotificationManager.shared.isAppActive, isUnreadAfter {
                 markRead(st.id)
             } else if inTopLevelList {
-                syncBadge(force: wasUnreadBefore != isUnreadAfter)
+                badgeDirty = true
+                if wasUnreadBefore != isUnreadAfter { badgeForce = true }
                 if !isUnreadAfter {
                     NotificationManager.shared.clearDelivered(sessionID: st.id)
                 }
             }
         case "swarm":
-            guard let sw = e.swarm else { return }
+            guard let sw = e.swarm, !isWorker(sw.id) else { return }
             if let p = sw.progress, progressBySession[sw.id] != p { progressBySession[sw.id] = p }
             swarms[sw.id] = keepingOlderPosts(sw)
             staleSwarms.remove(sw.id)
-        case "swarm_members":
-            guard let coord = e.id ?? e.session, let members = e.members else { return }
-            if var existing = swarms[coord] {
-                existing.members = members
-                if let t = e.title { existing.title = t }
-                swarms[coord] = existing
-            } else {
-                swarms[coord] = SwarmDetail(id: coord, title: e.title, members: members, board: [])
-            }
         case "swarm_members_delta":
             // Only a swarm already loaded can be patched; one not loaded yet comes whole when opened.
-            guard let coord = e.id ?? e.session, let changed = e.members, let names = e.names else { return }
+            guard let coord = e.id ?? e.session, let changed = e.members, let names = e.names, !isWorker(coord) else { return }
             guard var existing = swarms[coord] else {
                 // The first one for a swarm carries every member: a chat's first subagents arrive this way.
                 if !names.isEmpty, Set(changed.map(\.name)) == Set(names) {
@@ -1080,7 +1388,7 @@ final class AppModel {
             if let t = e.title { existing.title = t }
             swarms[coord] = existing
         case "swarm_board":
-            guard let coord = e.id ?? e.session, let appended = e.append else { return }
+            guard let coord = e.id ?? e.session, let appended = e.append, !isWorker(coord) else { return }
             if var existing = swarms[coord] {
                 var bySeq = Dictionary(existing.board.map { ($0.seq, $0) }, uniquingKeysWith: { _, latest in latest })
                 for post in appended { bySeq[post.seq] = post }
@@ -1090,7 +1398,7 @@ final class AppModel {
                 swarms[coord] = SwarmDetail(id: coord, title: e.title, members: [], board: appended.sorted { $0.seq < $1.seq })
             }
         case "swarm_meta":
-            guard let coord = e.id ?? e.session else { return }
+            guard let coord = e.id ?? e.session, !isWorker(coord) else { return }
             if var existing = swarms[coord] {
                 if let channels = e.channels { existing.channels = channels }
                 if let frames = e.frames { existing.frames = frames }
@@ -1109,9 +1417,15 @@ final class AppModel {
             }
         case "progress":
             guard let sid = e.session ?? e.id, let progress = e.progress else { return }
+            if details.peek(sid) != nil && !watermarks.shouldApplyToDetail(sid, seq: e.seq) { return }
             if progressBySession[sid] != progress { progressBySession[sid] = progress }
+        case "live_summary":
+            guard let sid = e.session ?? e.id, let summary = e.liveSummary else { return }
+            if details.peek(sid) != nil && !watermarks.shouldApplyToDetail(sid, seq: e.seq) { return }
+            if liveSummaries.peek(sid) != summary { liveSummaries[sid] = summary }
         case "artifacts":
             guard let sid = e.session ?? e.id, let list = e.artifacts else { return }
+            if details.peek(sid) != nil && !watermarks.shouldApplyToDetail(sid, seq: e.seq) { return }
             if artifactsBySession[sid] != list { artifactsBySession[sid] = list }
             details[sid]?.artifacts = list
         default:
@@ -1123,6 +1437,10 @@ final class AppModel {
     func progress(for sessionID: String) -> WorkProgress? {
         let p = progressBySession[sessionID] ?? swarms[sessionID]?.progress
         return p?.isEmpty == false ? p : nil
+    }
+
+    func liveSummary(for sessionID: String) -> LiveSummary? {
+        liveSummaries[sessionID]
     }
 
     // MARK: Artifacts
@@ -1212,12 +1530,13 @@ final class AppModel {
     }
 
     private func coordinatorID(for id: String) -> String? {
-        if let s = summary(id) {
-            if let coord = s.swarm, !coord.isEmpty { return coord }
-            if (s.members ?? 0) > 0 || (s.subagents ?? 0) > 0 { return id }
-        }
-        if swarms[id] != nil { return id }
-        return member(for: id)?.swarm.id
+        SwarmRouting.owningSwarmID(
+            for: id,
+            summary: summary(id),
+            memberCoordinator: member(for: id)?.swarm.id,
+            pinnedCoordinator: listedWorkerCoordinator(for: id),
+            hasOwnSwarm: swarms[id] != nil
+        )
     }
 
     /// A conversation's summary: its open detail's, which follows its events, with the chat list's
@@ -1235,18 +1554,9 @@ final class AppModel {
     /// toolbar tabs stay mounted in place across chat switches without a toolbar scale-in pop.
     /// Once loaded, an empty `members` list returns `nil`.
     func swarm(for id: String) -> SwarmDetail? {
-        if let sw = swarms[id] { return sw.members.isEmpty ? nil : sw }
-        if let coord = summary(id)?.swarm, !coord.isEmpty {
-            if let sw = swarms[coord] { return sw.members.isEmpty ? nil : sw }
-            return SwarmDetail(id: coord, title: summary(coord)?.title, members: [], board: [])
-        }
-        if let found = member(for: id)?.swarm {
-            return found.members.isEmpty ? nil : found
-        }
-        if let s = summary(id), (s.members ?? 0) > 0 || (s.subagents ?? 0) > 0 {
-            return SwarmDetail(id: id, title: s.title, members: [], board: [])
-        }
-        return nil
+        guard let coord = coordinatorID(for: id) else { return nil }
+        if let sw = swarms[coord] { return sw.members.isEmpty ? nil : sw }
+        return SwarmDetail(id: coord, title: summary(coord)?.title, members: [], board: [])
     }
 
     func canonicalModelID(_ raw: String?, in models: [ModelInfo]) -> String? {
@@ -1267,7 +1577,7 @@ final class AppModel {
     }
 
     func modelName(_ id: String?) -> String? {
-        let pool = (meta?.models ?? []) + (meta?.claudeModels ?? [])
+        let pool = (meta?.models ?? []) + (meta?.claudeEngines?.flatMap(\.models) ?? [])
         guard let canonical = canonicalModelID(id, in: pool) else { return nil }
         return pool.first(where: { $0.id == canonical })?.label ?? prettyModel(canonical)
     }
@@ -1443,7 +1753,6 @@ final class AppModel {
     struct PendingNew {
         var text: String
         var attachments: [Attachment]
-        var cwd: String?
         var model: String?
         var mode: String
         var key: String
@@ -1463,13 +1772,13 @@ final class AppModel {
         let pid = "new-\(UUID().uuidString)"
         let (mine, _, draftKeys) = localMessage(text, attachments)
         let now = Date().timeIntervalSince1970
-        let state = SessionState(id: pid, title: "", cwd: newFolder, role: "coordinator",
-                                 source: newMode == "claude" ? "claude" : "cli", swarm: nil, working: true,
+        let state = SessionState(id: pid, title: "", cwd: nil, role: "coordinator",
+                                 source: Self.isClaudeMode(newMode) ? "claude" : "cli", swarm: nil, working: true,
                                  waitingOnYou: false, pinned: nil, section: nil, updated: now, readAt: now,
                                  preview: text, model: newModel, members: nil, shape: nil, face: nil, color: nil,
                                  models: nil, question: nil, canSend: true, offline: nil)
         details[pid] = SessionDetail(state: state, items: [mine])
-        pendingNew[pid] = PendingNew(text: text, attachments: attachments, cwd: newFolder, model: newModel,
+        pendingNew[pid] = PendingNew(text: text, attachments: attachments, model: newModel,
                                      mode: newMode, key: mine.id, draftKeys: draftKeys)
         newModel = nil
         runCreate(pid)
@@ -1486,7 +1795,7 @@ final class AppModel {
             guard let self else { return }
             let started = Date()
             do {
-                var s = try await self.api.create(text: p.text, cwd: p.cwd, model: p.model, mode: p.mode,
+                var s = try await self.api.create(text: p.text, model: p.model, mode: p.mode,
                                                   attachments: p.attachments)
                 try Task.checkCancellation()
                 Telemetry.log("create", session: s.id, ms: Date().timeIntervalSince(started) * 1000,
@@ -1620,5 +1929,19 @@ final class AppModel {
     func deleteSection(_ name: String) async {
         await attempt { try await api.setSections(sections.filter { $0 != name }) }
         try? await refreshList()
+    }
+}
+
+/// Whether the device is on cellular now (a phone away from Wi-Fi), read where a background load decides how much
+/// to fetch. The monitor starts at the first read; until it has a path the answer is no.
+enum Cellular {
+    private static let monitor: NWPathMonitor = {
+        let m = NWPathMonitor()
+        m.start(queue: DispatchQueue(label: "cellular"))
+        return m
+    }()
+    static var now: Bool {
+        let path = monitor.currentPath
+        return path.usesInterfaceType(.cellular) && !path.usesInterfaceType(.wifi)
     }
 }

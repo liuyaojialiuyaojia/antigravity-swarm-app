@@ -33,15 +33,6 @@ enum RecentUse {
     }
 
     private static func stored() -> [String: [Double]] {
-        let defaults = UserDefaults.standard
-        var all = defaults.dictionary(forKey: key) as? [String: [Double]] ?? [:]
-        // The command center's old most-recent list, from before commands were counted here.
-        if let recent = defaults.stringArray(forKey: "recentCommands") {
-            let now = Date().timeIntervalSince1970
-            for id in recent where all["cmd:" + id] == nil { all["cmd:" + id] = [now - 86_400] }
-            defaults.set(all, forKey: key)
-            defaults.removeObject(forKey: "recentCommands")
-        }
-        return all
+        UserDefaults.standard.dictionary(forKey: key) as? [String: [Double]] ?? [:]
     }
 }

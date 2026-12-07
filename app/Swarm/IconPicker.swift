@@ -44,7 +44,7 @@ struct IconPicker: View {
 
     private var header: some View {
         HStack(spacing: 12) {
-            AgentIcon(look: shown, size: 40)
+            AgentIcon(look: shown, size: 40, tier: .page)
             Text(name).font(.ui(size: 17, weight: .semibold)).lineLimit(1)
             Spacer(minLength: 8)
             if isCustom {
@@ -106,7 +106,7 @@ struct IconPicker: View {
 
     private var shapes: some View {
         choices(Bloub.shapes, selected: shown.shape) { n in
-            AgentIcon(look: Look(shape: n, face: shown.face, hex: shown.hex), size: 34)
+            AgentIcon(look: Look(shape: n, face: shown.face, hex: shown.hex), size: 34, tier: .page)
         } pick: { n in
             shape = n
             save(["shape": n])
@@ -115,7 +115,7 @@ struct IconPicker: View {
 
     private var faces: some View {
         choices(Bloub.faces, selected: shown.face) { n in
-            AgentIcon(look: Look(shape: shown.shape, face: n, hex: shown.hex), size: 34)
+            AgentIcon(look: Look(shape: shown.shape, face: n, hex: shown.hex), size: 34, tier: .page)
         } pick: { n in
             face = n
             save(["face": n])

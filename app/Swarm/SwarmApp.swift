@@ -32,7 +32,7 @@ struct SwarmApp: App {
                 NotificationManager.shared.attach(model: model)
                 // Screenshots and recordings (-open, -cycle): no permission alert over the app.
                 if ["cycle", "open", "palette", "bugReport"].allSatisfy({ UserDefaults.standard.string(forKey: $0) == nil }) {
-                    NotificationManager.shared.requestAuthorization()
+                    NotificationManager.shared.requestAuthorizationAndRegister()
                 }
                 NotificationManager.shared.updateScenePhase(scenePhase)
                 model.consumePendingNotificationDrafts()
@@ -257,7 +257,50 @@ enum MacWindowTabbing {
     static func apply() {
         disableAutomaticTabbing()
         disallowTabbingOnAllWindows()
+        stripSystemCloseShortcut()
         applyWindowSizeArgument()
+    }
+
+    /// Removes the ⌘W key equivalent from macOS's built-in File > Close menu item (`performClose:`)
+    /// so pressing ⌘W in the main window only closes a right-pane subpage and never closes the app
+    /// window by mistake. Settings handles its own ⌘W via `MacSettingsWindow`.
+    private static func stripSystemCloseShortcut() {
+        guard let app = MacApp.shared,
+              let mainMenu = app.value(forKey: "mainMenu") as? NSObject else { return }
+        stripClose(in: mainMenu)
+    }
+
+    private static func stripClose(in menu: NSObject) {
+        guard let items = menu.value(forKey: "itemArray") as? [NSObject] else { return }
+        let actionSel = NSSelectorFromString("action")
+        let performCloseSel = NSSelectorFromString("performClose:")
+        let setKeySel = NSSelectorFromString("setKeyEquivalent:")
+        let setMaskSel = NSSelectorFromString("setKeyEquivalentModifierMask:")
+        for item in items {
+            if let sub = item.value(forKey: "submenu") as? NSObject {
+                stripClose(in: sub)
+                continue
+            }
+            let key = (item.value(forKey: "keyEquivalent") as? String)?.lowercased()
+            guard key == "w" else { continue }
+            var itemAction: Selector?
+            if let cls: AnyClass = object_getClass(item),
+               let method = class_getInstanceMethod(cls, actionSel) {
+                typealias ActionGetter = @convention(c) (AnyObject, Selector) -> Selector?
+                itemAction = unsafeBitCast(method_getImplementation(method), to: ActionGetter.self)(item, actionSel)
+            }
+            let title = item.value(forKey: "title") as? String ?? ""
+            let isSystemClose = itemAction == performCloseSel
+                || (title.hasPrefix("Close") && title != "Close Subpage")
+            if isSystemClose, item.responds(to: setKeySel) {
+                item.perform(setKeySel, with: "")
+                if item.responds(to: setMaskSel), let cls: AnyClass = object_getClass(item),
+                   let method = class_getInstanceMethod(cls, setMaskSel) {
+                    typealias SetMask = @convention(c) (AnyObject, Selector, UInt) -> Void
+                    unsafeBitCast(method_getImplementation(method), to: SetMask.self)(item, setMaskSel, 0)
+                }
+            }
+        }
     }
 
     /// Self-check screenshots: `-macWindow 1440x900` sizes the chat window once at launch, since a
@@ -366,7 +409,7 @@ final class Nav {
             }
         }
     }
-    /// Memory or Plugins, from the two rows at the top of the chat list; a chat replaces it.
+    /// Wiki or Environment, from the rows at the top of the chat list; a chat replaces it.
     var page: Page? {
         didSet {
             if page != oldValue {
@@ -431,8 +474,6 @@ final class Nav {
         var pane: Pane
         /// The agent column behind content (see `Nav.agentPane`); optional so older layouts decode.
         var agentPane: Pane?
-        /// Legacy field kept optional so existing persisted layouts decode cleanly.
-        var paneWidth: Double?
         var artifactSessionID: String?
         var lastUsedAt: Double
     }
@@ -732,14 +773,18 @@ final class Nav {
 
         let showsMember = visiblePanes.contains { if case .member = $0 { return true }; return false }
         let showsBoard = visiblePanes.contains { $0 == .board }
-        let showsArtifact = visiblePanes.contains { if case .artifact = $0 { return true }; return false }
+        let showsArtifact = visiblePanes.contains {
+            if case .artifact = $0 { return true }
+            if case .file = $0 { return true }
+            return false
+        }
 
         _paneHost?.setHidden(!showsMember)
         _boardHost?.inner.setHidden(!showsBoard)
         _artifactHost?.inner.setHidden(!showsArtifact)
     }
 
-    /// What the pane shows: Overview (`members`), Board, an agent's chat, a web page, desktop, artifact, reel or graph.
+    /// What the pane shows: Overview (`members`), Board, an agent's chat, a web page, artifact, reel or file.
     enum Pane: Hashable, Codable {
         case members, board
         case member(String)
@@ -810,7 +855,6 @@ final class Nav {
             showPane: showPane,
             pane: pane,
             agentPane: agentPane,
-            paneWidth: nil,
             artifactSessionID: pane.isArtifact ? artifactSessionID : nil,
             lastUsedAt: Date().timeIntervalSince1970
         )
@@ -910,12 +954,14 @@ final class Nav {
         case .board, .reel:
             return isSwarm ? (candidate, nil) : (.members, nil)
         case .member(let convID):
-            guard isSwarm else { return (.members, nil) }
-            if let swarm {
-                let exists = convID == swarm.id || swarm.members.contains(where: { $0.conversation == convID })
-                guard exists else { return (.members, nil) }
-            }
-            return (.member(convID), nil)
+            let model = appModel
+            let keep = SwarmRouting.keepsMemberPane(
+                convID,
+                swarm: swarm,
+                listLoaded: model?.loadedOnce ?? false,
+                isKnown: model.map { $0.summary(convID) != nil || $0.member(for: convID) != nil } ?? false
+            )
+            return keep ? (.member(convID), nil) : (.members, nil)
         case .web(let tabID):
             guard webTabs[tabID] != nil, tabs(in: scopeID).contains(.web(tabID)) else {
                 return (.members, nil)
@@ -973,9 +1019,32 @@ final class Nav {
     /// Opens a file from a `file://` link beside the conversation (iPad, Mac) or over it (iPhone);
     /// an HTML file opens as a web page in `scope`.
     func openFile(_ ref: FileRef, in scope: String?) {
+        var ref = ref
+        let named = FileRef.split(ref.path)
+        ref.path = named.path
+        // The file is on the machine the link names, else on the linking conversation's machine.
+        ref.machine = ref.machine ?? named.machine ?? API.machine(of: scope)
         guard !ref.path.isEmpty else { return }
+        if ref.machine == nil, let scope {
+            let pending = ref
+            Task {
+                var ref = pending
+                ref.machine = await API(base: API.configuredBase, token: API.configuredToken).resolveMachine(of: scope) ?? ""
+                self.openFile(ref, in: scope)
+            }
+            return
+        }
+        if ref.machine == "" { ref.machine = nil }
         if ref.isPage {
-            openWeb(URL(fileURLWithPath: ref.path), in: scope)
+            // The page loads through the ports site from the machine that has the file; swarmd finds it when unknown.
+            if let node = ref.machine {
+                openWeb(URL(fileURLWithPath: ref.path), in: scope, node: node)
+                return
+            }
+            Task {
+                let node = await API(base: API.configuredBase, token: API.configuredToken).fileMachine(ref.path)
+                self.openWeb(URL(fileURLWithPath: ref.path), in: scope, node: node)
+            }
             return
         }
         if split {
@@ -1143,10 +1212,27 @@ struct FrozenWhileAway<Content: View>: View {
 
 /// The pages above the chats in the chat list.
 enum Page: String, Hashable, CaseIterable {
-    case instructions, plugins
+    case instructions, environment, channels
 
-    var title: String { self == .instructions ? "Instructions" : "Plugins" }
-    var symbol: String { self == .instructions ? "doc.text" : "puzzlepiece.extension" }
+    static func named(_ raw: String) -> Page? {
+        if raw == "wiki" || raw == "memory" { return .instructions }
+        return Page(rawValue: raw)
+    }
+
+    var title: String {
+        switch self {
+        case .instructions: "Instructions"
+        case .environment: "Environment"
+        case .channels: "Channels"
+        }
+    }
+    var symbol: String {
+        switch self {
+        case .instructions: "doc.text"
+        case .environment: "shippingbox"
+        case .channels: "number"
+        }
+    }
 }
 
 struct RootView: View {
@@ -1270,6 +1356,9 @@ struct RootView: View {
                     let leftProgress = shift > 0 ? min(1, shift / max(1, leftWidth)) : 0
                     let screenCorner = Corner.screen > 0 ? Corner.screen : 44
                     let rightProgress = shift < 0 ? min(1, -shift / max(1, rightWidth)) : 0
+                    // The edge and shadow reach full strength in the first third of the slide, so
+                    // the card reads as on top while it moves, not only once it rests.
+                    let edgeProgress = min(1, max(leftProgress, rightProgress) * 3)
 
                     ZStack {
                         NavigationStack {
@@ -1291,8 +1380,10 @@ struct RootView: View {
                             Detail()
                         }
                         .overlay {
+                            // Catches the tap that closes the drawer. The card is not dimmed: it
+                            // sits on top of the drawer, so it stays paper (DESIGN.md "Drawer depth").
                             if leftProgress > 0 || nav.drawer == .threads {
-                                Color.black.opacity(0.08 * leftProgress)
+                                Color.clear
                                     .hitArea(.rect)
                                     .allowsHitTesting(nav.drawer == .threads)
                                     .onTapGesture {
@@ -1306,12 +1397,18 @@ struct RootView: View {
                         .clipShape(DrawerCard(radius: screenCorner * leftProgress))
                         .overlay {
                             if leftProgress > 0 {
-                                RoundedRectangle(cornerRadius: screenCorner * leftProgress)
-                                    .stroke(Color.line.opacity(0.5 * leftProgress), lineWidth: 0.5)
+                                DrawerCard(radius: screenCorner * leftProgress)
+                                    .strokeBorder(Depth.edge.opacity(edgeProgress), lineWidth: Depth.edgeWidth)
                                     .allowsHitTesting(false)
                             }
                         }
-                        .shadow(color: .black.opacity(0.18 * leftProgress), radius: 24)
+                        .background {
+                            if leftProgress > 0 {
+                                DrawerCard(radius: screenCorner * leftProgress)
+                                    .fill(Color.paper)
+                                    .depthShadow(edgeProgress, toward: .leading)
+                            }
+                        }
                         .offset(x: shift)
                         .allowsHitTesting(nav.drawer == .none && !isDraggingDrawer)
                         .accessibilityHidden(nav.drawer != .none)
@@ -1325,6 +1422,21 @@ struct RootView: View {
                                 .toolbar(.hidden, for: .navigationBar)
                             }
                             .frame(width: rightWidth)
+                            // Its leading edge, over the chat while it slides: the same hairline
+                            // and shadow as the chat card, just off screen once it rests.
+                            .overlay(alignment: .leading) {
+                                if rightProgress > 0 {
+                                    Depth.edge.opacity(edgeProgress)
+                                        .frame(width: Depth.edgeWidth)
+                                        .offset(x: -Depth.edgeWidth)
+                                        .allowsHitTesting(false)
+                                }
+                            }
+                            .background {
+                                if rightProgress > 0 {
+                                    Rectangle().fill(Color.paper).depthShadow(edgeProgress, toward: .leading)
+                                }
+                            }
                             .frame(maxWidth: .infinity, alignment: .trailing)
                             .offset(x: rightWidth + shift)
                             .opacity(rightProgress > 0 ? 1 : 0)
@@ -1453,9 +1565,9 @@ struct RootView: View {
         .environment(nav)
         .onAppear {
             nav.appModel = model
-            // Screenshots: `-page memory` or `-page plugins` opens that page at launch.
+            // Screenshots: `-page memory` or `-page environment` opens that page at launch.
             if let raw = UserDefaults.standard.volatileDomain(forName: UserDefaults.argumentDomain)["page"] as? String,
-               let page = Page(rawValue: raw) {
+               let page = Page.named(raw) {
                 nav.openPage(page)
             }
         }
@@ -1481,7 +1593,9 @@ struct RootView: View {
 #endif
         }
         .task {
-            // Launch arguments for screenshots: -open <id> [-push <worker id>] [-web <url>] [-file <file:// link>] [-threads YES] [-members YES] [-settings YES] [-bugReport YES] [-say <first message of a new chat>] [-send <message to the opened chat>]
+            // Launch arguments for screenshots: -open <id> [-push <worker id>] [-web <url>] [-file <file:// link>] [-threads YES] [-drawerDrag <pt>] [-members YES] [-settings YES] [-bugReport YES] [-say <first message of a new chat>] [-send <message to the opened chat>]
+            // -threads opens the Chats drawer over the opened chat (after -open, which closes it);
+            // -drawerDrag holds the chat that many points aside, as a finger mid-swipe would.
             let d = UserDefaults.standard
             if d.bool(forKey: "threads") { nav.drawer = .threads }
             if d.bool(forKey: "settings") { model.openSettings(openWindow) }
@@ -1495,7 +1609,7 @@ struct RootView: View {
             }
             if let id = d.string(forKey: "open") {
                 try? await Task.sleep(for: .seconds(1))
-                nav.open(id)
+                if let page = Page.named(id) { nav.openPage(page) } else { nav.open(id) }
                 if let text = d.string(forKey: "send") {
                     try? await Task.sleep(for: .seconds(3))
                     await model.send(id, text: text, attachments: [])
@@ -1527,10 +1641,26 @@ struct RootView: View {
                     for _ in 0..<15 where model.artifacts(for: id).isEmpty { try? await Task.sleep(for: .milliseconds(300)) }
                     nav.openArtifact(art, in: id)
                 }
+                if d.bool(forKey: "details") {
+                    for _ in 0..<10 where nav.active == nil { try? await Task.sleep(for: .milliseconds(300)) }
+                    nav.keys.details = nav.active ?? id
+                }
                 if d.bool(forKey: "reel") {
                     for _ in 0..<15 where activeSwarm == nil { try? await Task.sleep(for: .milliseconds(300)) }
                     nav.openReel()
                 }
+            }
+            if d.bool(forKey: "threads"), d.string(forKey: "open") != nil {
+                // After the composer's own focus on a cold launch (about 16 s in the simulator).
+                try? await Task.sleep(for: .seconds(18))
+                dismissKeyboard()
+                nav.drawer = .threads
+            }
+            if d.object(forKey: "drawerDrag") != nil {
+                // After the composer's own focus on a cold launch (about 16 s in the simulator).
+                try? await Task.sleep(for: .seconds(18))
+                dismissKeyboard()
+                dragOffset = CGFloat(d.double(forKey: "drawerDrag"))
             }
             // Self-check for chat switches: -cycle <id>,<id>,… opens each in turn through the drawer,
             // the way a tap in the chat list does, so a screen recording shows every frame of a switch.
@@ -1553,7 +1683,7 @@ struct RootView: View {
                         continue
                     }
                     // `pane:board`, `pane:overview` and `pane:<worker id>` change the right pane's
-                    // page (iPad, Mac); `memory` and `plugins` open those pages.
+                    // page (iPad, Mac); `memory` and `environment` open those pages.
                     if id.hasPrefix("pane:") {
                         let page = String(id.dropFirst(5))
                         if MotionProbe.enabled {
@@ -1576,7 +1706,7 @@ struct RootView: View {
                         MotionProbe.shared.capture("\(i)-\(id)")
                     }
                     if id == "new" { nav.startNewChat() }
-                    else if let page = Page(rawValue: id) { nav.openPage(page) }
+                    else if let page = Page.named(id) { nav.openPage(page) }
                     else { nav.open(id) }
                     // A busy main thread (as on the user's Mac) holds back WebKit's viewport update.
                     let stall = d.double(forKey: "motionStall")
@@ -1595,12 +1725,13 @@ struct RootView: View {
 #if !targetEnvironment(macCatalyst)
         .sheet(isPresented: $model.showSettings) { SettingsView().environment(model) }
 #endif
-        .sheet(item: Binding(get: { model.bugDraft }, set: { model.bugDraft = $0 })) { draft in
-            BugReportSheet(draft: draft).environment(model)
-        }
+        .modifier(BugReportSheetHost())
         .onReceive(NotificationCenter.default.publisher(for: .deviceShaken)) { _ in
             BugReport.begin(model: model, nav: nav)
         }
+#if !targetEnvironment(macCatalyst)
+        .onChange(of: model.bugDraft == nil) { _, closed in ShakeMonitor.shared.paused = !closed }
+#endif
         .onChange(of: NotificationManager.shared.pendingRoute, initial: true) { _, route in
             if let route {
                 handleNotificationRoute(route)
@@ -1661,13 +1792,14 @@ private struct Detail: View {
     var body: some View {
         let _ = Perf.count("body.Detail")
         // One container, so the fade's view outlives the swap. A chat and Home share a web view,
-        // which fades between them itself (`ChatWebHost.swap`); Memory and Plugins are views of
+        // which fades between them itself (`ChatWebHost.swap`); Wiki and Environment are views of
         // their own, so the column's old content fades out here.
         ZStack {
             if let page = nav.page {
                 switch page {
                 case .instructions: InstructionsView()
-                case .plugins: PluginsView()
+                case .environment: EnvironmentView()
+                case .channels: ChannelsView()
                 }
             } else if let current = nav.current {
                 ChatView(sessionID: current, sharedHost: nav.rootHost)
@@ -1687,14 +1819,21 @@ private struct Detail: View {
 /// stack's own box is sometimes the safe area while the chat inside covers the whole screen, and a
 /// clip to that box cut the transcript off under the status bar and the composer off above the home
 /// indicator (the user, build 298).
-private struct DrawerCard: Shape {
+private struct DrawerCard: InsettableShape {
     var radius: CGFloat
     var animatableData: CGFloat {
         get { radius }
         set { radius = newValue }
     }
 
+    var inset: CGFloat = 0
+
     func path(in rect: CGRect) -> Path {
-        radius > 0 ? Path(roundedRect: rect, cornerRadius: radius, style: .continuous) : Path(rect.insetBy(dx: -10_000, dy: -10_000))
+        guard radius > 0 else { return Path(rect.insetBy(dx: -10_000, dy: -10_000)) }
+        return Path(roundedRect: rect.insetBy(dx: inset, dy: inset), cornerRadius: max(0, radius - inset), style: .continuous)
+    }
+
+    func inset(by amount: CGFloat) -> DrawerCard {
+        DrawerCard(radius: radius, inset: inset + amount)
     }
 }

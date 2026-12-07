@@ -58,89 +58,32 @@ final class IconIndex {
     }
 }
 
-/// The colors a mark can take: the transit line colors, six more, and gray.
-enum IconPalette {
-    static let colors: [(name: String, hex: String)] = [
-        ("Red", "#E63329"), ("Orange", "#ED7D0F"), ("Yellow", "#FAB800"), ("Green", "#2BA159"),
-        ("Teal", "#00A89E"), ("Blue", "#0099D4"), ("Indigo", "#5E6AD2"), ("Purple", "#8F5EA3"),
-        ("Pink", "#ED70A6"), ("Brown", "#A2845E"), ("Lime", "#84B819"), ("Navy", "#2F4B9C"),
-        ("Magenta", "#B8309A"), ("Gray", "#8E8E93"),
-    ]
-    /// Automatic colors leave out gray, which reads as stopped.
-    static let auto = colors.dropLast().map(\.hex)
-
-    static func start(_ key: String) -> Int { hash(key) % auto.count }
-
-    /// A stable small hash of a name or id, the same on every device.
-    static func hash(_ key: String) -> Int {
-        Int(key.unicodeScalars.reduce(UInt32(7)) { ($0 &* 31) &+ $1.value })
-    }
-}
-
-/// An agent's or a conversation's mark: a bloub (`Bloub.swift`) of some shape and face, in a color.
-/// Each part is picked by hand (stored by the runner) or automatically.
-struct Look: Equatable {
-    var shape: String = Bloub.round
-    var face: String = Bloub.autoFaces[0]
-    var hex: String
-    /// A subagent: its parent's mark hollowed out (a tint inside, the color as outline and eyes).
-    var hollow = false
-    var color: Color { Color(hex: hex) }
-}
-
 @MainActor
 enum Looks {
-    /// A conversation: round, its face and color from its id.
-    static func session(_ s: SessionSummary) -> Look {
-        Look(shape: Bloub.valid(shape: s.shape) ?? Bloub.round,
-             face: Bloub.valid(face: s.face) ?? Bloub.autoFaces[IconPalette.hash(s.id + "/face") % Bloub.autoFaces.count],
-             hex: s.color ?? IconPalette.auto[IconPalette.start(s.id)])
+    /// A conversation: its hand picks, else drawn from a seed. A board agent's seed is its id, so it
+    /// keeps its mark through restarts, a new engine or another parent; any other chat is round, its
+    /// face and color from its conversation id.
+    static func session(_ s: SessionSummary, agent: String? = nil) -> Look {
+        Look(shape: Bloub.valid(shape: s.shape) ?? agent.map(Look.firstWorkerShape) ?? Bloub.round,
+             face: Bloub.valid(face: s.face) ?? Look.autoFace(agent ?? s.id),
+             hex: s.color ?? Look.autoColor(agent ?? s.id))
     }
 
-    /// Every member's look, by name. A coordinator is round; workers take the other shapes. Members
-    /// that are still alive never share a shape (until there are more than seven) or a color: their
-    /// hand picks are reserved first, then each takes the first free one from its name's own starting
-    /// point. Colors come from the runner, which gives each member one when it first appears and keeps it,
-    /// so they hold across launches and devices; only an older runner leaves the app to pick. The face
-    /// follows the name. Stopped members are drawn gray, and take their first choice.
-    /// A subagent takes its parent's look, hollow (`coordinator` is the lead's own, when known), and
-    /// never holds a shape or a color of the pool.
+    /// Every member's look, by name. Each part is the member's hand pick, else drawn from its name
+    /// (its board id) and nothing else, so an agent looks the same in every group, under any parent and
+    /// across restarts (the user, 2026-12-03). An Antigravity coordinator is round.
+    /// A subagent takes its parent's look, hollow (`coordinator` is the lead's own, when known).
     static func members(_ all: [Member], coordinator: Look? = nil) -> [String: Look] {
-        let members = all.filter { !$0.isSubagent }
-        let isAlive = { (m: Member) in AgentState(member: m.state) != .stopped }
-        let alive = members.filter(isAlive)
-        var shapes = Set(alive.compactMap { Bloub.valid(shape: $0.shape) })
-        var colors = Set(alive.compactMap { $0.color ?? $0.autoColor })
         var out: [String: Look] = [:]
-        for m in alive + members.filter({ !isAlive($0) }) {
-            let live = isAlive(m)
-            var shape = Bloub.valid(shape: m.shape)
-            if shape == nil {
-                if m.role == "coordinator" {
-                    shape = Bloub.round
-                } else {
-                    let pool = Bloub.workerShapes
-                    let first = IconPalette.hash(m.name) % pool.count
-                    let free = live ? (0..<pool.count).map({ pool[(first + $0) % pool.count] }).first { !shapes.contains($0) } : nil
-                    shape = free ?? pool[first]
-                    if live { shapes.insert(shape!) }
-                }
-            }
-            var hex = m.color ?? m.autoColor
-            if hex == nil {
-                let first = IconPalette.start(m.name)
-                let pool = IconPalette.auto
-                let free = live ? (0..<pool.count).map({ pool[(first + $0) % pool.count] }).first { !colors.contains($0) } : nil
-                hex = free ?? pool[first]
-                if live { colors.insert(hex!) }
-            }
-            let face = Bloub.valid(face: m.face) ?? Bloub.autoFaces[IconPalette.hash(m.name + "/face") % Bloub.autoFaces.count]
-            out[m.name] = Look(shape: shape!, face: face, hex: hex!)
+        for m in all where !m.isSubagent {
+            out[m.name] = Look(shape: Bloub.valid(shape: m.shape) ?? (m.role == "coordinator" ? Bloub.round : Look.firstWorkerShape(m.name)),
+                               face: Bloub.valid(face: m.face) ?? Look.autoFace(m.name),
+                               hex: m.color ?? Look.autoColor(m.name))
         }
         for m in all where m.isSubagent {
             let lead = coordinator ?? m.parentConversation.flatMap { sessionLook($0) }
-            var look = (m.parent == "coordinator" ? lead : m.parent.flatMap { out[$0] })
-                ?? Look(hex: IconPalette.auto[IconPalette.start(m.parent ?? m.name)])
+            var look = (m.parent == "coordinator" ? lead : m.parent.flatMap { out[$0] ?? last[$0] })
+                ?? Look(hex: Look.autoColor(m.parent ?? m.name))
             look.hollow = true
             out[m.name] = look
         }
@@ -148,12 +91,8 @@ enum Looks {
         return out
     }
 
-    /// The look a member got the last time its swarm was laid out, for places that see one member alone.
-    static func member(_ m: Member) -> Look {
-        if m.shape == nil, m.face == nil, m.color == nil, let hit = last[m.name],
-           m.autoColor == nil || hit.hex == m.autoColor { return hit }
-        return members([m])[m.name]!
-    }
+    /// One member's look, for places that see one member alone.
+    static func member(_ m: Member) -> Look { members([m])[m.name]! }
 
     private static var last: [String: Look] = [:]
 
@@ -161,13 +100,6 @@ enum Looks {
     static var sessionLook: (String) -> Look? = { _ in nil }
 }
 
-
-extension Color {
-    init(hex: String) {
-        let v = UInt32(hex.dropFirst(hex.hasPrefix("#") ? 1 : 0), radix: 16) ?? 0x8E8E93
-        self.init(red: Double((v >> 16) & 0xFF) / 255, green: Double((v >> 8) & 0xFF) / 255, blue: Double(v & 0xFF) / 255)
-    }
-}
 
 /// Native Apple radial activity indicator (`UIActivityIndicatorView`, rendered as macOS radial spokes
 /// on Catalyst) with adaptive `.secondaryLabel` color so it stays legible in both light and dark
@@ -228,7 +160,8 @@ struct NativeSpinner: UIViewRepresentable {
 /// Every agent's and conversation's mark: its bloub in its color (the user picked "shape by role",
 /// 2026-11-28). Its eyes rest open, up and to the right; working, they look about; watching a
 /// background task, they look down at it; speaking (reply text streaming in), the bloub turns into
-/// three hopping dots. Waiting on the user it carries an orange dot; stopped, its own color fades toward gray and its eyes are two lines.
+/// three hopping dots. Waiting on the user it carries an orange dot; archived (stopped), it keeps its
+/// normal idle look with a system-green checkmark badge at the top-right corner (the user, 2026-12-03).
 struct AgentIcon: View {
     let look: Look
     var size: CGFloat = 24
@@ -238,13 +171,14 @@ struct AgentIcon: View {
     /// A small spinner at the same spot while it works or speaks (after both dots). The badge is part
     /// of the mark everywhere it shows (the user, 2026-11-28); the page draws the same (`Bloub.svg`).
     var spinner = true
+    var tier: Bloub.Tier = .flat
 
     var body: some View {
         let _ = Perf.count("body.AgentIcon")
         BloubMark(shape: look.shape, face: look.face,
-                  color: state == .stopped ? look.color.mix(with: Color(.systemGray3), by: 0.55) : look.color,
+                  color: look.color,
                   size: size, motion: motion,
-                  key: "\(look.shape)/\(look.face)/\(look.hex)", hollow: look.hollow)
+                  key: "\(look.shape)/\(look.face)/\(look.hex)", hollow: look.hollow, tier: tier)
             .overlay(alignment: .topTrailing) {
                 if state == .asking || unread {
                     Circle().fill(state == .asking ? Color.orange : Color.accentColor)
@@ -254,6 +188,24 @@ struct AgentIcon: View {
                 } else if spinner, state == .working || state == .speaking {
                     let d = max(11, size * 0.5)
                     NativeSpinner(size: d - 2)
+                        .frame(width: d, height: d)
+                        .background(Color.paper, in: .circle)
+                        .offset(x: size * 0.14, y: -size * 0.14)
+                } else if state == .stopped {
+                    let d = max(11, size * 0.5)
+                    let g = d - 2
+                    let ic = g * 0.72
+                    Circle().fill(Color.green)
+                        .frame(width: g, height: g)
+                        .overlay {
+                            Path { p in
+                                p.move(to: CGPoint(x: ic * 2.6 / 12, y: ic * 6.2 / 12))
+                                p.addLine(to: CGPoint(x: ic * 5.0 / 12, y: ic * 8.6 / 12))
+                                p.addLine(to: CGPoint(x: ic * 9.5 / 12, y: ic * 3.6 / 12))
+                            }
+                            .stroke(Color.white, style: StrokeStyle(lineWidth: max(1.3, ic * 2.1 / 12), lineCap: .round, lineJoin: .round))
+                            .frame(width: ic, height: ic)
+                        }
                         .frame(width: d, height: d)
                         .background(Color.paper, in: .circle)
                         .offset(x: size * 0.14, y: -size * 0.14)

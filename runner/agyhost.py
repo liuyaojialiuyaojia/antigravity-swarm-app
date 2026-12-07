@@ -31,8 +31,7 @@ import threading
 import time
 
 HOME = os.path.expanduser("~")
-AGY = [os.path.expanduser(os.environ.get("RUNNER_AGY") or os.path.join(HOME, ".local", "bin", "agy")), "acp",
-       "--dangerously-skip-permissions"]
+AGY = [os.path.join(HOME, ".local", "bin", "agy"), "acp", "--dangerously-skip-permissions"]
 ENV = dict(os.environ, PATH="/opt/homebrew/bin:%s/.local/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin" % HOME)
 
 
@@ -54,7 +53,7 @@ class Host:
         self.client = None
         self.gen = 0  # connection generation
         self.next_id = 0
-        self.calls = {}  # host id -> (gen, client id, method, params)
+        self.calls = {}  # host id -> (gen, client id, method, params, started)
         self.asks = {}  # agy request id -> raw line, until a client answers it
         self.init = None
         self.sessions = {}  # conversation id -> last session/new or session/load result
@@ -73,7 +72,8 @@ class Host:
         srv.bind(self.path)
         os.chmod(self.path, 0o600)
         srv.listen(4)
-        self.proc = subprocess.Popen(self.cmd, cwd=self.cwd, env=ENV, stdin=subprocess.PIPE,
+        spawn_cwd = self.cwd if os.path.isdir(self.cwd) else HOME
+        self.proc = subprocess.Popen(self.cmd, cwd=spawn_cwd, env=ENV, stdin=subprocess.PIPE,
                                      stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
         threading.Thread(target=self._accept, args=(srv,), daemon=True).start()
         for line in self.proc.stdout:
@@ -98,17 +98,35 @@ class Host:
                 self.asks[msg["id"]] = line
                 self._to_client(line)
             elif "method" in msg:
+                if msg["method"] == "session/update":
+                    self._track_update(msg.get("params") or {})
                 self._to_client(line)
             elif "id" in msg:
                 call = self.calls.pop(msg["id"], None)
                 if call is None:
                     return
-                gen, cid, method, params = call
+                gen, cid, method, params, _ = call
                 if "result" in msg:
                     self._track(method, params, msg.get("result"))
                 if gen == self.gen:
                     msg["id"] = cid
                     self._to_client((json.dumps(msg, ensure_ascii=False) + "\n").encode())
+                elif method == "session/prompt":
+                    sid = params.get("sessionId")
+                    if sid and sid not in self._active_prompts():
+                        ev = {"agyhost_event": "prompt_done", "sessionId": sid}
+                        if "error" in msg:
+                            ev["error"] = msg["error"]
+                        self._to_client((json.dumps(ev, ensure_ascii=False) + "\n").encode())
+
+    def _active_prompts(self):
+        out = {}
+        for _, _, method, params, started in self.calls.values():
+            if method == "session/prompt":
+                sid = params.get("sessionId")
+                if sid:
+                    out[sid] = min(out[sid], started) if sid in out else started
+        return out
 
     def _track(self, method, params, result):
         result = result or {}
@@ -118,10 +136,26 @@ class Host:
             self.sessions[result["sessionId"]] = result
         elif method in ("session/load", "session/resume") and params.get("sessionId"):
             self.sessions[params["sessionId"]] = result
+        elif method == "session/close" and params.get("sessionId"):
+            self.sessions.pop(params["sessionId"], None)
         elif method == "session/set_model" and params.get("sessionId") in self.sessions:
             r = self.sessions[params["sessionId"]]
             models = dict(r.get("models") or {}, currentModelId=params.get("modelId"))
             self.sessions[params["sessionId"]] = dict(r, models=models)
+        elif method == "session/set_config_option" and params.get("sessionId") in self.sessions and result.get("configOptions"):
+            self.sessions[params["sessionId"]] = dict(self.sessions[params["sessionId"]], configOptions=result["configOptions"])
+
+    def _track_update(self, params):
+        sid = params.get("sessionId")
+        if sid not in self.sessions:
+            return
+        update = params.get("update") or {}
+        if update.get("sessionUpdate") == "config_option_update" and update.get("configOptions"):
+            self.sessions[sid] = dict(self.sessions[sid], configOptions=update["configOptions"])
+        elif update.get("sessionUpdate") == "current_model_update" and update.get("modelId"):
+            r = self.sessions[sid]
+            models = dict(r.get("models") or {}, currentModelId=update["modelId"])
+            self.sessions[sid] = dict(r, models=models)
 
     def _to_client(self, data):
         if self.client is None:
@@ -150,12 +184,22 @@ class Host:
             conn, _ = srv.accept()
             with self.lock:
                 if self.client is not None:
-                    self._drop(self.client)
+                    old = self.client
+                    try:
+                        old.sendall(b'{"agyhost_event": "replaced"}\n')
+                    except OSError:
+                        pass
+                    self._drop(old)
                 self.client = conn
                 self.gen += 1
                 gen = self.gen
                 hello = {"agyhost": {"pid": self.proc.pid, "host": os.getpid(), "cwd": self.cwd, "binary": self.binary,
-                                     "started": self.started, "init": self.init, "sessions": self.sessions}}
+                                     "started": self.started, "init": self.init, "sessions": self.sessions,
+                                     "active_prompts": self._active_prompts(),
+                                     # The account it signs in with, which the runner checks against its list: the
+                                     # Claude keychain slot, and for agy the HOME holding the Google login.
+                                     "account_dir": os.environ.get("CLAUDE_SECURESTORAGE_CONFIG_DIR") or "",
+                                     "home": HOME}}
                 self._to_client((json.dumps(hello, ensure_ascii=False) + "\n").encode())
                 for line in list(self.asks.values()):
                     self._to_client(line)
@@ -174,7 +218,7 @@ class Host:
                         break
                     if "method" in msg and "id" in msg:
                         self.next_id += 1
-                        self.calls[self.next_id] = (gen, msg["id"], msg["method"], msg.get("params") or {})
+                        self.calls[self.next_id] = (gen, msg["id"], msg["method"], msg.get("params") or {}, time.time())
                         msg["id"] = self.next_id
                         line = (json.dumps(msg, ensure_ascii=False) + "\n").encode()
                     elif "id" in msg:

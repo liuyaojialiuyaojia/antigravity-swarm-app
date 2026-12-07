@@ -17,12 +17,16 @@
   box.style.cssText = "position:absolute;left:0;top:0;width:100%;height:100%;visibility:hidden;pointer-events:none;z-index:-1";
   let w = 0, h = 0;
   let sizeChanged = () => {};
+  const notify = () => {
+    window.dispatchEvent(new Event("swarm:viewport"));
+  };
   const apply = (nw, nh) => {
     if (nw === w && nh === h) return;
     w = nw; h = nh;
     root.style.setProperty("--vp-w", `${nw}px`);
     root.style.setProperty("--vp-h", `${nh}px`);
     sizeChanged();
+    notify();
   };
   new ResizeObserver((entries) => {
     const r = entries[entries.length - 1].contentRect;
@@ -64,6 +68,7 @@
     if (t === top) return;
     top = t;
     root.style.setProperty("--vv-top", `${t}px`);
+    notify();
   };
   const frame = () => {
     offset();

@@ -9,7 +9,6 @@ CREATE TABLE IF NOT EXISTS sessions (
   archived INTEGER NOT NULL, worker INTEGER NOT NULL, sort REAL NOT NULL, stamp TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS items (session TEXT NOT NULL, id TEXT NOT NULL, ord REAL NOT NULL, body TEXT NOT NULL, PRIMARY KEY (session, id)) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS items_ord ON items (session, ord);
-CREATE TABLE IF NOT EXISTS meta (machine TEXT PRIMARY KEY, body TEXT NOT NULL);
 `;
 
 /** One request of the uplink: a conversation's record and a run of its items. `first` starts the conversation over. */
@@ -46,11 +45,6 @@ export class Mirror {
     return { items: this.all("SELECT count(*) AS n FROM items WHERE session = ?", p.id)[0].n };
   }
 
-  /** What a runner's GET /v1/sessions carries besides the conversations: his sections and the app's shared switches. */
-  setMeta(machine: string, body: Row): void {
-    this.sql.exec("INSERT OR REPLACE INTO meta (machine, body) VALUES (?, ?)", machine, JSON.stringify(body));
-  }
-
   // The same answers a runner gives, from the copy, for when its machine is off -----------------------
 
   /** `except`: the machines that answered for themselves. */
@@ -58,11 +52,14 @@ export class Mirror {
     // Like a runner, the list leaves out conversations nothing was ever said in.
     const rows = this.all("SELECT summary, archived, machine FROM sessions s WHERE worker = 0 AND (archived = 1 OR EXISTS (SELECT 1 FROM items i WHERE i.session = s.id)) ORDER BY sort DESC")
       .filter((r) => !except.includes(r.machine));
-    const summaries = (archived: number) => rows.filter((r) => r.archived === archived).map((r) => JSON.parse(r.summary));
+    // A copied row's asking workers are as old as the copy: only a live runner's `asking` counts.
+    const summaries = (archived: number) => rows.filter((r) => r.archived === archived).map((r) => {
+      const { asking_workers: _, ...row } = JSON.parse(r.summary);
+      return row;
+    });
     const open = summaries(0);
     open.sort((a, b) => Number(!a.pinned) - Number(!b.pinned) || (a.pinned ? (Number(a.pinned_at) || 0) - (Number(b.pinned_at) || 0) : 0));
-    const meta = this.all("SELECT body FROM meta LIMIT 1")[0];
-    return { boot: "hub", seq: 0, sessions: open, archived: summaries(1), sections: [], prefs: {}, appPrefs: {}, ...(meta ? JSON.parse(meta.body) : {}) };
+    return { boot: "hub", seq: 0, sessions: open, archived: summaries(1), sections: [], appPrefs: {} };
   }
 
   /** One conversation with the newest `limit` items older than `before` (an item id or an ord), as a runner pages them. */
@@ -135,4 +132,25 @@ export function mergeSessionLists(primary: Row, others: Row[], copies: Row): Row
     || (x.pinned ? (Number(x.pinned_at) || 0) - (Number(y.pinned_at) || 0) : at(y) - at(x)));
   archived.sort((x: any, y: any) => at(y) - at(x));
   return { ...primary, sessions, archived };
+}
+
+/** Every online runner lists the workers on its machine that wait on a question (`asking`, with their
+ *  coordinator). A coordinator's runner names only its own machine's on the row (`asking_workers`), so the
+ *  others are added here: the app floats them under the coordinator's row in the chat list, and lights it,
+ *  even before the coordinator's group was opened. `asking` itself is not passed on. */
+export function attachAskingWorkers(list: Row, answers: Row[]): Row {
+  const rows = new Map<string, any>();
+  for (const row of Array.isArray(list.sessions) ? list.sessions : []) if (typeof row?.id === "string") rows.set(row.id, row);
+  for (const answer of answers) {
+    for (const entry of Array.isArray(answer?.asking) ? answer.asking : []) {
+      const row = rows.get(String(entry?.swarm ?? ""));
+      const id = typeof entry?.id === "string" ? entry.id : "";
+      if (!row || !id || id === row.id) continue;
+      const have: any[] = Array.isArray(row.asking_workers) ? row.asking_workers : [];
+      if (!have.some((w) => w?.id === id)) row.asking_workers = [...have, { id, name: String(entry.name || "worker") }];
+      row.waiting_on_you = true;
+    }
+  }
+  const { asking: _, ...rest } = list;
+  return rest;
 }

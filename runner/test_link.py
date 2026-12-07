@@ -10,6 +10,8 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
+import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -71,6 +73,13 @@ class Local(BaseHTTPRequestHandler):
     looks = 0
     own = False  # a turn started from the app is running in h1
     late = False  # h1 already had a turn, and his new message reaches the transcript only after the first look
+    own_error = None  # optional error item text emitted once h1 finishes
+    next_session_id = "h1"  # id returned by POST /v1/sessions
+    custom_items = None  # optional callable(sid, looks) -> (working, items)
+    account = "claude-code"
+    model_posts = []
+    error_posts = []
+    model_status = 200  # what POST /model answers
 
     def do_GET(self):
         if self.path.startswith("/v1/events"):
@@ -90,16 +99,23 @@ class Local(BaseHTTPRequestHandler):
             self.send_response(200)
             self.end_headers()
             return self.wfile.write(json.dumps({"models": [], "claudeModels": [{"id": "default"}, {"id": "haiku"}], "claudeModel": "default"}).encode())
-        if self.path.startswith("/v1/sessions/h1"):
+        if self.path.startswith("/v1/sessions/"):
+            sid = self.path.split("/v1/sessions/", 1)[1].split("?", 1)[0].split("/", 1)[0]
             # A conversation: at work for two looks, then resting with a tool step and an answer.
             Local.looks += 1
-            items = [{"id": "s1", "kind": "user", "text": "hi"}, {"id": "s2", "kind": "tool", "tool": {"name": "run", "summary": "ls"}},
-                     {"id": "s3", "kind": "agent", "text": "done"}]
-            if Local.late:
-                items = [{"id": "s0", "kind": "agent", "text": "draft ready"}] + items[:0 if Local.looks == 1 else Local.looks + 1]
+            if Local.custom_items is not None:
+                working, items = Local.custom_items(sid, Local.looks)
             else:
-                items = items[:Local.looks + 1]
-            body = {"title": "T", "model": "m", "working": Local.looks < 3, "items": items}
+                items = [{"id": "s1", "kind": "user", "text": "hi"}, {"id": "s2", "kind": "tool", "tool": {"name": "run", "summary": "ls"}},
+                         {"id": "s3", "kind": "agent", "text": "done"}]
+                if Local.late:
+                    items = [{"id": "s0", "kind": "agent", "text": "draft ready"}] + items[:0 if Local.looks == 1 else Local.looks + 1]
+                else:
+                    items = items[:Local.looks + 1]
+                if Local.own_error and Local.looks >= 3:
+                    items = items + [{"id": "err1", "kind": "error", "text": Local.own_error, "live": True}]
+                working = Local.looks < 3
+            body = {"title": "T", "model": "m", "account": Local.account, "working": working, "items": items}
             self.send_response(200)
             self.end_headers()
             return self.wfile.write(json.dumps({"session": body}).encode())
@@ -114,7 +130,24 @@ class Local(BaseHTTPRequestHandler):
             Local.made = json.loads(body)
             self.send_response(200)
             self.end_headers()
-            return self.wfile.write(b'{"session": {"id": "h1"}}')
+            return self.wfile.write(json.dumps({"session": {"id": Local.next_session_id}}).encode())
+        if self.path.endswith("/model"):
+            data = json.loads(body)
+            Local.model_posts.append((self.path, data))
+            if Local.model_status != 200:
+                self.send_response(Local.model_status)
+                self.end_headers()
+                return self.wfile.write(json.dumps({"error": "refused %d" % Local.model_status}).encode())
+            if data.get("engine"):
+                Local.account = data["engine"]
+            self.send_response(200)
+            self.end_headers()
+            return self.wfile.write(b'{"ok": true}')
+        if self.path.endswith("/error"):
+            Local.error_posts.append((self.path, json.loads(body)))
+            self.send_response(200)
+            self.end_headers()
+            return self.wfile.write(b'{"ok": true}')
         self.send_response(201)
         self.send_header("Content-Type", "application/json")
         self.end_headers()
@@ -153,6 +186,12 @@ class LinkTest(unittest.IsolatedAsyncioTestCase):
         threading.Thread(target=self.local.serve_forever, daemon=True).start()
         self.hub = FakeSwarmd()
         self.server = await asyncio.start_server(self.hub.serve, "127.0.0.1", 0)
+        self.addCleanup(setattr, link.services, "ENABLED", link.services.ENABLED)
+        self.addCleanup(setattr, link.services, "SUPERVISOR", link.services.SUPERVISOR)
+        self.addCleanup(setattr, link.state, "ENABLED", link.state.ENABLED)
+        link.services.ENABLED = False
+        link.services.SUPERVISOR = None
+        link.state.ENABLED = False
         link.HOME = home
         link.SWARMD = "ws://127.0.0.1:%d" % self.server.sockets[0].getsockname()[1]
         link.LOCAL = ("127.0.0.1", self.local.server_address[1])
@@ -173,6 +212,18 @@ class LinkTest(unittest.IsolatedAsyncioTestCase):
     async def test_hello_says_what_this_machine_offers(self):
         self.assertEqual(self.hello["engines"], {"claude-code": {"models": ["default", "haiku"], "default": "default"}})
         self.assertEqual(self.hello["busy"], [])
+        self.assertEqual(self.hello["always_on"], sys.platform.startswith("linux"))
+
+    async def test_handoff(self):
+        self.assertFalse(self.hello["on_demand"])
+        with mock.patch.object(link.os, "_exit") as exited, mock.patch.object(link.time, "sleep"):
+            self.hub.send({"type": "handoff"})
+            await self.hub.until("handed_off")
+            for _ in range(50):
+                if exited.called:
+                    break
+                await asyncio.sleep(0.02)
+            exited.assert_called_once_with(0)
 
     async def test_a_turn_is_the_runners_conversation_reported_as_steps(self):
         Local.looks = 0
@@ -181,7 +232,19 @@ class LinkTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((end["stop"], Local.made["agent"], Local.made["engine"]), ("end_turn", "a", "claude"))
         self.assertEqual(next(m for m in seen if m["type"] == "session")["session_id"], "h1")
         steps = {m["key"]: (m["role"], m.get("tool"), m["text"]) for m in seen if m["type"] == "step"}
-        self.assertEqual(steps, {"h-s2": ("tool", "run", "run\nls"), "h-s3": ("assistant", None, "done")})
+        self.assertEqual(steps, {"h-h1:s2": ("tool", "run", "run\nls"), "h-h1:s3": ("assistant", None, "done")})
+
+    async def test_spawned_worker_metadata_is_forwarded_to_new_session(self):
+        Local.looks = 0
+        self.hub.send({"type": "send", "agent": "w", "turn": 1, "engine": "claude-code", "cwd": self.dir.name,
+                       "model": "default", "session_id": None, "text": "brief", "by": "brief",
+                       "worker": True, "swarm": "S-LEAD", "title": "置顶任务", "pinned": True})
+        end, _ = await self.hub.until("turn_end", 20)
+        self.assertEqual(end["stop"], "end_turn")
+        self.assertEqual(Local.made.get("worker"), True)
+        self.assertEqual(Local.made.get("swarm"), "S-LEAD")
+        self.assertEqual(Local.made.get("title"), "置顶任务")
+        self.assertEqual(Local.made.get("pinned"), True)
 
     async def test_a_turn_whose_input_never_reached_the_runner_says_so(self):
         dead = socket.socket()
@@ -195,6 +258,25 @@ class LinkTest(unittest.IsolatedAsyncioTestCase):
         end, _ = await self.hub.until("turn_end", 20)
         self.assertEqual((end["stop"], end["undelivered"]), ("error", True))
 
+    async def test_a_new_conversation_on_a_second_antigravity_account_starts_there(self):
+        self.hub.send({"type": "send", "agent": "a", "turn": 1, "engine": "antigravity-2", "cwd": self.dir.name,
+                       "model": "gemini-4-neon-high", "session_id": None, "text": "brief", "by": "brief"})
+        await self.hub.until("turn_end", 20)
+        self.assertEqual(Local.made.get("engine"), "antigravity-2")
+
+    async def test_a_runner_busy_switching_accounts_is_tried_again_and_a_permanent_refusal_is_not(self):
+        # 503: the conversation is still at work (a background task holds its prompt open); nothing was done.
+        self.addCleanup(setattr, Local, "model_status", 200)
+        Local.model_status = 503
+        self.start(1, "hi", session_id="h1")
+        end, _ = await self.hub.until("turn_end", 20)
+        self.assertEqual((end["stop"], end["undelivered"]), ("error", True))
+        # Anything else (an account this machine does not have) fails the same way every time: no resend.
+        Local.model_status = 502
+        self.start(2, "hi", session_id="h1")
+        end, _ = await self.hub.until("turn_end", 20)
+        self.assertEqual((end["stop"], end["undelivered"]), ("error", False))
+
     async def test_a_turn_started_from_the_app_is_reported_too(self):
         Local.looks, Local.own = 0, True
         self.addCleanup(setattr, Local, "own", False)
@@ -202,7 +284,7 @@ class LinkTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([m["type"] for m in seen][0], "own_turn")
         self.assertTrue(all(m["session_id"] == "h1" and "agent" not in m for m in seen))
         steps = {m["key"]: (m["role"], m["text"]) for m in seen if m["type"] == "step"}
-        self.assertEqual(steps, {"h-s1": ("user", "hi"), "h-s2": ("tool", "run\nls"), "h-s3": ("assistant", "done")})
+        self.assertEqual(steps, {"h-h1:s1": ("user", "hi"), "h-h1:s2": ("tool", "run\nls"), "h-h1:s3": ("assistant", "done")})
 
     async def test_his_message_is_kept_when_it_reaches_the_transcript_after_the_turn_starts(self):
         Local.looks, Local.own, Local.late = 0, True, True
@@ -210,7 +292,88 @@ class LinkTest(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(setattr, Local, "late", False)
         _, seen = await self.hub.until("own_end", 20)
         steps = [(m["key"], m["role"]) for m in seen if m["type"] == "step"]
-        self.assertEqual(steps, [("h-s1", "user"), ("h-s2", "tool"), ("h-s3", "assistant")])
+        self.assertEqual(steps, [("h-h1:s1", "user"), ("h-h1:s2", "tool"), ("h-h1:s3", "assistant")])
+
+    async def test_step_keys_are_scoped_to_session_id(self):
+        self.addCleanup(setattr, Local, "next_session_id", "h1")
+        Local.looks, Local.next_session_id = 0, "h1"
+        self.start(1, "hi")
+        _, seen1 = await self.hub.until("turn_end", 20)
+        keys1 = sorted(m["key"] for m in seen1 if m["type"] == "step")
+
+        Local.looks, Local.next_session_id = 0, "h2"
+        self.start(2, "hi")
+        _, seen2 = await self.hub.until("turn_end", 20)
+        keys2 = sorted(m["key"] for m in seen2 if m["type"] == "step")
+
+        self.assertEqual(keys1, ["h-h1:s2", "h-h1:s3"])
+        self.assertEqual(keys2, ["h-h2:s2", "h-h2:s3"])
+
+    async def test_turn_captures_mid_turn_user_steer_without_duplicating_initial_prompt(self):
+        self.addCleanup(setattr, Local, "custom_items", None)
+
+        # 1) Direct prompt (by=None): initial user item matches m["text"] and is skipped, while a mid-turn app steer is kept.
+        def direct_with_steer(sid, looks):
+            items = [
+                {"id": "live-1", "kind": "user", "text": "hi", "live": True} if looks == 1
+                else {"id": "s1", "kind": "user", "text": "hi"},
+                {"id": "s2", "kind": "tool", "tool": {"name": "run", "summary": "ls"}},
+            ]
+            if looks == 2:
+                items.append({"id": "live-2", "kind": "user", "text": "wait, also check Y", "live": True})
+            elif looks >= 3:
+                items.append({"id": "s3", "kind": "user", "text": "wait, also check Y"})
+                items.append({"id": "s4", "kind": "agent", "text": "checked both"})
+            return looks < 3, items
+
+        Local.looks, Local.custom_items = 0, direct_with_steer
+        self.start(1, "hi")
+        _, seen = await self.hub.until("turn_end", 20)
+        steps = [(m["key"], m["role"], m["text"]) for m in seen if m["type"] == "step"]
+        self.assertEqual(steps, [
+            ("h-h1:s2", "tool", "run\nls"),
+            ("h-h1:s3", "user", "wait, also check Y"),
+            ("h-h1:s4", "assistant", "checked both"),
+        ])
+
+        # 2) Board wake (by="board"): initial prompt is kind="inbox", mid-turn steer is kind="user" and kept.
+        def board_with_steer(sid, looks):
+            items = [{"id": "s1", "kind": "inbox", "text": "board post"}]
+            if looks >= 2:
+                items.append({"id": "s2", "kind": "user", "text": "stop and pivot"})
+                items.append({"id": "s3", "kind": "agent", "text": "pivoted"})
+            return looks < 2, items
+
+        Local.looks, Local.custom_items = 0, board_with_steer
+        self.hub.send({"type": "send", "agent": "a", "turn": 2, "engine": "claude-code", "cwd": self.dir.name,
+                       "model": "default", "session_id": None, "text": "board post", "by": "board"})
+        _, seen2 = await self.hub.until("turn_end", 20)
+        steps2 = [(m["key"], m["role"], m["text"]) for m in seen2 if m["type"] == "step"]
+        self.assertEqual(steps2, [
+            ("h-h1:s2", "user", "stop and pivot"),
+            ("h-h1:s3", "assistant", "pivoted"),
+        ])
+
+    async def test_own_turn_keeps_user_prompt_when_agent_already_streaming_live_reply(self):
+        self.addCleanup(setattr, Local, "own", False)
+        self.addCleanup(setattr, Local, "custom_items", None)
+
+        def streaming_on_first_look(sid, looks):
+            items = [
+                {"id": "s0", "kind": "agent", "text": "previous turn reply"},
+                {"id": "s1", "kind": "user", "text": "fix this now"},
+                {"id": "live-9", "kind": "agent", "text": "on it...", "live": True} if looks < 3
+                else {"id": "s2", "kind": "agent", "text": "all fixed"},
+            ]
+            return looks < 3, items
+
+        Local.looks, Local.own, Local.custom_items = 0, True, streaming_on_first_look
+        _, seen = await self.hub.until("own_end", 20)
+        steps = [(m["key"], m["role"], m["text"]) for m in seen if m["type"] == "step"]
+        self.assertEqual(steps, [
+            ("h-h1:s1", "user", "fix this now"),
+            ("h-h1:s2", "assistant", "all fixed"),
+        ])
 
     async def test_app_requests_are_carried_to_the_runner(self):
         self.hub.send({"type": "http", "id": 7, "method": "GET", "path": "/v1/sessions?x=1", "chunks": 0})
@@ -233,6 +396,235 @@ class LinkTest(unittest.IsolatedAsyncioTestCase):
         _, seen = await self.hub.until("http_end")
         bodies = [base64.b64decode(m["data"]) for m in seen if m["type"] == "http_body"]
         self.assertEqual(bodies, [b'data: {"n": 1}\n\ndata: {"n": 2}\n\n'])
+
+    async def test_a_swarmd_that_inflates_gets_answers_deflated(self):
+        """`z` on the request: every piece of the answer is deflated, and each event batch inflates on arrival."""
+        self.hub.send({"type": "http", "id": 10, "method": "GET", "path": "/v1/sessions?x=2", "chunks": 0, "z": 1})
+        _, seen = await self.hub.until("http_end")
+        head = next(m for m in seen if m["type"] == "http_head")
+        pieces = [m for m in seen if m["type"] == "http_body"]
+        self.assertEqual((head["z"], {m["z"] for m in pieces}), (1, {1}))
+        inflate = zlib.decompressobj(-15)
+        self.assertEqual(json.loads(b"".join(inflate.decompress(base64.b64decode(m["data"])) for m in pieces)), {"path": "/v1/sessions?x=2"})
+        self.hub.send({"type": "http", "id": 11, "method": "GET", "path": "/v1/events?v=3", "chunks": 0, "z": 1})
+        _, seen = await self.hub.until("http_end")
+        inflate = zlib.decompressobj(-15)
+        batches = [inflate.decompress(base64.b64decode(m["data"])) for m in seen if m["type"] == "http_body"]
+        self.assertEqual(batches[0], b'data: {"n": 1}\n\ndata: {"n": 2}\n\n')
+
+    async def test_set_engine_and_turn_switch_claude_account_in_place(self):
+        Local.model_posts = []
+        Local.account = "claude-code"
+        self.addCleanup(setattr, Local, "account", "claude-code")
+        self.hub.send({"type": "set_engine", "session_id": "h1", "engine": "claude-code-2", "model": "haiku"})
+        for _ in range(50):
+            if Local.model_posts:
+                break
+            await asyncio.sleep(0.05)
+        self.assertEqual(Local.model_posts, [("/v1/sessions/h1/model", {"engine": "claude-code-2", "model": "haiku", "lazy": True})])
+
+        # Fallback at turn time when the session is still on the previous account (e.g. updated while busy).
+        Local.model_posts = []
+        Local.account = "claude-code"
+        Local.looks = 0
+        self.hub.send({"type": "send", "agent": "a", "turn": 2, "engine": "claude-code-2", "cwd": self.dir.name,
+                       "model": "m", "session_id": "h1", "text": "continue"})
+        end, _ = await self.hub.until("turn_end", 20)
+        self.assertEqual(end["stop"], "end_turn")
+        self.assertEqual(Local.model_posts, [("/v1/sessions/h1/model", {"model": "m", "engine": "claude-code-2"})])
+
+    async def test_environment_config_push_triggers_coalesced_bootstrap_refresh(self):
+        runs_file = os.path.join(self.dir.name, "runs.log")
+        gate_file = os.path.join(self.dir.name, "gate")
+        started_file = os.path.join(self.dir.name, "started")
+        script = os.path.join(self.dir.name, "fake_bootstrap.py")
+        with open(script, "w") as f:
+            f.write(
+                "import os, sys, time\n"
+                f"runs, gate, started = {runs_file!r}, {gate_file!r}, {started_file!r}\n"
+                "first = not os.path.exists(started)\n"
+                "open(started, 'a').write('1\\n')\n"
+                "if first:\n"
+                "    deadline = time.monotonic() + 5\n"
+                "    while not os.path.exists(gate) and time.monotonic() < deadline:\n"
+                "        time.sleep(0.02)\n"
+                "open(runs, 'a').write(' '.join(sys.argv[1:]) + '\\n')\n"
+                "print('aligned')\n"
+            )
+        self.addCleanup(setattr, link, "BOOTSTRAP", link.BOOTSTRAP)
+        link.BOOTSTRAP = script
+
+        # Non-environment configs are ignored.
+        self.hub.send({"type": "config", "name": "other", "version": 1})
+        await asyncio.sleep(0.1)
+        self.assertFalse(os.path.exists(started_file))
+
+        # Burst of environment pushes while the first run is in progress collapses into one follow-up run.
+        self.hub.send({"type": "config", "name": "environment", "version": 2})
+        for _ in range(100):
+            if os.path.exists(started_file):
+                break
+            await asyncio.sleep(0.02)
+        self.assertTrue(os.path.exists(started_file))
+        self.hub.send({"type": "config", "name": "environment", "version": 3})
+        self.hub.send({"type": "config", "name": "environment", "version": 4})
+        self.hub.send({"type": "config", "name": "environment", "version": 5})
+        await asyncio.sleep(0.1)
+        # First run is still blocked on gate; no concurrent second run started yet.
+        with open(started_file) as f:
+            self.assertEqual(len(f.read().splitlines()), 1)
+
+        with open(gate_file, "w") as f:
+            f.write("go\n")
+        for _ in range(150):
+            if os.path.exists(runs_file) and len(open(runs_file).read().splitlines()) >= 2:
+                break
+            await asyncio.sleep(0.02)
+        await asyncio.sleep(0.1)
+        with open(runs_file) as f:
+            lines = f.read().splitlines()
+        self.assertEqual(lines, ["--refresh", "--refresh"])
+
+    async def test_environment_config_push_noop_without_bootstrap(self):
+        self.addCleanup(setattr, link, "BOOTSTRAP", link.BOOTSTRAP)
+        link.BOOTSTRAP = os.path.join(self.dir.name, "missing_bootstrap.py")
+        with mock.patch.object(link.subprocess, "run") as run_mock:
+            self.hub.send({"type": "config", "name": "environment", "version": 9})
+            await asyncio.sleep(0.1)
+            run_mock.assert_not_called()
+
+    async def test_own_turn_reports_agy_restarted_error_in_own_end(self):
+        Local.looks, Local.own, Local.own_error = 0, True, "agy restarted"
+        self.addCleanup(setattr, Local, "own", False)
+        self.addCleanup(setattr, Local, "own_error", None)
+        end, _ = await self.hub.until("own_end", 20)
+        self.assertEqual(end["session_id"], "h1")
+        self.assertEqual(end.get("stop"), "error")
+        self.assertEqual(end.get("error"), "agy restarted")
+
+    async def test_an_error_the_retry_answered_does_not_fail_the_turn(self):
+        # app-bugs#178: agy wrote attempt 1's error while working, retried, and answered; the runner then drops the error.
+        self.addCleanup(setattr, Local, "custom_items", None)
+
+        def retried(sid, looks):
+            items = [{"id": "s1", "kind": "inbox", "text": "board post"}]
+            if looks in (2, 3):
+                items.append({"id": "s2", "kind": "error", "text": "API error (attempt 1): EOF"})
+            if looks >= 4:
+                items.append({"id": "s4", "kind": "agent", "text": "done"})
+            return looks < 5, items
+
+        Local.looks, Local.custom_items = 0, retried
+        self.hub.send({"type": "send", "agent": "a", "turn": 1, "engine": "claude-code", "cwd": self.dir.name,
+                       "model": "default", "session_id": None, "text": "board post", "by": "board"})
+        end, seen = await self.hub.until("turn_end", 30)
+        self.assertEqual((end["stop"], end["error"]), ("end_turn", None))
+        self.assertEqual([(m["key"], m["text"]) for m in seen if m["type"] == "step"], [("h-h1:s4", "done")])
+
+    async def test_an_error_seen_in_a_rest_between_attempts_does_not_fail_the_turn(self):
+        self.addCleanup(setattr, Local, "custom_items", None)
+
+        def paused(sid, looks):
+            items = [{"id": "s1", "kind": "inbox", "text": "board post"}]
+            if 6 <= looks <= 8:  # agy rested for a look or two between attempt 1 and attempt 2
+                items.append({"id": "s2", "kind": "error", "text": "API error (attempt 1): EOF"})
+            if looks >= 9:
+                items.append({"id": "s4", "kind": "agent", "text": "NO_REPLY"})
+            return not (6 <= looks <= 7 or looks >= 10), items
+
+        Local.looks, Local.custom_items = 0, paused
+        self.hub.send({"type": "send", "agent": "a", "turn": 1, "engine": "claude-code", "cwd": self.dir.name,
+                       "model": "default", "session_id": None, "text": "board post", "by": "board"})
+        end, _ = await self.hub.until("turn_end", 30)
+        self.assertEqual((end["stop"], end["error"]), ("end_turn", None))
+
+    async def test_an_error_still_there_at_rest_fails_the_turn(self):
+        self.addCleanup(setattr, Local, "custom_items", None)
+
+        def failed(sid, looks):
+            items = [{"id": "s1", "kind": "inbox", "text": "board post"}]
+            if looks >= 2:
+                items.append({"id": "s2", "kind": "error", "text": "API error (attempt 1): EOF"})
+            if looks >= 3:
+                items.append({"id": "s3", "kind": "error", "text": "API error (attempt 2): EOF"})
+            return looks < 4, items
+
+        Local.looks, Local.custom_items = 0, failed
+        self.hub.send({"type": "send", "agent": "a", "turn": 1, "engine": "claude-code", "cwd": self.dir.name,
+                       "model": "default", "session_id": None, "text": "board post", "by": "board"})
+        end, _ = await self.hub.until("turn_end", 30)
+        self.assertEqual((end["stop"], end["error"]), ("error", "API error (attempt 2): EOF"))
+
+    async def test_error_message_from_swarmd_posts_to_session_error(self):
+        Local.error_posts.clear()
+        self.hub.send({"type": "error", "session": "h1", "text": "已停止自动续跑"})
+        for _ in range(50):
+            if Local.error_posts:
+                break
+            await asyncio.sleep(0.02)
+        self.assertEqual(Local.error_posts, [("/v1/sessions/h1/error", {"text": "已停止自动续跑"})])
+
+    async def test_hello_adopts_currently_working_sessions_into_own(self):
+        fresh = link.Link("box")
+        loop = asyncio.get_running_loop()
+        fresh.wake = asyncio.Event()
+        started = []
+
+        def fake_ask(method, path, body=None):
+            if path == "/v1/meta":
+                return {"models": [], "claudeModels": [{"id": "default"}], "claudeModel": "default"}
+            if path == "/v1/board":
+                return {"working": ["surviving-1"]}
+            return {}
+
+        with mock.patch.object(link, "ask", side_effect=fake_ask), \
+             mock.patch.object(fresh, "own_turn", side_effect=lambda sid, lp: started.append(sid)):
+            hello = fresh.hello(loop)
+            for _ in range(50):
+                if started:
+                    break
+                await asyncio.sleep(0.01)
+        self.assertEqual(hello["own"], ["surviving-1"])
+        self.assertEqual(started, ["surviving-1"])
+
+
+class ProxyTest(unittest.TestCase):
+    def test_proxy_for_follows_env_and_no_proxy(self):
+        env = {"https_proxy": "http://127.0.0.1:7890", "no_proxy": "localhost,.corp.example.com"}
+        with mock.patch.dict(os.environ, env, clear=True):
+            self.assertEqual(link.proxy_for("agentix.example.com"), ("127.0.0.1", 7890))
+            self.assertIsNone(link.proxy_for("internal.corp.example.com"))
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertIsNone(link.proxy_for("agentix.example.com"))
+
+    def test_tunnel_speaks_connect(self):
+        srv = socket.socket()
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        got = []
+
+        def proxy():
+            c, _ = srv.accept()
+            got.append(c.recv(4096))
+            c.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
+            got.append(c.recv(4096))
+            c.close()
+
+        t = threading.Thread(target=proxy)
+        t.start()
+        sock = link.tunnel(srv.getsockname(), "agentix.example.com", 443)
+        sock.sendall(b"hello")
+        t.join(5)
+        sock.close()
+        srv.close()
+        self.assertTrue(got[0].startswith(b"CONNECT agentix.example.com:443 HTTP/1.1\r\n"))
+        self.assertEqual(got[1], b"hello")
+
+    def test_fire_ask_ignores_not_found(self):
+        with mock.patch.object(link, "ask", side_effect=RuntimeError("not found")), \
+             mock.patch.object(link, "log") as log_mock:
+            link._fire_ask("POST", "/v1/sessions/old/organize", {"archived": True})
+            log_mock.assert_not_called()
 
 
 if __name__ == "__main__":

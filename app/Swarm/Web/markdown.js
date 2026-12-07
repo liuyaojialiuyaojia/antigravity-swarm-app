@@ -86,9 +86,19 @@
     }
     const qIdx = rest.indexOf("?");
     if (qIdx >= 0) rest = rest.slice(0, qIdx);
+    // file://cloud-host/home/… names the machine the file is on; it reaches the app as cloud-host:/home/….
+    let machine = "";
+    if (!rest.startsWith("/")) {
+      const slash = rest.indexOf("/");
+      if (slash <= 0) return null;
+      machine = rest.slice(0, slash);
+      rest = rest.slice(slash);
+      if (machine.toLowerCase() === "localhost") machine = "";
+    }
     let path = rest;
     try { path = decodeURIComponent(rest); } catch (_) {}
     if (!path) return null;
+    if (machine) path = `${machine}:${path}`;
     return { path, lineStart, lineEnd, href: trimmed };
   }
 
@@ -159,6 +169,26 @@
       `</div></div>`;
   }
 
+  function normalizePosixPath(baseDir, rel) {
+    const combined = rel.startsWith("/") ? rel : `${String(baseDir || "").replace(/\/+$/, "")}/${rel}`;
+    const out = [];
+    for (const seg of combined.split("/")) {
+      if (!seg || seg === ".") continue;
+      if (seg === "..") {
+        if (out.length) out.pop();
+      } else {
+        out.push(seg);
+      }
+    }
+    return "/" + out.join("/");
+  }
+
+  function localFsUrl(absPath, machine) {
+    const encoded = absPath.split("/").map((s, i) => (i === 0 ? "" : encodeURIComponent(s))).join("/");
+    const q = machine ? `?machine=${encodeURIComponent(machine)}` : "";
+    return `swarm://api/v1/fs${encoded}${q}`;
+  }
+
   function safeUrl(raw, kind) {
     const trimmed = String(raw ?? "").trim();
     if (!trimmed) return "";
@@ -166,6 +196,17 @@
       const brain = parseBrainPath(trimmed);
       if (brain) return brainMediaUrl(brain.convId, brain.relPath);
       if (/^(https?:|swarm:|blob:|data:image\/)/i.test(trimmed)) return trimmed;
+      if (/^file:\/\//i.test(trimmed)) {
+        const file = parseFileLink(trimmed);
+        if (file) {
+          const m = file.path.match(/^([A-Za-z0-9][\w.-]*):(\/.*)$/);
+          return localFsUrl(m ? m[2] : file.path, m ? m[1] : (api.fileMachine || ""));
+        }
+      }
+      if (api.fileBaseDir && !/^[a-z][a-z0-9+.-]*:/i.test(trimmed) && !trimmed.startsWith("//")) {
+        const clean = trimmed.split("#")[0].split("?")[0];
+        if (clean) return localFsUrl(normalizePosixPath(api.fileBaseDir, clean), api.fileMachine || "");
+      }
       if (trimmed.startsWith("/") && !trimmed.startsWith("//")) return trimmed;
       return "";
     }
@@ -194,6 +235,16 @@
       const chAttr = sidecar.channel ? ` data-open-swarm-channel="${escapeHtml(sidecar.channel)}"` : "";
       return `<a class="md-link-swarm" href="${escapeHtml(sidecar.href)}" data-open-swarm-target="${escapeHtml(sidecar.target)}"${seqAttr}${chAttr}>${label}</a>`;
     }
+    // cloud-host:/home/user/x.png: a file on a named machine, opened like file://cloud-host/home/user/x.png.
+    const onMachine = /^([a-z0-9][\w.-]*):(\/(?!\/).*)$/i.exec(unescaped);
+    if (onMachine && !/^(https?|file|mailto|tel|data|javascript|about|blob|conversation|swarm)$/i.test(onMachine[1])) {
+      const file = parseFileLink(`file://${onMachine[1]}${onMachine[2]}`);
+      if (file) {
+        const ls = file.lineStart ? ` data-line-start="${file.lineStart}"` : "";
+        const le = file.lineEnd ? ` data-line-end="${file.lineEnd}"` : "";
+        return `<a class="md-link-file" href="${escapeHtml(unescaped)}" data-open-file-path="${escapeHtml(file.path)}"${ls}${le}>${label}</a>`;
+      }
+    }
     if (/^file:\/\//i.test(unescaped)) {
       const brain = parseBrainPath(unescaped);
       if (brain) {
@@ -207,6 +258,33 @@
         return `<a class="md-link-file" href="${escapeHtml(file.href)}" data-open-file-path="${escapeHtml(file.path)}"${ls}${le}>${label}</a>`;
       }
       return label;
+    }
+    // Relative file links inside a local Markdown document (e.g. [Appendix](./appendix.md#L10-L20))
+    if (api.fileBaseDir && !/^[a-z][a-z0-9+.-]*:/i.test(unescaped) && !unescaped.startsWith("#") && !unescaped.startsWith("//")) {
+      let rest = unescaped;
+      let lineStart = null;
+      let lineEnd = null;
+      const hashIdx = rest.indexOf("#");
+      if (hashIdx >= 0) {
+        const frag = rest.slice(hashIdx + 1);
+        rest = rest.slice(0, hashIdx);
+        const lm = frag.match(/^L(\d+)(?:-L?(\d+))?$/i);
+        if (lm) {
+          lineStart = Number(lm[1]);
+          lineEnd = lm[2] ? Number(lm[2]) : null;
+        }
+      }
+      const qIdx = rest.indexOf("?");
+      if (qIdx >= 0) rest = rest.slice(0, qIdx);
+      let decoded = rest;
+      try { decoded = decodeURIComponent(rest); } catch (_) {}
+      if (decoded) {
+        const abs = normalizePosixPath(api.fileBaseDir, decoded);
+        const pathAttr = api.fileMachine ? `${api.fileMachine}:${abs}` : abs;
+        const ls = lineStart ? ` data-line-start="${lineStart}"` : "";
+        const le = lineEnd ? ` data-line-end="${lineEnd}"` : "";
+        return `<a class="md-link-file" href="file://${escapeHtml(abs)}" data-open-file-path="${escapeHtml(pathAttr)}"${ls}${le}>${label}</a>`;
+      }
     }
     const safe = safeUrl(unescaped, "link");
     if (!safe) return label;
@@ -262,32 +340,191 @@
     map.set(key, val);
   }
 
-  function highlight(code, lang) {
+  const KW_SQL = new Set([
+    "select", "from", "where", "join", "left", "right", "inner", "outer", "full", "on", "as",
+    "group", "by", "order", "having", "limit", "offset", "insert", "into", "values", "update",
+    "set", "delete", "create", "table", "index", "view", "drop", "alter", "add", "column",
+    "primary", "key", "foreign", "references", "not", "null", "and", "or", "in", "is", "like",
+    "between", "case", "when", "then", "else", "end", "distinct", "union", "all", "with", "exists",
+    "count", "sum", "avg", "min", "max", "asc", "desc", "without", "rowid", "if",
+  ]);
+
+  function tokenizeCode(code, lang) {
     const l = String(lang || "").toLowerCase().trim();
-    const canCache = code.length <= HIGHLIGHT_MAX_LEN;
-    const cacheKey = canCache ? `${l}\u0000${code}` : "";
-    if (canCache) {
-      const hit = lruGet(highlightCache, cacheKey);
-      if (hit !== undefined) return hit;
-    }
-    let result;
+    const tokens = [];
+    const push = (cls, text) => { if (text) tokens.push(cls ? { cls, text } : { cls: "", text }); };
+
     if (l === "diff" || l === "patch") {
-      result = highlightDiff(code);
-      if (canCache) lruSet(highlightCache, cacheKey, result, HIGHLIGHT_CACHE_MAX);
-      return result;
+      const lines = code.split("\n");
+      lines.forEach((line, idx) => {
+        if (line.startsWith("+") && !line.startsWith("+++")) push("tok-add", line);
+        else if (line.startsWith("-") && !line.startsWith("---")) push("tok-del", line);
+        else if (line.startsWith("@@")) push("tok-type", line);
+        else if (/^(diff --git|index |--- |\+\+\+ )/.test(line)) push("tok-com", line);
+        else push("", line);
+        if (idx < lines.length - 1) push("", "\n");
+      });
+      return tokens;
     }
-    if (l === "text" || l === "txt" || l === "plain") {
-      result = escapeHtml(code);
-      if (canCache) lruSet(highlightCache, cacheKey, result, HIGHLIGHT_CACHE_MAX);
-      return result;
+
+    if (l === "text" || l === "txt" || l === "plain" || l === "log") {
+      push("", code);
+      return tokens;
+    }
+
+    if (l === "md" || l === "markdown" || l === "mdx") {
+      const lines = code.split("\n");
+      let inFence = false;
+      lines.forEach((line, idx) => {
+        if (/^\s*(`{3,}|~{3,})/.test(line)) {
+          inFence = !inFence;
+          push("tok-kw", line);
+        } else if (inFence) {
+          push("tok-str", line);
+        } else if (/^\s*#{1,6}\s/.test(line)) {
+          const m = line.match(/^(\s*#{1,6}\s)(.*)$/);
+          push("tok-com", m[1]);
+          push("tok-type", m[2]);
+        } else if (/^\s*([-*_])(\s*\1){2,}\s*$/.test(line)) {
+          push("tok-com", line);
+        } else if (/^\s*>/.test(line)) {
+          push("tok-com", line);
+        } else {
+          let i = 0;
+          const n = line.length;
+          while (i < n) {
+            if (line[i] === "`") {
+              let j = line.indexOf("`", i + 1);
+              j = j === -1 ? n : j + 1;
+              push("tok-str", line.slice(i, j));
+              i = j;
+              continue;
+            }
+            if (line.slice(i, i + 2) === "**") {
+              const end = line.indexOf("**", i + 2);
+              if (end > i + 2) {
+                push("tok-com", "**");
+                push("tok-kw", line.slice(i + 2, end));
+                push("tok-com", "**");
+                i = end + 2;
+                continue;
+              }
+            }
+            let next = line.length;
+            const b = line.indexOf("`", i + 1);
+            const s = line.indexOf("**", i + 1);
+            if (b > i && b < next) next = b;
+            if (s > i && s < next) next = s;
+            push("", line.slice(i, next));
+            i = next;
+          }
+        }
+        if (idx < lines.length - 1) push("", "\n");
+      });
+      return tokens;
+    }
+
+    if (l === "html" || l === "htm" || l === "xml" || l === "svg") {
+      let i = 0;
+      const n = code.length;
+      while (i < n) {
+        if (code.startsWith("<!--", i)) {
+          let j = code.indexOf("-->", i + 4);
+          j = j === -1 ? n : j + 3;
+          push("tok-com", code.slice(i, j));
+          i = j;
+          continue;
+        }
+        if (code[i] === "<") {
+          let j = i + 1;
+          push("", "<");
+          if (code[j] === "/" || code[j] === "!" || code[j] === "?") {
+            push("tok-com", code[j]);
+            j += 1;
+          }
+          const tagStart = j;
+          while (j < n && /[A-Za-z0-9:_-]/.test(code[j])) j += 1;
+          if (j > tagStart) push("tok-kw", code.slice(tagStart, j));
+          while (j < n && code[j] !== ">") {
+            if (/\s/.test(code[j])) {
+              const ws = j;
+              while (j < n && /\s/.test(code[j])) j += 1;
+              push("", code.slice(ws, j));
+              continue;
+            }
+            if (code[j] === '"' || code[j] === "'") {
+              const q = code[j];
+              let k = j + 1;
+              while (k < n && code[k] !== q) k += 1;
+              k = Math.min(k + 1, n);
+              push("tok-str", code.slice(j, k));
+              j = k;
+              continue;
+            }
+            if (/[A-Za-z_:.-]/.test(code[j])) {
+              const a = j;
+              while (j < n && /[A-Za-z0-9_:.-]/.test(code[j])) j += 1;
+              push("tok-prop", code.slice(a, j));
+              continue;
+            }
+            push("", code[j]);
+            j += 1;
+          }
+          if (j < n && code[j] === ">") {
+            push("", ">");
+            j += 1;
+          }
+          i = j;
+          continue;
+        }
+        let next = code.indexOf("<", i + 1);
+        if (next === -1) next = n;
+        push("", code.slice(i, next));
+        i = next;
+      }
+      return tokens;
+    }
+
+    if (l === "yaml" || l === "yml" || l === "toml" || l === "ini") {
+      const lines = code.split("\n");
+      lines.forEach((line, idx) => {
+        const trimmed = line.trim();
+        if (trimmed.startsWith("#")) {
+          push("tok-com", line);
+        } else if ((l === "toml" || l === "ini") && /^\[.*\]$/.test(trimmed)) {
+          push("tok-type", line);
+        } else {
+          const kv = line.match(/^(\s*(?:-\s+)?)([A-Za-z0-9_.-]+)(\s*[:=])(.*)$/);
+          if (kv) {
+            push("", kv[1]);
+            push("tok-prop", kv[2]);
+            push("", kv[3]);
+            const rest = kv[4];
+            const hashAt = rest.search(/\s+#/);
+            const valPart = hashAt >= 0 ? rest.slice(0, hashAt) : rest;
+            const comPart = hashAt >= 0 ? rest.slice(hashAt) : "";
+            const vt = valPart.trim();
+            if (/^(true|false|null|~|yes|no)$/i.test(vt)) push("tok-kw", valPart);
+            else if (/^-?\d+(\.\d+)?$/.test(vt)) push("tok-num", valPart);
+            else if (/^["'].*["']$/.test(vt)) push("tok-str", valPart);
+            else push("", valPart);
+            if (comPart) push("tok-com", comPart);
+          } else {
+            push("", line);
+          }
+        }
+        if (idx < lines.length - 1) push("", "\n");
+      });
+      return tokens;
     }
 
     const isShell = l === "sh" || l === "bash" || l === "zsh" || l === "shell";
     const isPy = l === "py" || l === "python";
-    const isJson = l === "json";
+    const isJson = l === "json" || l === "jsonc" || l === "jsonl" || l === "ndjson";
+    const isSql = l === "sql";
+    const isCss = l === "css" || l === "scss";
     const kws = isShell ? KW_SH : KW_COMMON;
 
-    const out = [];
     let i = 0;
     const n = code.length;
 
@@ -296,19 +533,21 @@
       const next = code[i + 1];
 
       // Line comments
-      if ((!isJson && ch === "/" && next === "/") || ((isPy || isShell || l === "yaml" || l === "yml" || l === "toml") && ch === "#")) {
+      if ((!isJson && ch === "/" && next === "/") ||
+          (isSql && ch === "-" && next === "-") ||
+          ((isPy || isShell || l === "ruby" || l === "rb" || l === "r" || l === "dockerfile") && ch === "#")) {
         let j = code.indexOf("\n", i);
         if (j === -1) j = n;
-        out.push(`<span class="tok-com">${escapeHtml(code.slice(i, j))}</span>`);
+        push("tok-com", code.slice(i, j));
         i = j;
         continue;
       }
 
       // Block comments
-      if (!isJson && ch === "/" && next === "*") {
+      if ((l !== "json" && l !== "jsonl" && l !== "ndjson") && ch === "/" && next === "*") {
         let j = code.indexOf("*/", i + 2);
         j = j === -1 ? n : j + 2;
-        out.push(`<span class="tok-com">${escapeHtml(code.slice(i, j))}</span>`);
+        push("tok-com", code.slice(i, j));
         i = j;
         continue;
       }
@@ -318,7 +557,7 @@
         const delim = ch + ch + ch;
         let j = code.indexOf(delim, i + 3);
         j = j === -1 ? n : j + 3;
-        out.push(`<span class="tok-str">${escapeHtml(code.slice(i, j))}</span>`);
+        push("tok-str", code.slice(i, j));
         i = j;
         continue;
       }
@@ -333,17 +572,25 @@
           j += 1;
         }
         const raw = code.slice(i, j);
-        // JSON property keys
         if (isJson && ch === '"') {
           let k = j;
           while (k < n && (code[k] === " " || code[k] === "\t")) k += 1;
           if (code[k] === ":") {
-            out.push(`<span class="tok-prop">${escapeHtml(raw)}</span>`);
+            push("tok-prop", raw);
             i = j;
             continue;
           }
         }
-        out.push(`<span class="tok-str">${escapeHtml(raw)}</span>`);
+        push("tok-str", raw);
+        i = j;
+        continue;
+      }
+
+      // CSS custom properties / property names
+      if (isCss && ch === "-" && next === "-") {
+        let j = i + 2;
+        while (j < n && /[A-Za-z0-9_-]/.test(code[j])) j += 1;
+        push("tok-prop", code.slice(i, j));
         i = j;
         continue;
       }
@@ -360,16 +607,19 @@
             j += 1;
           }
         }
-        out.push(`<span class="tok-num">${escapeHtml(code.slice(i, j))}</span>`);
+        if (isCss) {
+          while (j < n && /[a-zA-Z%]/.test(code[j])) j += 1;
+        }
+        push("tok-num", code.slice(i, j));
         i = j;
         continue;
       }
 
-      // Decorators / Swift attributes
-      if (ch === "@" && /[A-Za-z_]/.test(next || "")) {
+      // Decorators / Swift attributes / CSS @rules
+      if (ch === "@" && /[A-Za-z_-]/.test(next || "")) {
         let j = i + 1;
-        while (j < n && /[A-Za-z0-9_]/.test(code[j])) j += 1;
-        out.push(`<span class="tok-kw">${escapeHtml(code.slice(i, j))}</span>`);
+        while (j < n && /[A-Za-z0-9_-]/.test(code[j])) j += 1;
+        push("tok-kw", code.slice(i, j));
         i = j;
         continue;
       }
@@ -377,28 +627,62 @@
       // Identifiers & keywords
       if (/[A-Za-z_$]/.test(ch)) {
         let j = i + 1;
-        while (j < n && /[A-Za-z0-9_$]/.test(code[j])) j += 1;
+        while (j < n && /[A-Za-z0-9_$-]/.test(code[j])) {
+          if (code[j] === "-" && !isCss) break;
+          j += 1;
+        }
         const word = code.slice(i, j);
-        if (kws.has(word)) {
-          out.push(`<span class="tok-kw">${escapeHtml(word)}</span>`);
+        if (isSql && KW_SQL.has(word.toLowerCase())) {
+          push("tok-kw", word);
+        } else if (isCss && code[j] === ":") {
+          push("tok-prop", word);
+        } else if (kws.has(word)) {
+          push("tok-kw", word);
         } else if (/^[A-Z][A-Za-z0-9_]*$/.test(word) && word.length > 1) {
-          out.push(`<span class="tok-type">${escapeHtml(word)}</span>`);
+          push("tok-type", word);
         } else if (code[j] === "(") {
-          out.push(`<span class="tok-fn">${escapeHtml(word)}</span>`);
+          push("tok-fn", word);
         } else {
-          out.push(escapeHtml(word));
+          push("", word);
         }
         i = j;
         continue;
       }
 
-      out.push(escapeHtml(ch));
+      push("", ch);
       i += 1;
     }
+    return tokens;
+  }
 
-    result = out.join("");
+  function highlight(code, lang) {
+    const l = String(lang || "").toLowerCase().trim();
+    const canCache = code.length <= HIGHLIGHT_MAX_LEN;
+    const cacheKey = canCache ? `${l}\u0000${code}` : "";
+    if (canCache) {
+      const hit = lruGet(highlightCache, cacheKey);
+      if (hit !== undefined) return hit;
+    }
+    const tokens = tokenizeCode(code, l);
+    const result = tokens.map((t) => (t.cls ? `<span class="${t.cls}">${escapeHtml(t.text)}</span>` : escapeHtml(t.text))).join("");
     if (canCache) lruSet(highlightCache, cacheKey, result, HIGHLIGHT_CACHE_MAX);
     return result;
+  }
+
+  /** Highlights full document once (preserving multi-line comments/strings) and splits into per-line HTML strings. */
+  function highlightLines(code, lang) {
+    const tokens = tokenizeCode(String(code ?? ""), lang);
+    const lines = [[]];
+    for (const tok of tokens) {
+      const parts = tok.text.split("\n");
+      for (let i = 0; i < parts.length; i += 1) {
+        if (i > 0) lines.push([]);
+        const p = parts[i];
+        if (!p) continue;
+        lines[lines.length - 1].push(tok.cls ? `<span class="${tok.cls}">${escapeHtml(p)}</span>` : escapeHtml(p));
+      }
+    }
+    return lines.map((parts) => parts.join(""));
   }
 
   // ---- Math -----------------------------------------------------------------
@@ -478,8 +762,8 @@
     // 1. Protect inline code spans first. A span that is nothing but an agent's @id shows as that
     // agent, like a bare @id (agents put mentions in backticks); any other code stays literal.
     let s = String(src ?? "").replace(/(`+)([^`]+?)\1/g, (_, _ticks, inner) => {
-      const at = api.mention && inner.trim().match(/^@([A-Za-z][\w-]*[A-Za-z0-9])$/);
-      const special = (at && api.mention(at[1])) || (api.inlineCode && api.inlineCode(inner));
+      const at = api.mention && inner.trim().match(/^@([A-Za-z0-9](?:[A-Za-z0-9_-]*[A-Za-z0-9])?)$/);
+      const special = at && api.mention(at[1]);
       return hold(special || `<code>${escapeHtml(inner)}</code>`);
     });
 
@@ -547,7 +831,7 @@
 
     // 5b. @id naming an agent shows as that agent (its mark and name), when the app knows it.
     if (api.mention) {
-      s = s.replace(/(^|[^\w@./&-])@([A-Za-z][\w-]*[A-Za-z0-9])/g, (m, pre, id) => {
+      s = s.replace(/(^|[^A-Za-z0-9_@./&#-])@([A-Za-z0-9](?:[A-Za-z0-9_-]*[A-Za-z0-9])?)/g, (m, pre, id) => {
         const html = api.mention(id);
         return html ? pre + hold(html) : m;
       });
@@ -688,7 +972,7 @@
     return id;
   }
   function blockCtxKey() {
-    return `${api.sessionId || ""}\u0001${api.allowDemoEmbed ? 1 : 0}\u0001${api.contextKey || ""}\u0001${fnId(api.inlineCode)}:${fnId(api.conversationLink)}:${fnId(api.mention)}`;
+    return `${api.sessionId || ""}\u0001${api.allowDemoEmbed ? 1 : 0}\u0001${api.contextKey || ""}\u0001${fnId(api.conversationLink)}:${fnId(api.mention)}`;
   }
   function cachedBlock(ctx, kind, raw, compute) {
     if (raw.length > BLOCK_MAX_LEN) return compute();
@@ -1233,23 +1517,24 @@
     }).join("\n");
   }
 
-  // inlineCode(text) may return HTML to show instead of a plain code span (the app links member names);
-  // conversationLink(id, labelHtml) the same for a [name](conversation://id) link; mention(id) for @id.
+  // conversationLink(id, labelHtml) returns HTML for a [name](conversation://id) link; mention(id) for @id.
   const api = {
     render,
     renderSource,
     renderBlocks,
     highlight,
+    highlightLines,
     escapeHtml,
     mathToTex,
     parseBrainPath,
     brainMediaUrl,
     renderMermaid,
-    inlineCode: null,
     conversationLink: null,
     mention: null,
     contextKey: "",
     sessionId: null,
+    fileBaseDir: "",
+    fileMachine: "",
     allowDemoEmbed: false,
   };
   window.SwarmMarkdown = api;

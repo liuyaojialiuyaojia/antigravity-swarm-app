@@ -83,11 +83,6 @@
     if (cur.some((l) => l.trim())) sections.push(cur.join("\n").trim());
     return sections;
   }
-  function thoughtNow(text) {
-    const sections = thoughtSections(text);
-    const last = sections[sections.length - 1] || "";
-    return (last.split("\n")[0] || "").replace(/\*\*/g, "").trim();
-  }
 
   function stepSummary(item) {
     if (item.kind === "thought") {
@@ -258,20 +253,6 @@
   }
   function normalizeItem(raw) {
     const item = Object.assign({}, raw);
-    // Tolerate alternate role/kind shapes from bridge
-    if (!item.kind && item.role) {
-      item.kind = item.role === "assistant" ? "agent" : item.role;
-    }
-    if (item.tool == null && (item.kind === "tool" || item.member)) {
-      if (item.title || item.detail || item.status || item.member) {
-        item.tool = {
-          name: item.title,
-          summary: item.detail,
-          status: item.status,
-          member: item.member,
-        };
-      }
-    }
     if (typeof item.ord !== "number") item.ord = 0;
     if (item.kind === "user" && typeof item.text === "string") item.text = stripVoiceRecording(item.text);
     return item;
@@ -282,6 +263,91 @@
   function stripVoiceRecording(text) {
     return text.indexOf("<voice-recording>") < 0 ? text
       : text.replace(/\s*<voice-recording>[\s\S]*?<\/voice-recording>\s*/g, "\n\n").trim();
+  }
+
+  const NO_REPLY_RE = /^[\s`*_]*NO_REPLY/;
+  const NO_REPLY_LINE_RE = /^[ \t]*[*_`]*NO_REPLY(?:[*_`]*[ \t.。!！]*$|(?=[A-Z]))/;
+  const NO_REPLY_TAIL_PREFIX_RE = /^[ \t]*[*_`]*([A-Z_]+)$/;
+  const FENCE_RE = /^[ \t]*(`{3,}|~{3,})/;
+  function isNoReply(text) {
+    return NO_REPLY_RE.test(String(text || ""));
+  }
+  function isStreamingNoReplyPrefix(text) {
+    const s = String(text || "").replace(/^[\s`*_]+/, "");
+    if (!s) return true;
+    return "NO_REPLY".startsWith(s) || s.startsWith("NO_REPLY");
+  }
+  function stripNoReplyLines(text, live) {
+    const raw = String(text || "");
+    if (!raw || isNoReply(raw)) return raw;
+    if (!raw.includes("NO_REPLY") && !live) return raw;
+    const lines = raw.split(/\r?\n/);
+    const out = [];
+    let fence = "";
+    let removed = false;
+    for (let i = 0; i < lines.length; i += 1) {
+      const line = lines[i];
+      const fm = FENCE_RE.exec(line);
+      if (fm) {
+        const mark = fm[1];
+        if (!fence) fence = mark[0].repeat(mark.length);
+        else if (line.trimStart().startsWith(fence) && !line.trimStart().slice(fence.length).trim()) fence = "";
+        out.push(line);
+        continue;
+      }
+      if (!fence) {
+        if (NO_REPLY_LINE_RE.test(line)) { removed = true; continue; }
+        if (live && i === lines.length - 1) {
+          const pm = NO_REPLY_TAIL_PREFIX_RE.exec(line);
+          if (pm && "NO_REPLY".startsWith(pm[1])) { removed = true; continue; }
+        }
+      }
+      out.push(line);
+    }
+    return removed ? out.join("\n").replace(/\n{3,}/g, "\n\n").trim() : raw;
+  }
+  function isProgressTool(it) {
+    if (!it || it.kind !== "tool" || !it.tool) return false;
+    if (Array.isArray(it.tool.act) && /^Updated? progress$/.test(it.tool.act[1] || "")) return true;
+    return /(?:^|__)(?:progress|progress_step)$/.test(String(it.tool.name || ""));
+  }
+
+  // When the agent's progress checklist shows in the conversation (both while working and while
+  // resting between turns):
+  // 1. Anchor gate: progress/progress_step must have run or updated since the user's most recent
+  //    message (`kind === "user"`, which for spawned workers is their brief bubble; for pure
+  //    board-only workers with no user message, their latest non-System board post). If the user sends
+  //    a new message and the agent only runs non-progress tools and waits, stale progress never
+  //    reappears. (Only if the anchor itself scrolled off the loaded window with `hasOlder` and no
+  //    visible reply exists in the window can active progress stay visible.)
+  // 2. Once touched after the anchor: show while working and while resting before any visible reply
+  //    (e.g. silent turns / scheduled wakes), or if updated again after a visible reply.
+  // 3. After a visible reply since the anchor: once all steps complete, fold away to the bare
+  //    resting avatar. While resting with active (working/pending) steps from that reply's turn,
+  //    keep showing the resting card until completion or the user's next message.
+  function shouldShowProgress(block, progress, steps) {
+    const rows = progressRows(progress);
+    if (!rows.length) return [];
+    if (block.after) return [];
+    const meta = block.progressMeta || {};
+    const updated = (progress && typeof progress.updated === "number") ? progress.updated : 0;
+    const hasActive = rows.some((r) => r.step && (r.step.status === "working" || r.step.status === "pending"));
+    const stepTouched = Boolean(steps && steps.some(isProgressTool));
+    const updatedAfterAnchor = updated > 0 && meta.anchorTs > 0 && updated > meta.anchorTs + 1;
+    const touchedSinceAnchor = Boolean(meta.touchedSinceAnchor || stepTouched || updatedAfterAnchor);
+    if (!touchedSinceAnchor) {
+      if (meta.anchorKind === "none" && meta.hasOlder && !meta.hasVisibleReply && hasActive) {
+        return rows;
+      }
+      return [];
+    }
+    if (!meta.hasVisibleReply) return rows;
+    if (meta.touchedSinceReply || stepTouched) return rows;
+    if (updated > 0 && meta.lastReplyTs > 0 && updated > meta.lastReplyTs + 1) return rows;
+    if (block.rest && hasActive && (meta.inLastReplyTurn || (updated > 0 && meta.lastReplyTurnStart > 0 && updated >= meta.lastReplyTurnStart - 5))) {
+      return rows;
+    }
+    return [];
   }
 
   function buildBlocks(items, working, phases) {
@@ -311,6 +377,67 @@
       flushRun();
       flat.push({ type: "board", id: `b:${items[0].id}`, items, posts, rows });
     }
+
+    // Anchor progress visibility at the user's most recent message (`kind === "user"`, or the initial
+    // brief for spawned workers). For pure board-only workers with no `user` message and the full
+    // transcript loaded (`!appState.hasOlder`), fall back to the most recent non-System `inbox`
+    // post (or the last `inbox` post if all are System).
+    let lastUserIdx = -1;
+    for (let i = items.length - 1; i >= 0; i -= 1) {
+      if (items[i].kind === "user") { lastUserIdx = i; break; }
+    }
+    let anchorIdx = lastUserIdx;
+    let anchorKind = lastUserIdx >= 0 ? "user" : "none";
+    if (anchorIdx < 0 && !appState.hasOlder) {
+      let lastInbox = -1;
+      for (let i = items.length - 1; i >= 0; i -= 1) {
+        if (items[i].kind !== "inbox") continue;
+        if (lastInbox < 0) lastInbox = i;
+        if (items[i].sender && items[i].sender !== "agentix") { anchorIdx = i; break; }
+      }
+      if (anchorIdx < 0) anchorIdx = lastInbox;
+      if (anchorIdx >= 0) anchorKind = "inbox";
+    }
+    const anchorTs = anchorIdx >= 0 ? (items[anchorIdx].ts || 0) : 0;
+
+    let lastProgressIdx = -1;
+    for (let i = items.length - 1; i > anchorIdx; i -= 1) {
+      if (isProgressTool(items[i])) { lastProgressIdx = i; break; }
+    }
+    const touchedSinceAnchor = lastProgressIdx > anchorIdx;
+
+    let lastVisibleIdx = -1;
+    for (let i = items.length - 1; i > anchorIdx; i -= 1) {
+      const it = items[i];
+      if (it.kind === "agent" && !it.live && String(it.text || "").trim() && !isNoReply(it.text)) {
+        lastVisibleIdx = i;
+        break;
+      }
+    }
+    const touchedSinceReply = lastVisibleIdx >= 0 ? lastProgressIdx > lastVisibleIdx : touchedSinceAnchor;
+    let progressInLastReplyTurn = false;
+    let lastReplyTurnStart = 0;
+    if (lastVisibleIdx >= 0) {
+      lastReplyTurnStart = items[lastVisibleIdx].ts || 0;
+      for (let i = lastVisibleIdx - 1; i > anchorIdx; i -= 1) {
+        const it = items[i];
+        if (it.ts && (!lastReplyTurnStart || it.ts < lastReplyTurnStart)) lastReplyTurnStart = it.ts;
+        if (isProgressTool(it)) progressInLastReplyTurn = true;
+        if (it.kind === "user" || it.kind === "inbox" || it.kind === "wake" || it.kind === "turn-break") break;
+      }
+    }
+    const progressTouched = touchedSinceAnchor;
+    const progressMeta = {
+      anchorKind,
+      anchorTs,
+      hasOlder: Boolean(appState.hasOlder),
+      touchedSinceAnchor,
+      touchedSinceReply,
+      inLastReplyTurn: progressInLastReplyTurn,
+      hasVisibleReply: lastVisibleIdx >= 0,
+      lastReplyTs: lastVisibleIdx >= 0 ? (items[lastVisibleIdx].ts || 0) : 0,
+      lastReplyTurnStart,
+    };
 
     for (const item of items) {
       switch (item.kind) {
@@ -386,14 +513,17 @@
           flushRun();
           flat.push({ type: "source", id: item.id, item, items: [item] });
           break;
-        case "agent":
-          // A reply that has not written anything yet is not there: the work area stays until its
-          // first words, which then start the moment the area gives way.
-          if (item.live && !String(item.text || "").trim()) break;
+        case "agent": {
+          // A reply that has not written anything yet (or is still matching a NO_REPLY prefix while
+          // streaming) is held back so the work area stays and "NO_" never flashes before collapsing.
+          if (item.live && isStreamingNoReplyPrefix(item.text)) break;
+          const cleaned = isNoReply(item.text) ? item.text : stripNoReplyLines(item.text, Boolean(item.live));
+          const normalized = cleaned === item.text ? item : Object.assign({}, item, { text: cleaned });
           flushBoard();
           flushRun();
-          flat.push({ type: "agent", id: item.id, item, items: [item] });
+          flat.push({ type: "agent", id: item.id, item: normalized, items: [normalized] });
           break;
+        }
         case "error":
           flushBoard();
           flushRun();
@@ -424,12 +554,19 @@
       if (!lastByPath.size) return list;
       return list.filter((b, idx) => b.type !== "artifact" || !b.artifact || !b.artifact.relPath || lastByPath.get(b.artifact.relPath) === idx);
     }
-    // Two message panels that only process stood between become one panel.
+    // Two message panels or failures that only process stood between become one block.
     function pushContent(b) {
       const prev = out[out.length - 1];
       if (b.type === "board" && prev && prev.type === "board" && prev.turn === b.turn) {
         out[out.length - 1] = Object.assign({}, prev, {
           items: prev.items.concat(b.items), posts: prev.posts.concat(b.posts), rows: prev.rows.concat(b.rows),
+        });
+        return;
+      }
+      if (b.type === "failure" && prev && prev.type === "failure" && prev.turn === b.turn) {
+        out[out.length - 1] = Object.assign({}, prev, {
+          item: b.item,
+          items: prev.items.concat(b.items),
         });
         return;
       }
@@ -444,6 +581,16 @@
     let opener = null;
     let openerItem = null;
     let openerTs = 0;
+    let openerSources = [];
+    let trailingSilent = [];
+    function popOrphanSource() {
+      const prev = out[out.length - 1];
+      if (prev && prev.type === "source" && prev.id === opener) {
+        out.pop();
+        return prev;
+      }
+      return null;
+    }
     // A turn's checklist is one block, where its first update_steps came, showing the latest list.
     function mergeChecklists(list, live) {
       const all = list.filter((b) => b.type === "checklist");
@@ -458,6 +605,7 @@
       // A turn the user stopped keeps its card, with Stopping and then Stopped as its newest line, until
       // the next message; what it said before the stop stays above it.
       if (stop) {
+        trailingSilent = [];
         const first = cur.find((b) => b.items && b.items.length);
         const from = first ? first.items[0].id : cur.length ? cur[0].id : opener || "";
         const rows = cur.filter((b) => b.type === "steps" || b.type === "board").flatMap((b) => b.items);
@@ -468,12 +616,24 @@
         const ts = cur.flatMap((b) => b.items || []).map((it) => it.ts || 0).filter(Boolean);
         out.push({ type: "live", id: "live", items: rows, from, joined, start: openerTs || (ts.length ? Math.min(...ts) : 0),
           phases: phases || stop.phases, stop: stop.failed ? "failed" : stop.done ? "stopped" : "stopping",
-          stopAt: stop.at, stopSecs: stop.done ? (stop.done - stop.at) / 1000 : null });
+          stopAt: stop.at, stopSecs: stop.done ? (stop.done - stop.at) / 1000 : null, progressTouched, progressMeta });
         return;
       }
-      // A message just sent shows its card at once, a single line, before anything has come.
+      // A turn that has started working (whether the user sent a message here, or another agent, a
+      // timer, a brief or another device woke it) shows its card at once before the first step.
       if (!cur.length) {
-        if (live && phases) out.push({ type: "live", id: "live", items: [], from: opener || "", joined: false, start: openerTs, phases });
+        if (live) {
+          out.push({ type: "live", id: "live", items: [], from: opener || "", opener: opener || "",
+          openerIds: [...new Set([opener, ...(openerSources || []).map((s) => s.id)].filter(Boolean))],
+          joined: false, start: openerTs, phases, waiting: !phases, progressTouched, progressMeta });
+        } else {
+          // A finished wake/turn with no steps and no reply leaves no orphan source line in the stream.
+          const popped = popOrphanSource();
+          if (popped) {
+            const ts = (popped.items || []).reduce((m, it) => Math.max(m, it.ts || 0), 0);
+            trailingSilent.push({ from: "", sources: popped.items || [], ts });
+          }
+        }
         return;
       }
       const first = cur.find((b) => b.items && b.items.length);
@@ -496,14 +656,17 @@
       // (it came in like any step), instead of the card going and a red line taking its place.
       const said = cur.filter((b) => b.type !== "steps" && b.type !== "board" && b.type !== "checklist");
       if (last && said.length && said.every((b) => b.type === "failure")) {
+        trailingSilent = [];
         const rows = cur.filter((b) => b.type === "steps" || b.type === "board").flatMap((b) => b.items);
         for (const b of cur) if (b.type === "checklist") pushContent(Object.assign(b, { turn: from }));
         const prev = out[out.length - 1];
         const joined = Boolean(prev && prev.type === "checklist" && prev.turn === from);
         if (joined) prev.joined = true;
         const ts = cur.flatMap((b) => b.items || []).map((it) => it.ts || 0).filter(Boolean);
-        out.push({ type: "live", id: "live", items: rows, from, joined, start: openerTs || (ts.length ? Math.min(...ts) : 0),
-          phases, errors: said.map((b) => b.item) });
+        out.push({ type: "live", id: "live", items: rows, from, opener: opener || "",
+          openerIds: [...new Set([opener, ...(openerSources || []).map((s) => s.id)].filter(Boolean))],
+          joined, start: openerTs || (ts.length ? Math.min(...ts) : 0),
+          phases, errors: said.map((b) => b.item), progressTouched, progressMeta });
         return;
       }
       if (live && (tail === "steps" || tail === "board" || tail === "checklist")) {
@@ -513,20 +676,41 @@
         // goes (the scroll spacer keeps its room for the text to fill) and the text keeps its
         // time and steps, so they do not come and go as working flips before the next message.
         const rows = cur.filter((b) => b.type === "steps" || b.type === "board").flatMap((b) => b.items);
-        for (const b of cur) if (b.type !== "steps" && b.type !== "board") pushContent(Object.assign(b, { turn: from }));
+        for (const b of cur) {
+          if (b.type === "steps" || b.type === "board") continue;
+          if (b.type === "agent" && (isNoReply(b.item.text) || !String(b.item.text || "").trim())) continue;
+          pushContent(Object.assign(b, { turn: from }));
+        }
         // A checklist right above the live area shares one pane with it.
         const prev = out[out.length - 1];
         const joined = Boolean(prev && prev.type === "checklist" && prev.turn === from);
         if (joined) prev.joined = true;
         const ts = cur.flatMap((b) => b.items || []).map((it) => it.ts || 0).filter(Boolean);
         const start = openerTs || (ts.length ? Math.min(...ts) : 0);
-        out.push({ type: "live", id: "live", items: rows, from, joined, start, phases });
+        out.push({ type: "live", id: "live", items: rows, from, opener: opener || "",
+          openerIds: [...new Set([opener, ...(openerSources || []).map((s) => s.id)].filter(Boolean))],
+          joined, start, phases, progressTouched, progressMeta });
         return;
       }
-      const content = cur.filter((b) => b.type !== "steps");
+      const agentBlocks = cur.filter((b) => b.type === "agent");
+      const lastAgent = agentBlocks[agentBlocks.length - 1];
+      const isSilentReply = Boolean(lastAgent && isNoReply(lastAgent.item.text));
+      // A turn whose final reply starts with NO_REPLY hides its agent text (even during the brief
+      // window before working flips to false) and folds into the resting avatar's status line.
+      const content = isSilentReply
+        ? cur.filter((b) => b.type !== "steps" && b.type !== "agent" && b.type !== "checklist")
+        : cur.filter((b) => b.type !== "steps" && !(b.type === "agent" && (isNoReply(b.item.text) || !String(b.item.text || "").trim())));
+      if (!content.length) {
+        const popped = (!live || isSilentReply) ? popOrphanSource() : null;
+        if (isSilentReply || (!live && (popped || process.length))) {
+          const ends = cur.flatMap((b) => b.items || []).map((it) => it.ts || 0).filter(Boolean);
+          const ts = ends.length ? Math.max(...ends) : openerTs;
+          trailingSilent.push({ from: process.length || isSilentReply ? from : "", sources: openerSources, ts });
+        }
+        return;
+      }
+      trailingSilent = [];
       for (const b of content) pushContent(Object.assign(b, { turn: from }));
-      // A turn that said nothing (interrupted, or steered by the next message) leaves no trace.
-      if (!content.length) return;
       out.push(meta());
       // Still working after what it wrote (the user, 2026-11-30: "working but no reasoning steps"): the
       // card rests while the text may be the turn's end, then says it is working (liveArea.update).
@@ -534,7 +718,7 @@
         const said = cur[cur.length - 1];
         const it = said.item || (said.items || [])[said.items ? said.items.length - 1 : 0] || {};
         out.push({ type: "live", id: "live", items: [], from, joined: false, start: 0, phases: null, rest: true,
-          after: `${it.id || said.id}:${String(it.text || "").length}` });
+          after: `${it.id || said.id}:${String(it.text || "").length}`, silent: [], progressTouched, progressMeta });
       }
     }
 
@@ -543,12 +727,15 @@
         closeTurn(false);
         opener = `${block.id}:`;
         openerTs = 0;
+        openerSources = [];
       } else if (block.type === "user" || block.type === "inbox" || block.type === "source") {
         closeTurn(false);
+        if (block.type === "user" || block.type === "inbox") trailingSilent = [];
         out.push(block);
         opener = block.id;
         openerItem = block.item || null;
         openerTs = (block.item && block.item.ts) || 0;
+        openerSources = block.type === "source" || block.type === "inbox" ? (block.items || []) : [];
       } else {
         turn.push(block);
       }
@@ -564,7 +751,8 @@
     // The agent's avatar stays at the end of the conversation: between turns and while it writes,
     // its card rests with no lines and no outline; the next steps come into that same card.
     if (appState.look && appState.look.shape && !out.some((b) => b.type === "live")) {
-      out.push({ type: "live", id: "live", items: [], from: "", joined: false, start: 0, phases: null, rest: true });
+      out.push({ type: "live", id: "live", items: [], from: "", joined: false, start: 0, phases: null, rest: true,
+        silent: trailingSilent, progressTouched, progressMeta });
     }
     return out;
   }
@@ -583,7 +771,6 @@
     readOnly: false,
     model: null,
     models: [],
-    target: null,
     members: [],
     // Every board agent's name by its id (from the app, `Mentions.labels`), for "@id" in sent messages.
     agentLabels: {},
@@ -592,7 +779,11 @@
     agentLooks: {},
     artifacts: [],
     progress: null,
+    liveSummary: null,
     look: null, // the conversation's own avatar ({shape, face, color, state, pose})
+    nextWake: null,
+    nextWakeTitle: null,
+    backgroundTasks: [],
     artifactKey: "",
     artifact: null,
     insetTop: 0,
@@ -607,8 +798,6 @@
     // Home state
     home: {
       mode: "chat",
-      folders: [],
-      selectedFolder: null,
       model: null,
       models: [],
       active: [],
@@ -999,32 +1188,7 @@
 
   function extractToolArtifact(item) {
     if (!item || item.kind !== "tool" || !item.tool) return null;
-    const t = item.tool;
-    let raw = t.artifact && typeof t.artifact === "object" ? t.artifact : null;
-    if (!raw && t.args) {
-      const toolName = String(t.name || "").split("/").pop();
-      if (toolName === "write_file" || toolName === "edit_file") {
-        try {
-          const parsed = typeof t.args === "string" ? JSON.parse(t.args) : t.args;
-          const meta = parsed && parsed.ArtifactMetadata;
-          const filePath = parsed && parsed.Path;
-          if (meta && meta.UserFacing === true && filePath) {
-            const brain = window.SwarmMarkdown.parseBrainPath(filePath);
-            if (brain) {
-              raw = {
-                name: brain.relPath.split("/").pop(),
-                relPath: brain.relPath,
-                kind: inferArtifactKind(brain.relPath),
-                userFacing: true,
-                requestFeedback: Boolean(meta.RequestFeedback),
-                url: window.SwarmMarkdown.brainMediaUrl(brain.convId, brain.relPath),
-                sessionId: brain.convId,
-              };
-            }
-          }
-        } catch (_) {}
-      }
-    }
+    const raw = item.tool.artifact && typeof item.tool.artifact === "object" ? item.tool.artifact : null;
     if (!raw || raw.userFacing === false) return null;
     const relPath = String(raw.relPath || raw.name || "").replace(/^\/+/, "");
     if (!relPath) return null;
@@ -1056,6 +1220,7 @@
 
   // Persistent UI states across incremental patches
   const openFolds = new Set();
+  const openQuoteFolds = new Set();
   const blockNodes = new Map(); // blockId -> { el, sig }
   const pendingNodes = new Map(); // itemId -> { el, sig, key }
   const itemSeenBatch = new Map(); // itemId -> batch number when first seen
@@ -1065,6 +1230,12 @@
   let transcriptEl = null;
   let stickToBottom = true;
   let olderFill = { session: null, waitingFor: undefined, since: 0, pages: 0 };
+  // Older items that arrived while the reader's finger or momentum still moved the page: the
+  // transcript keeps starting at this item until the page has settled (see holdOlder).
+  let olderHold = null;
+  let olderHoldTimer = 0;
+  let olderTimeoutTimer = 0;
+  let renderedFirst = null;
   let isAutoScrolling = false;
   let lastBlocks = [];
   let pendingRenderRaf = 0;
@@ -1080,6 +1251,7 @@
     // the spacer does not ease) left the whole screen blank until the chat was switched.
     floorTotal = 0;
     setFloor(0);
+    floorTotal = contentHeight();
     const top = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
     setScroll(top, smooth);
     stickToBottom = true;
@@ -1115,7 +1287,7 @@
   let ownScrollY = -1;     // where the page's own last write put it
   function setScroll(y, smooth) {
     isAutoScrolling = true;
-    window.scrollTo({ top: y, behavior: smooth ? "smooth" : "auto" });
+    window.scrollTo({ left: 0, top: y, behavior: smooth ? "smooth" : "auto" });
     lastScrollY = ownScrollY = window.scrollY;
     requestAnimationFrame(() => { isAutoScrolling = false; });
   }
@@ -1166,6 +1338,10 @@
     if (widthChanged) {
       lastViewportWidth = vw;
       maxViewportHeight = vh;
+      // Text reflowing at a new width (the window resized, the pane opened) is not content giving
+      // way: a conversation whose lines now fit wider must give the height back instead of keeping
+      // it as blank space under the turn. The pinned block holds the reading position through it.
+      if (appState.screen === "chat") { floorGiving = true; floorTotal = contentHeight(); setFloor(0); }
     } else if (hasNativeKb && !nativeKeyboard.open) {
       maxViewportHeight = innerH;
       document.documentElement.style.setProperty("--rest-height", `${Math.round(innerH)}px`);
@@ -1225,21 +1401,28 @@
     window.visualViewport.addEventListener("scroll", syncVisualViewport);
   }
 
-  // The pinned block: where it sat in the document, and the scroll position, when last seen. Reading
-  // further up it is the first block on screen; at the bottom it is the last one, so a turn folding
-  // its steps on screen keeps the latest message in place and what is above it moves down.
+  // The pinned blocks: where they sat in the document, and the scroll position, when last seen.
+  // Reading further up we anchor from the first visible block downward; at the bottom we anchor
+  // from the last content block upward, skipping ephemeral turn-source lines (which collapse away
+  // when a silent turn finishes) and keeping fallback anchors so a single removed/leaving block
+  // never drops the scroll anchor.
   let pin = null;
   function pinBlock() {
     pin = null;
     if (appState.screen !== "chat" || !transcriptEl) return;
-    const el = stickToBottom ? lastVisibleBlock() : firstVisibleBlock();
-    if (el) pin = { el, top: el.getBoundingClientRect().top + window.scrollY, y: window.scrollY };
+    const anchors = visiblePinAnchors(stickToBottom);
+    if (anchors.length) {
+      const y = window.scrollY;
+      pin = { anchors: anchors.map((el) => ({ el, top: el.getBoundingClientRect().top + y })), y };
+    }
   }
   // `lost`: the page just got shorter and WebKit pulled it back to its end. That is undone even while
   // the keyboard moves (the composer's bottom padding drops by the home indicator's 26pt once it is up).
   function holdPin(now, lost) {
-    if (!pin || touching || (settling(now) && !lost) || !pin.el.isConnected || pin.el.classList.contains("leaving")) return;
-    const moved = pin.el.getBoundingClientRect().top + window.scrollY - pin.top;
+    if (!pin || touching || (settling(now) && !lost)) return;
+    const anchor = pin.anchors.find((a) => a.el.isConnected && !a.el.classList.contains("leaving") && !a.el.classList.contains("kept"));
+    if (!anchor) return;
+    const moved = anchor.el.getBoundingClientRect().top + window.scrollY - anchor.top;
     // The spacer under the transcript keeps the page's height while new content fills it, which
     // would leave no room to scroll for a block growing above the pinned one: it grows by that much.
     const short = pin.y + moved - (document.documentElement.scrollHeight - window.innerHeight);
@@ -1250,14 +1433,41 @@
 
   // The spacer under the transcript.
   let floorEl = null;
-  // The conversation never gets shorter (the user): room that content gives up (the work area resting,
-  // composer lines) stays as the spacer until new content fills it, so nothing above slides down.
+  // The conversation never gets shorter while a turn runs (the user): room that content gives up (the
+  // work area resting, a progress list folding, the composer after a send) stays as the spacer until
+  // new content fills it, so nothing above slides down. It is never blank space the reader keeps:
+  // it holds only what the viewport can see, a draft box or a width reflow gives its room straight
+  // back, and once the turn is idle and still it eases to nothing (app-bugs#97: 385pt of blank
+  // stayed between the resting avatar and the composer).
   let floorTotal = 0;      // the page height the spacer keeps
+  let floorKeepUntil = 0;  // a composer that gets shorter until here is a send, not an edited draft
+  let floorLastN = -1;     // the content's height when it last changed
+  let floorSteadyAt = 0;   // when the content's height last stopped changing
+  // True from the spacer's first eased frame until anything else moves the page (new content, the
+  // reader scrolling): the scroll it causes arrives in its own time, up to 200ms later on a busy
+  // Mac, so what marks it is this state and not a window of milliseconds.
+  let floorEasing = false;
+  // True while the spacer is handing room back on purpose (cut away below the screen, a width
+  // reflow, the ease): until the content's height changes again, a page that got shorter got
+  // shorter because of this. Both reach the flight recorder, so a bug report reads the spacer's
+  // own work as what it is instead of as the page getting shorter under the reader (trace.js).
+  let floorGiving = false;
+  function tellTrace() {
+    if (window.SwarmTrace && window.SwarmTrace.spacer) window.SwarmTrace.spacer(floorGiving, floorEasing);
+  }
+  function setFloorEasing(on) {
+    floorEasing = on;
+    if (on) floorGiving = true;
+    tellTrace();
+  }
+  let lastComposerHeight = -1;
   function floorHeight() { return floorEl && floorEl.parentNode === root ? floorEl.offsetHeight : 0; }
   function contentHeight() { return document.documentElement.scrollHeight - floorHeight(); }
   function setFloor(h) {
     h = Math.max(0, Math.round(h));
-    if (h === floorHeight()) return;
+    const was = floorHeight();
+    if (h === was) return;
+    if (h < was && !floorGiving) { floorGiving = true; tellTrace(); }
     if (!floorEl) {
       floorEl = document.createElement("div");
       floorEl.setAttribute("aria-hidden", "true");
@@ -1265,20 +1475,76 @@
     if (floorEl.parentNode !== root) root.appendChild(floorEl);
     floorEl.style.height = `${h}px`;
   }
+  // Before an element shrinks or leaves in-flow layout, hand its room to the spacer first so
+  // documentElement.scrollHeight never dips during a synchronous layout (WebKit clamps scrollY).
+  let inRenderChat = false;
+  let smoothLiveUntil = 0;
+  function preserveFloor(delta) {
+    if (appState.screen !== "chat" || reduceMotion.matches || !(delta > 0.5)) return;
+    if (!inRenderChat) floorTotal = Math.max(floorTotal, contentHeight());
+    setFloor(floorHeight() + delta);
+  }
   function holdFloor(now) {
     const n = contentHeight();
+    if (now < smoothLiveUntil && stickToBottom && !document.querySelector(".leaving")) {
+      floorTotal = n;
+      floorLastN = n;
+      setFloor(0);
+      return false;
+    }
+    if (Math.abs(n - floorLastN) > 0.5) {
+      floorLastN = n;
+      floorSteadyAt = now;
+      floorEasing = false;
+      floorGiving = false;
+      tellTrace();
+    }
     if (appState.screen !== "chat" || reduceMotion.matches || n >= floorTotal) {
       floorTotal = n;
       setFloor(0);
       return false;
     }
-    // The spacer stands in for a block or two that just went (a work area, composer lines), never a
-    // screenful: a resync that dropped a long stretch of messages made it thousands of points tall,
-    // and anything that scrolled into it showed an empty chat.
-    floorTotal = Math.min(floorTotal, n + window.innerHeight * 0.4);
+    const wanted = floorTotal;
+    // The spacer stands in for a block or two that just went (a work area, progress list, composer
+    // lines), never a whole screenful: a resync that dropped many messages must not leave a blank page.
+    floorTotal = Math.min(floorTotal, n + window.innerHeight * 0.6);
+    // All the spacer has to do is keep the page's end below the viewport's, so WebKit never pulls
+    // the view back: what sits under the viewport is blank space nobody needs. Scrolling up cuts it
+    // away in the same frame (the cut is all below the screen, so nothing visible moves) and coming
+    // back down lands on the conversation's end instead of scrolling into a blank page.
+    // The position to keep is the pinned one, not where the view sits: WebKit has already pulled it
+    // back by then, and cutting to there would leave holdPin nothing to put it back with.
+    const keepY = pin ? Math.max(pin.y, window.scrollY) : window.scrollY;
+    floorTotal = Math.min(floorTotal, Math.max(n, keepY + window.innerHeight));
+    // A cap that bit is the page giving room back on purpose, even when the spacer itself grows
+    // (an element still folding away takes more room than the cap leaves it).
+    if (floorTotal < wanted - 0.5 && !floorGiving) { floorGiving = true; tellTrace(); }
     const lost = floorTotal - n > floorHeight() + 0.5;
     setFloor(floorTotal - n);
     return lost;
+  }
+  // The turn is over: the spacer gives the room back. Once nothing works, nothing is leaving, the
+  // content has held its height for a moment and the reader is not scrolling, it eases to nothing
+  // (at most 18px a frame, so the conversation settles down instead of snapping) and the page
+  // follows it down. While a turn works, a card collapses or a send lands, it stays put: that is
+  // what keeps the text being read from moving.
+  function easeFloor(now) {
+    const h = floorHeight();
+    if (h <= 0 || appState.screen !== "chat" || reduceMotion.matches) return;
+    if (appState.working || arriveUntil || now < snapUntil || now < floorKeepUntil) return;
+    // A block still folding away is the turn still collapsing, even when it no longer changes the
+    // page's height (a row inside the card): it holds the clock back, so the ease starts a clear
+    // beat after the collapse has finished instead of blending into its last frames.
+    if (document.querySelector(".leaving")) { floorSteadyAt = now; return; }
+    if (now - floorSteadyAt < 400 || settling(now)) return;
+    const n = contentHeight();
+    // Per frame, not per millisecond: what must not jump is the frame the reader sees.
+    floorTotal = Math.max(n, floorTotal - Math.max(2, Math.min(18, h * 0.12)));
+    if (!floorEasing) setFloorEasing(true);
+    setFloor(floorTotal - n);
+    const end = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
+    if (window.scrollY > end + 0.5) setScroll(end);
+    pinBlock();
   }
   // Layout changed (a render, an animation frame, a resize): keep the spacer and the pinned block.
   function stabilize() {
@@ -1366,6 +1632,7 @@
     const dt = Math.min(48, rawDt);
     loopLast = now;
     holdPin(now, holdFloor(now));
+    easeFloor(now);
     let gliding = false;
     if (stickToBottom && !settling(now)) {
       releasedAt = 0;
@@ -1380,11 +1647,16 @@
         // At least a whole pixel a frame: WebKit rounds scroll positions, and a smaller step never lands.
         setScroll(d < 2 || now < snapUntil ? target : y + Math.min(d, Math.max(1, grew, d * (1 - Math.exp(-dt / 80)))));
         gliding = true;
+      } else if (now < smoothLiveUntil && d <= -0.5) {
+        setScroll(target);
+        gliding = true;
       }
     }
     pinBlock();
     loopContent = contentHeight();
-    if (gliding || arriveUntil || now < loopUntil || (stickToBottom && settling(now))) {
+    // A spacer still standing after the turn keeps the loop running until it has eased away.
+    if (gliding || arriveUntil || now < loopUntil || (stickToBottom && settling(now)) ||
+        (floorHeight() > 0 && !appState.working)) {
       loopRaf = requestAnimationFrame(scrollFrame);
     }
   }
@@ -1443,6 +1715,15 @@
       else if (distanceFromBottom() <= 60) stickToBottom = true;
       if (pin) pin.y = y;
       else pinBlock();
+      // Going up gives back the spacer that is now below the screen, in this same event: coming
+      // back down lands on the conversation's end, never in blank space (app-bugs#97).
+      if (floorEasing) setFloorEasing(false);
+      if (floorHeight() > 0) holdFloor(now);
+      // Near the top, the page before loads by itself (fillOlder); the reader scrolling starts a new run.
+      if (appState.screen === "chat" && appState.hasOlder && !stickToBottom) {
+        olderFill.pages = 0;
+        fillOlder();
+      }
     } else if (!own && appState.screen === "chat") {
       followBottom(120);
     }
@@ -1458,6 +1739,11 @@
   const contentObserver = new ResizeObserver(() => {
     if (appState.screen !== "chat") return;
     stabilize();
+    const now = performance.now();
+    if (stickToBottom && !settling(now) && now < snapUntil) {
+      const target = Math.max(0, contentHeight() - window.innerHeight);
+      if (target - window.scrollY >= 0.5) { setScroll(target); pinBlock(); }
+    }
     followBottom(120);
   });
   // Border box: the bottom padding follows the composer's height, and a padding change alone must count too.
@@ -1496,7 +1782,12 @@
     slot: composerSlot,
     mask: composerMask,
     dropRing,
-    post: postToSwift,
+    post: (message) => {
+      // A send empties the draft box: its room is held for the moment it takes the sent message to
+      // come back, so the conversation does not drop while it is on its way.
+      if (message && message.action === "send") floorKeepUntil = performance.now() + 900;
+      postToSwift(message);
+    },
     onStop: () => requestStop(),
     isNative: Boolean(nativeHandler),
     getPlatform: () => appState.platform,
@@ -1510,10 +1801,17 @@
       }
       return "";
     },
-    onHeightChange: () => {
+    onHeightChange: (h) => {
       // The page's padding follows the composer at once, in this same frame: hold its end here
       // (the transcript's own observer would only see it a frame later, after it was painted).
       if (appState.screen !== "chat") return;
+      // A draft box that gets shorter by itself (a line deleted, a dictation cancelled) hands the
+      // page its room back: keeping it as the spacer left blank space under the turn (app-bugs#97).
+      // A send is the exception, where the sent message lands in the next moment (floorKeepUntil).
+      if (lastComposerHeight >= 0 && h < lastComposerHeight - 0.5 && performance.now() > floorKeepUntil) {
+        floorTotal = Math.max(contentHeight(), floorTotal - (lastComposerHeight - h));
+      }
+      lastComposerHeight = h;
       stabilize();
       followBottom(120);
     },
@@ -1554,9 +1852,12 @@
   }
 
   // A member's mark wherever its name appears: its bloub in its color, as the app sent it.
-  function memberMarkHtml(member) {
-    const look = { shape: member.shape, face: member.face, color: member.color, hollow: !!member.hollow };
-    return `<span class="member-ref-icon">${window.Bloub.svg(look, 18)}</span>`;
+  // Its identity goes with it: the badge and motion are that agent's own, never another's that
+  // hashed to the same look (app-bugs#100).
+  function memberMarkHtml(member, size) {
+    const look = { conversation: member.conversation, id: member.id, name: member.name,
+      shape: member.shape, face: member.face, color: member.color, hollow: !!member.hollow };
+    return `<span class="member-ref-icon">${window.Bloub.svg(look, size || 18)}</span>`;
   }
 
   // The one resolver from an @id, a board id, a conversation id or a display name to the agent:
@@ -1579,19 +1880,19 @@
   }
 
   // An agent named in running text: its mark and name as one token that never breaks between them.
-  function agentChipHtml(ref, labelHtml, markHtml) {
+  function agentChipHtml(ref, labelHtml, markHtml, extraClass) {
     const name = labelHtml != null ? labelHtml : esc(ref.label);
     const open = ref.conv ? ` role="link" data-open-member="${esc(ref.conv)}"` : "";
-    return `<span class="member-ref${ref.known ? "" : " unknown"}"${open} title="@${esc(ref.id)}">` +
+    return `<span class="member-ref${ref.known ? "" : " unknown"}${extraClass ? ` ${extraClass}` : ""}"${open} title="@${esc(ref.id)}">` +
       `${markHtml || memberMarkHtml(ref.look)}<span class="member-ref-name">${name}</span></span>`;
   }
 
-  function memberRefHtml(member, conv) {
-    return agentChipHtml({ id: member.name || conv, conv, label: member.label || member.name, look: member, known: true });
-  }
-
-  // An @id, bare or alone in backticks (agents write `@id`); the backticks go with it.
-  const AGENT_ID_RE = /(^|[^\w@./&#-])(`?)@([A-Za-z][\w-]*[A-Za-z0-9])\2/g;
+  // An @id, bare or alone in backticks (agents write `@id`); the backticks go with it. An agent's id is what
+  // swarmd makes of its name: letters, digits and hyphens, so it may start with a digit or be one character
+  // (@c). The characters that make an @id something else (a word, a path, an address) are spelled out rather
+  // than \w, to stay the same expression as `markdown.js` and `AppModel.agentIDPattern`, where \w would also
+  // count the Chinese character before a mention (回帖@parser) as a word.
+  const AGENT_ID_RE = /(^|[^A-Za-z0-9_@./&#-])(`?)@([A-Za-z0-9](?:[A-Za-z0-9_-]*[A-Za-z0-9])?)\2/g;
   // Plain text (a tool row, a post title or preview) escaped, with every @id of an agent the app
   // knows as its chip. `all`: an unknown @id too, as a gray mark and the id (the text is known to
   // name agents there, as a tool's target is).
@@ -1647,10 +1948,8 @@
     const ref = agentRef(boardWho(name)) || { id: "", conv: "", label: "", look: {}, known: false };
     const isMember = ref.known && appState.members.some((m) => m.name === ref.id);
     const clone = !isMember && subagent ? cloneHtml(18) : "";
-    const mark = clone ? `<span class="member-ref-icon">${clone}</span>` : memberMarkHtml(ref.look);
-    const cls = `board-who${extraClass ? ` ${extraClass}` : ""}`;
-    if (!ref.conv) return `<span class="${cls}">${mark}<span>${esc(ref.label)}</span></span>`;
-    return `<span class="${cls}" role="link" data-open-member="${esc(ref.conv)}">${mark}<span>${esc(ref.label)}</span></span>`;
+    const mark = clone ? `<span class="member-ref-icon">${clone}</span>` : "";
+    return agentChipHtml(ref, null, mark, `board-who${extraClass ? ` ${extraClass}` : ""}`);
   }
 
   // Board messages are frequent and mostly read in passing, so each one is a quiet row: a
@@ -1869,13 +2168,21 @@
   // A sent message as text with its Markdown styled but every marker kept (SwarmMarkdown.renderSource):
   // a leading /command stands out, and "@<id>" naming an agent reads as "@<its name>", as the composer
   // showed it when it was written.
-  const MENTION_ATOM = Object.assign(/@([A-Za-z][\w-]*[A-Za-z0-9])/y, {
+  const MENTION_ATOM = Object.assign(/@([A-Za-z0-9](?:[A-Za-z0-9_-]*[A-Za-z0-9])?)/y, {
     html(m) {
       const member = appState.members.find((x) => x.name === m[1]);
       const label = (member && member.label) || appState.agentLabels[m[1]];
       return label && label !== m[1]
         ? `<span class="mention-chip" title="${esc(m[1])}">@${esc(label)}</span>`
         : esc(m[0]);
+    },
+  });
+  // A brief (an agent's words in a blue bubble): every agent it names, as @id or as
+  // [name](conversation://<id>), is the agent span (DESIGN.md "Agent span"), as in a reply.
+  const BRIEF_AGENT_ATOM = Object.assign(/@([A-Za-z0-9](?:[A-Za-z0-9_-]*[A-Za-z0-9])?)|\[([^\]\n]+)\]\(conversation:\/\/([A-Za-z0-9_-]+)\/?\)/y, {
+    html(m) {
+      if (m[3]) return window.SwarmMarkdown.conversationLink(m[3], esc(m[2]));
+      return window.SwarmMarkdown.mention(m[1]) || MENTION_ATOM.html(m);
     },
   });
   // What the app answers at `path` (ChatWebHost serves it); outside the app (web-shots) SwarmDemoComplete stands in.
@@ -1918,9 +2225,73 @@
     if (Date.now() - agentLabelsAt > 20000) setTimeout(() => loadAgentLabels(4), 0);
   }
   loadAgentLabels();
-  function userTextHtml(text) {
-    return window.SwarmMarkdown.renderSource(String(text || ""), MENTION_ATOM)
-      .replace(/^\/([A-Za-z0-9][\w:.-]*)/, (all) => `<span class="slash-chip">${all}</span>`);
+  const QUOTE_CHEVRON_SVG = `<svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 4.25L6 7.75l3.5-3.5"/></svg>`;
+
+  function renderUserSegment(src, atom, allowSlash) {
+    const html = window.SwarmMarkdown.renderSource(src, atom);
+    return allowSlash ? html.replace(/^\/([A-Za-z0-9][\w:.-]*)/, (all) => `<span class="slash-chip">${all}</span>`) : html;
+  }
+
+  function userTextHtml(text, brief, id) {
+    const raw = String(text || "").replace(/\r\n?/g, "\n");
+    const atom = brief ? BRIEF_AGENT_ATOM : MENTION_ATOM;
+    if (!id || !/^\s*>/m.test(raw)) {
+      return renderUserSegment(raw, atom, true);
+    }
+    const lines = raw.split("\n");
+    const segs = [];
+    let fence = "";
+    let buf = [];
+    let kind = "";
+    const flush = () => {
+      if (!buf.length) return;
+      segs.push({ kind, lines: buf });
+      buf = [];
+    };
+    for (const line of lines) {
+      const fm = FENCE_RE.exec(line);
+      if (fm) {
+        if (!fence) fence = fm[1][0].repeat(fm[1].length);
+        else if (line.trimStart().startsWith(fence) && !line.trimStart().slice(fence.length).trim()) fence = "";
+        if (kind !== "text") { flush(); kind = "text"; }
+        buf.push(line);
+        continue;
+      }
+      const nextKind = !fence && /^\s*(?:>\s?)+/.test(line) ? "quote" : "text";
+      if (nextKind !== kind) { flush(); kind = nextKind; }
+      buf.push(line);
+    }
+    flush();
+    if (!segs.some((s) => s.kind === "quote")) return renderUserSegment(raw, atom, true);
+
+    let quoteIdx = 0;
+    const out = [];
+    for (let i = 0; i < segs.length; i += 1) {
+      const seg = segs[i];
+      const sep = i > 0 ? ((segs[i - 1].kind === "quote" || seg.kind === "quote") ? `<span class="user-quote-nl">\n</span>` : "\n") : "";
+      if (seg.kind === "quote") {
+        const foldKey = `${id}:${quoteIdx++}`;
+        const isOpen = openQuoteFolds.has(foldKey);
+        const qHtml = window.SwarmMarkdown.renderSource(seg.lines.join("\n"), atom);
+        out.push(sep +
+          `<span class="user-quote-fold${isOpen ? " open" : ""}" data-quote-fold="${esc(foldKey)}">` +
+            `<span class="user-quote-body">${qHtml}</span>` +
+            `<span class="user-quote-toggle" role="button" tabindex="0" aria-label="Toggle quote" aria-expanded="${isOpen ? "true" : "false"}">${QUOTE_CHEVRON_SVG}</span>` +
+          `</span>`);
+      } else {
+        let leadBlank = 0;
+        if (i > 0 && segs[i - 1].kind === "quote") {
+          while (leadBlank < seg.lines.length && seg.lines[leadBlank].trim() === "") leadBlank += 1;
+        }
+        if (leadBlank > 0 && leadBlank < seg.lines.length) {
+          out.push(sep + `<span class="user-quote-gap">${"\n".repeat(leadBlank)}</span>` +
+            renderUserSegment(seg.lines.slice(leadBlank).join("\n"), atom, false));
+        } else {
+          out.push(sep + renderUserSegment(seg.lines.join("\n"), atom, i === 0));
+        }
+      }
+    }
+    return out.join("");
   }
 
   // A lone picture's box, from the size the runner or the composer gave it: fitted into 280 × 260
@@ -1935,6 +2306,9 @@
       h: Math.round(Math.min(MEDIA_MAX_H, Math.max(MEDIA_MIN_H, h * scale))),
     };
   }
+
+  // iOS 26 Messages-style bottom-right bubble tail (0 px right overhang, tangent to --sq-20 squircle).
+  const USER_TAIL_SVG = `<svg viewBox="0 0 24 16" fill="currentColor" aria-hidden="true"><path d="M2 6 L16 4.1 C13.8 6.0 13.4 8.9 14.2 11.6 C14.8 13.3 15.7 14.2 15.5 14.7 C15.3 15.2 14.6 15.2 13.7 14.7 C10.2 13.1 6.5 10.3 2.6 8.5 Z"/></svg>`;
 
   function renderUserHtml(item, since, id) {
     const parts = [];
@@ -1966,13 +2340,16 @@
 
     if (item.text) {
       // Markdown as typed: a reply's "> " lines stay text in the bubble, styled, not a quote box.
-      const body = `<div class="user-text">${userTextHtml(item.text)}</div>`;
+      // Show More / Show Less lives inside `.user-card` (app-bugs#230) so consecutive user bubbles
+      // keep their tight 4 px burst spacing and clamped bubbles keep their bottom tail.
+      const moreBtn = id
+        ? `<button class="user-more" type="button" data-user-more="${esc(id)}">` +
+          `<span class="more">Show More</span><span class="less">Show Less</span></button>`
+        : "";
+      const body = `<div class="user-bubble"><div class="user-card">` +
+        `<div class="user-text">${userTextHtml(item.text, item.brief, id)}</div>${moreBtn}</div>` +
+        `<span class="user-tail" aria-hidden="true">${USER_TAIL_SVG}</span></div>`;
       parts.push(body);
-      // Shown only once the text turns out taller than half the screen (syncUserClamps).
-      if (body && id) {
-        parts.push(`<button class="user-more" type="button" data-user-more="${esc(id)}">` +
-          `<span class="more">Show More</span><span class="less">Show Less</span></button>`);
-      }
     }
 
     const day = daySepLabel(item.ts, since);
@@ -1995,10 +2372,13 @@
     return (day ? `<div class="time-sep">${esc(day)}</div>` : "") + `<div class="block-user${open}${withTime}">${parts.join("")}</div>`;
   }
 
-  // A message of yours taller than half the screen shows its top, with Show More under it. Half
-  // of the tallest the view has been at this width, so the keyboard coming up changes nothing. Text
-  // only a few lines over the limit shows in full: folding it would hide almost nothing.
-  const USER_CLAMP_SLACK = 72;
+  // A message of yours taller than ~32% of the screen shows its top, with Show More under it
+  // (app-bugs#217, reduced 36% from the old 50% cap). Long "> " quote runs fold independently to
+  // 3 lines first so your reply underneath stays visible instead of being clipped away.
+  const USER_CLAMP_RATIO = 0.32;
+  const USER_CLAMP_SLACK = 44;
+  const USER_QUOTE_LINES = 3;
+  const USER_QUOTE_SLACK_LINES = 0.75;
   let userClampHeight = 0;
   const userClampSeen = new WeakSet();
   const userClampObserver = typeof ResizeObserver === "function"
@@ -2006,25 +2386,44 @@
     : null;
 
   function setUserClampHeight(viewHeight) {
-    const h = Math.round(viewHeight * 0.5);
+    const h = Math.round(viewHeight * USER_CLAMP_RATIO);
     if (!h || h === userClampHeight) return;
     userClampHeight = h;
     document.documentElement.style.setProperty("--user-clamp-h", `${h}px`);
-    syncUserClamps(Array.from(document.querySelectorAll(".block-user > .user-text")));
+    syncUserClamps(Array.from(document.querySelectorAll(".block-user .user-text")));
   }
 
-  // Reads every height first, then writes the classes, so a whole transcript costs one layout.
+  // Pass 1 folds long quote runs inside each bubble; Pass 2 clamps whole bubbles that still exceed
+  // the 32% cap (exempting bubbles that only crossed the cap because the user opened a quote).
   function syncUserClamps(textEls) {
+    const connected = textEls.filter((el) => el && el.isConnected);
+    if (!connected.length) return;
+    const quoteJobs = [];
+    for (const el of connected) {
+      const folds = el.querySelectorAll(".user-quote-fold");
+      if (!folds.length) continue;
+      const lineH = parseFloat(getComputedStyle(el).lineHeight) || 23;
+      const limit = Math.round(lineH * (USER_QUOTE_LINES + USER_QUOTE_SLACK_LINES));
+      folds.forEach((fold) => {
+        const body = fold.querySelector(".user-quote-body");
+        quoteJobs.push([fold, Boolean(body && body.scrollHeight > limit)]);
+      });
+    }
+    for (const [fold, isLong] of quoteJobs) {
+      fold.classList.toggle("clamp", isLong);
+    }
     if (!userClampHeight) return;
-    const long = textEls.map((el) => el.isConnected && el.scrollHeight > userClampHeight + USER_CLAMP_SLACK);
-    textEls.forEach((el, i) => {
+    const long = connected.map((el) => el.scrollHeight > userClampHeight + USER_CLAMP_SLACK);
+    connected.forEach((el, i) => {
       const block = el.closest(".block-user");
-      if (block) block.classList.toggle("clamp", long[i]);
+      if (!block) return;
+      if (!block.classList.contains("clamp") && el.querySelector(".user-quote-fold.open")) return;
+      block.classList.toggle("clamp", long[i]);
     });
   }
 
   function watchUserClamp(blockEl, pending) {
-    const textEl = blockEl.querySelector(".block-user > .user-text");
+    const textEl = blockEl.querySelector(".block-user .user-text");
     if (!textEl || userClampSeen.has(textEl)) return;
     userClampSeen.add(textEl);
     pending.push(textEl);
@@ -2322,8 +2721,11 @@
         return renderBoardHtml(block, ctx);
       case "note":
         return `<div class="block-note">${esc(formatNote(block.item.text))}</div>`;
-      case "failure":
-        return `<div class="block-failure">${sym("error", 16)}<span>${esc(block.item.text || "")}</span></div>`;
+      case "failure": {
+        const count = (block.items && block.items.length) || 1;
+        const badge = count > 1 ? ` <span class="block-failure-count">×${count}</span>` : "";
+        return `<div class="block-failure">${sym("error", 16)}<span class="block-failure-text">${esc(block.item.text || "")}${badge}</span></div>`;
+      }
       case "asked":
         return renderAskedHtml(block.item);
       case "artifact":
@@ -2502,6 +2904,9 @@
     if (block.type === "meta") {
       return `m:${block.from}|${block.pending ? 1 : 0}|${block.steps}|${block.ts}|${Math.round(block.secs || 0)}|${block.md ? 1 : 0}`;
     }
+    if (block.type === "failure") {
+      return `f:${block.item ? block.item.text || "" : ""}|${(block.items || []).length}`;
+    }
     if (block.type === "live") {
       return "live"; // the live area updates itself (liveArea.update)
     }
@@ -2516,34 +2921,35 @@
   // under it, the oldest fading past the bottom edge. The rows, icons first, sit in a column right
   // of the avatar. A tap opens the Reasoning sheet (native) for the whole turn.
 
-  const LIVE_ROWS = 6; // the avatar's line and five under it
+  const LIVE_ROWS = 5; // up to five step rows in the card below the avatar (the user 2026-12-06)
 
   function liveSecs(item) {
     const s = item.tool && item.tool.secs;
     return typeof s === "number" && s >= 1 ? formatSpan(s) : "";
   }
 
-  // Whether a row is still going: it shimmers, whole, while it is the newest.
+  // Whether a phase or head line is actively running (carries shimmer on the avatar's row).
   function liveRunning(item) {
     if (item.kind === "phase") return Boolean(item.running);
-    if (item.kind === "thought-line") return true;
+    if (item.kind === "thought-line" || item.kind === "summary") return true;
     const t = item.tool || {};
     return t.status === "running" && !stepWaits(item);
   }
 
-  function liveRowHtml(item) {
+  function liveRowHtml(item, done) {
     const t = item.tool || {};
     const waits = t.status === "running" && stepWaits(item);
-    const running = t.status === "running" && !waits;
-    const [act, detail] = stepParts(item, t.status === "running");
+    const running = !done && t.status === "running" && !waits;
+    const [act, detail] = stepParts(item, running);
     let right = `<span class="live-time">${esc(liveSecs(item))}</span>`;
-    // A wait (swarm_wait, a timer) can last hours with the agent idle: no shimmer. No row ever
-    // carries a spinner: one that comes and goes shifts the text beside it.
     if (waits) right = `<span class="live-time">${item.ts ? `since ${esc(metaClock(item.ts))}` : ""}</span>`;
     else if (t.status === "failed") right = `<span class="live-state failed">${sym("error", 14)}</span>`;
     else if (t.status === "canceled") right = `<span class="live-state">${sym("block", 14)}</span>`;
     const code = t.name === "run_command" || (Array.isArray(t.act) && /^(Run|Ran|Running) on /.test(t.act[running ? 0 : 1] || ""));
-    const icon = (subagentCall(item) && cloneHtml(16)) || toolIconHtml(stepIcon(item), 16);
+    // Running tool calls replace their fixed 16px left icon slot with the 8-spoke spinner (zero shift, no shimmer).
+    const icon = running
+      ? `<span class="spinner sm"></span>`
+      : ((subagentCall(item) && cloneHtml(16)) || toolIconHtml(stepIcon(item), 16));
     return `<span class="live-icon">${icon}</span>` +
       `<span class="live-act">${toolTextHtml(t, act)}</span>` +
       `<span class="live-detail${code && t.name !== "run_command" ? " mono" : ""}">${toolTextHtml(t, detail)}</span>${right}`;
@@ -2606,8 +3012,14 @@
   // time), sent (the runner's copy of it came, or its reply replaced the local copy), taken (agy wrote it
   // into the conversation, so the runner's live or queued copy became the saved one: until then it waits
   // behind the running step or turn), first token (the first item after the saved copy came). It
-  // lasts until the turn that took the message stops working.
-  let sendPhases = null;
+  // lasts until the turn that took the message stops working. Kept per conversation, so looking at
+  // another chat and coming back neither loses the send's times nor starts its clock again
+  // (app-bugs#198: a message waiting behind a long step showed "Hand over 3.3s" after two minutes).
+  const sendPhasesBy = new Map();
+  const currentSendPhases = () => {
+    const p = sendPhasesBy.get(appState.sessionId);
+    return p && !p.done ? p : null;
+  };
 
   // Stop shows the moment it is pressed: the button spins and the reasoning card gets a Stopping line
   // (its times freeze there) until the runner reports the turn over, then Stopped. Pressed again
@@ -2618,7 +3030,7 @@
     if (appState.readOnly || appState.screen !== "chat" || !appState.working) return;
     const cur = stopState && stopState.session === appState.sessionId && !stopState.done ? stopState : null;
     if (cur && !cur.failed && Date.now() - cur.at < STOP_RETRY) return;
-    const p = sendPhases && sendPhases.session === appState.sessionId && !sendPhases.done ? sendPhases : null;
+    const p = currentSendPhases();
     stopState = { session: appState.sessionId, at: Date.now(), opener: cur ? cur.opener : undefined,
       phases: cur ? cur.phases : p, done: 0, failed: false };
     postToSwift({ action: "stop", sessionId: appState.sessionId });
@@ -2643,27 +3055,31 @@
   function trackSend(items) {
     const now = Date.now();
     const local = items.filter((it) => it.kind === "user" && it.local === "sending" && !it.queued).pop();
-    if (local && !(sendPhases && sendPhases.local === local.id && sendPhases.session === appState.sessionId)) {
-      sendPhases = {
+    const had = sendPhasesBy.get(appState.sessionId);
+    if (local && !(had && had.local === local.id)) {
+      sendPhasesBy.set(appState.sessionId, {
         session: appState.sessionId, local: local.id, key: pendingContentKey(local), busy: appState.working,
         before: new Set(items.filter((it) => it.id !== local.id).map((it) => it.id)),
         t0: local.ts ? Math.min(now, local.ts * 1000) : now, sent: 0, taken: 0, first: 0, worked: false, done: false,
-      };
-    } else if (!local && appState.working && !(sendPhases && sendPhases.session === appState.sessionId)) {
+      });
+    } else if (!local && appState.working && !had) {
       // A chat that opens on a message sent from somewhere else (the first message of a new chat,
-      // sent from the home screen) has no local copy to time: its card starts from the runner's copy,
-      // as long as nothing has come after it yet.
+      // sent from the home screen, or this device before the page was loaded again) has no local
+      // copy to time: its card starts from the runner's copy, as long as nothing has come after it
+      // yet. A copy the agent has not taken in yet (live) is timed from when the runner got it,
+      // however long ago that was; a saved one only when it is recent.
       const last = items[items.length - 1];
-      if (last && last.kind === "user" && !last.local && !last.queued && last.ts && now - last.ts * 1000 < 120000) {
-        sendPhases = {
+      const at = last && last.ts ? Math.min(now, last.ts * 1000) : 0;
+      if (last && last.kind === "user" && !last.local && !last.queued && at && (last.live || now - at < 120000)) {
+        sendPhasesBy.set(appState.sessionId, {
           session: appState.sessionId, local: last.id, key: pendingContentKey(last), busy: false, adopted: true,
           before: new Set(items.filter((it) => it.id !== last.id).map((it) => it.id)),
-          t0: Math.min(now, last.ts * 1000), sent: now, taken: last.live ? 0 : now, first: 0, worked: false, done: false,
-        };
+          t0: at, sent: last.live ? at : now, taken: last.live ? 0 : now, first: 0, worked: false, done: false,
+        });
       }
     }
-    const p = sendPhases;
-    if (!p || p.done || p.session !== appState.sessionId) return null;
+    const p = sendPhasesBy.get(appState.sessionId);
+    if (!p || p.done) return null;
     const isNew = (it) => !p.before.has(it.id) && it.id !== p.local;
     const copies = items.filter((it) => isNew(it) && it.kind === "user" && !it.local && pendingContentKey(it) === p.key);
     const mine = items.find((it) => it.id === p.local);
@@ -2671,6 +3087,11 @@
     if (mine && mine.local === "failed") { p.done = true; return null; }
     if (!p.sent && (copies.length || !mine)) p.sent = now;
     // The runner had to start agy, or load the conversation into it, before handing the message on.
+    // The runner handed the message into a turn that was still at work (agy takes it in at its next
+    // step, which may be minutes away while the model writes a long tool call): it waits behind that
+    // step, it is not stuck on the way. An older runner says nothing: a send into a working chat.
+    const live = copies.find((it) => it.live) || (mine && mine.live ? mine : undefined);
+    if (live && !p.taken) p.behind = live.behind != null ? Boolean(live.behind) : p.busy;
     for (const c of copies.concat(saved ? [saved] : [])) {
       if (c.starting && !p.starting) { p.starting = c.starting; p.startT0 = now; }
       if (c.startSecs != null) { p.startMs = c.startSecs * 1000; p.startKind = c.startKind || p.starting; }
@@ -2701,7 +3122,7 @@
     p.copies = copies.map((it) => it.id);
     if (p.taken && appState.working) p.worked = true;
     const idle = !appState.working && (p.worked || now - (p.taken || p.sent || p.t0) > 120000);
-    if (idle && (p.taken || (!mine && !copies.length))) { p.done = true; return null; }
+    if (idle && (p.taken || (!mine && !copies.length))) { p.done = true; sendPhasesBy.delete(p.session); return null; }
     return p;
   }
 
@@ -2717,11 +3138,14 @@
   // for the model's first token. Plain verbs like the step rows (the user 2026-11-30). A phase in progress counts its time on the right; a finished one keeps it.
   // How long a send phase may run before it shows as failed instead of waiting forever. A late
   // answer still moves the card on: the phase then ends as usual.
+  // Full-lifecycle Chinese verb phrases beside the avatar (avatar is the subject; the user 2026-12-06).
   const PHASE_LIMIT = {
-    "ph:send": [30000, "Not sent"],
-    "ph:start": [120000, "Agent didn't start"],
-    "ph:prep": [90000, "Agent didn't pick it up"],
-    "ph:ttft": [300000, "Model didn't reply"],
+    "ph:send": [30000, "消息没发出去"],
+    "ph:start": [120000, "一直没启动起来"],
+    "ph:prep": [90000, "一直没接上这条消息"],
+    // Behind a running step the wait is as long as that step: a model writing a whole file takes minutes.
+    "ph:behind": [600000, "一直没接上这条消息"],
+    "ph:ttft": [300000, "等了太久没回应"],
   };
 
   function phaseEntries(p, now) {
@@ -2729,38 +3153,281 @@
     const add = (id, icon, running, doing, done, ms) => {
       const limit = running && PHASE_LIMIT[id];
       if (limit && ms > limit[0]) {
-        // The page may simply have missed the turn's progress (a runner that restarted): it loads
-        // the chat again once, and the line stays red unless something comes.
         if (!p.timedOut) { p.timedOut = id; postToSwift({ action: "retryLoad" }); }
         out.push({ kind: "phase", id, icon: "error", running: false, error: true, act: limit[1], secs: phaseSpan(ms), since: 0 });
         return;
       }
       out.push({ kind: "phase", id, icon, running, act: running ? doing : done, secs: ms == null ? "" : phaseSpan(ms), since: running ? now - ms : 0 });
     };
-    add("ph:send", "arrow_upward", !p.sent, "Send", "Send", p.sent ? p.sent - p.t0 : null);
+    add("ph:send", "arrow_upward", !p.sent, "收到你的消息", "收到你的消息", p.sent ? p.sent - p.t0 : null);
     if (!p.sent) return out;
     const startKind = p.startKind || p.starting;
     const starting = Boolean(p.starting) && p.startMs == null && !p.taken;
     if (startKind) {
       const load = startKind === "load";
-      add("ph:start", "rocket_launch", starting, load ? "Load conversation" : "Start agent", load ? "Load conversation" : "Start agent",
+      const label = load ? "正在载入上次上下文" : "正在启动";
+      add("ph:start", "rocket_launch", starting, label, label,
         p.startMs != null ? p.startMs : now - (p.startT0 || p.sent));
       if (starting) return out;
     }
     const startMs = p.startMs || 0;
     const from = p.sent + startMs;
+    const hand = p.behind ? ["ph:behind", "还在处理上一步"] : ["ph:prep", "准备开始处理"];
     if (!p.taken) {
-      add("ph:prep", "hourglass_top", true, "Hand over", "Hand over", now - from);
+      add(hand[0], "hourglass_top", true, hand[1], hand[1], now - from);
       return out;
     }
     const pending = (p.pendingMs != null ? p.pendingMs : p.taken - p.sent) - startMs;
-    add("ph:prep", "hourglass_top", false, "Hand over", "Hand over", Math.max(0, pending) + (p.prepMs || 0));
-    if (!p.first) add("ph:ttft", "bolt", true, "Wait for model", "Wait for model", now - p.taken);
-    else add("ph:ttft", "bolt", false, "Wait for model", "Wait for model", p.ttft || (p.blind ? null : p.first - p.taken));
+    add(hand[0], "hourglass_top", false, hand[1], hand[1], Math.max(0, pending) + (p.prepMs || 0));
+    if (!p.first) add("ph:ttft", "bolt", true, "正在组织思路", "正在组织思路", now - p.taken);
+    else add("ph:ttft", "bolt", false, "正在组织思路", "正在组织思路", p.ttft || (p.blind ? null : p.first - p.taken));
     return out;
   }
 
+  function waitPhaseEntry(st, now) {
+    const ms = Math.max(0, now - st.waitStart);
+    const limit = PHASE_LIMIT["ph:ttft"];
+    if (limit && ms > limit[0]) {
+      if (!st.waitTimedOut) { st.waitTimedOut = true; postToSwift({ action: "retryLoad" }); }
+      return { kind: "phase", id: "ph:ttft", icon: "error", running: false, error: true, act: limit[1], secs: phaseSpan(ms), since: 0 };
+    }
+    return { kind: "phase", id: "ph:ttft", icon: "bolt", running: true, act: "正在组织思路", secs: phaseSpan(ms), since: st.waitStart };
+  }
+
   let hostHidden = false;
+
+  function formatWakeClock(ts) {
+    const d = new Date(ts * 1000);
+    const now = new Date();
+    const hm = formatClock(ts);
+    if (d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate()) {
+      return hm;
+    }
+    return `${d.getMonth() + 1}/${d.getDate()} ${hm}`;
+  }
+
+  // When a status that already happened did so (DESIGN.md "Avatar side status"): HH:MM today,
+  // M/D HH:MM on another day, in --ink3 right after the clause it dates.
+  function pastStampHtml(ts) {
+    if (typeof ts !== "number" || !ts) return "";
+    return `<span class="live-status-time"> ${esc(formatWakeClock(ts))}</span>`;
+  }
+
+  // Who the silent turns checked with, twice: named capsules, and marks only for when the names do
+  // not fit beside the time (fitStatusLine picks, as a progress step does).
+  function silentSourcesHtml(silent, hasWake) {
+    const seen = new Set();
+    const named = [];
+    const marks = [];
+    for (const turn of silent) {
+      for (const it of (turn.sources || [])) {
+        if (!it || it.kind === "wake" || it.source === "wake") continue;
+        if (it.sender === "agentix") {
+          if (seen.has("system")) continue;
+          seen.add("system");
+          named.push(`<span class="live-status-who"><span class="live-status-glyph">${AGENTIX_MARK}</span><span class="live-status-name">System</span></span>`);
+          marks.push(`<span class="live-status-who"><span class="live-status-glyph">${AGENTIX_MARK}</span></span>`);
+          continue;
+        }
+        const who = boardWho(it.sender);
+        if (!who) continue;
+        const ref = agentRef(who);
+        if (!ref || (!ref.known && !it.subagent)) continue;
+        const id = `a:${ref.id}`;
+        if (seen.has(id)) continue;
+        seen.add(id);
+        const member = ref.known && appState.members.some((m) => m.name === ref.id);
+        const clone = it.subagent && !member ? cloneHtml(16) : "";
+        const mark = `<span class="member-ref-icon">${clone || window.Bloub.svg(Object.assign({}, ref.look, { hollow: !!ref.look.hollow }), 16, { badge: false })}</span>`;
+        named.push(agentChipHtml({ ...ref, conv: "" }, null, mark));
+        marks.push(mark);
+      }
+    }
+    if (!named.length) return "";
+    const keep = named.length <= 2 && !hasWake ? 2 : 1;
+    const more = named.length > keep ? ` 等 ${named.length} 人` : "";
+    return `<span class="live-status-named">${named.slice(0, keep).join("、")}${more}</span>` +
+      `<span class="live-status-marks">${marks.slice(0, keep).join("")}${more}</span>`;
+  }
+
+  // Names where the whole line fits beside its time, marks otherwise (as a progress step does).
+  function fitStatusLine(line) {
+    const clip = line && line.querySelector(".live-status-clip");
+    if (!clip || !clip.querySelector(".live-status-marks")) return;
+    line.classList.remove("compact");
+    if (clip.scrollWidth > clip.clientWidth + 1) line.classList.add("compact");
+  }
+  window.addEventListener("resize", () => document.querySelectorAll(".live-status-line").forEach(fitStatusLine));
+
+  function wakeStatusText(wakeAt, title, shortForm) {
+    const clock = formatWakeClock(wakeAt);
+    const clean = String(title || "").replace(/\s+/g, " ").trim();
+    if (clean) return `等 ${clock} ${clean}`;
+    return shortForm ? `等 ${clock} 再看` : `等 ${clock} 再回来继续`;
+  }
+
+  // Extensible resolver for the single quiet Chinese status line beside the resting bottom-left avatar.
+  // Priority: (1) active background tasks, (2) trailing silent turns + optional scheduled wake,
+  // (3) scheduled wake alone, (4) null (truly idle: bare avatar).
+  function avatarStatus(block) {
+    const bg = Array.isArray(appState.backgroundTasks) ? appState.backgroundTasks.filter((t) => t && t.title) : [];
+    if (bg.length) {
+      const first = bg[0];
+      const more = bg.length > 1 ? ` 等 ${bg.length} 项` : "";
+      const stepId = first.conversation ? "" : (first.stepId || first.step_id || "");
+      return {
+        key: `bg:${bg.map((t) => `${t.id}:${t.title}`).join("|")}:${formatWakeClock(first.since || 0)}`,
+        html: `<span class="live-icon">${sym("hourglass_top", 16)}</span><span class="live-detail">等 ${agentTextHtml(first.title)}${esc(more)}完成</span>${pastStampHtml(first.since)}`,
+        hasIcon: true,
+        openMember: first.conversation || "",
+        openStep: stepId,
+        openReasoning: "",
+        wakeAt: 0,
+      };
+    }
+
+    const silent = Array.isArray(block.silent) ? block.silent : [];
+    const wakeAt = (typeof appState.nextWake === "number" && appState.nextWake > Date.now() / 1000) ? appState.nextWake : 0;
+    const wakeTitle = typeof appState.nextWakeTitle === "string" ? appState.nextWakeTitle.trim() : "";
+
+    if (silent.length) {
+      const latest = silent[silent.length - 1];
+      const latestWithSteps = [...silent].reverse().find((s) => s.from);
+      const whoHtml = silentSourcesHtml(silent, Boolean(wakeAt));
+      const stamp = pastStampHtml(latest.ts);
+      const wakeShort = wakeAt ? wakeStatusText(wakeAt, wakeTitle, true) : "";
+      const tail = wakeShort ? `<span class="live-status-tail">，${agentTextHtml(wakeShort)}</span>` : "";
+      const html = `<span class="live-status-clip">${whoHtml ? `刚和 ${whoHtml} 对了一下` : "刚看了一眼"}</span>${stamp}${tail}`;
+      return {
+        key: `silent:${silent.length}:${latestWithSteps ? latestWithSteps.from : ""}:${latest.ts}:${formatWakeClock(latest.ts || 0)}:${wakeShort}:${whoHtml}`,
+        html,
+        openMember: "",
+        openStep: "",
+        openReasoning: latestWithSteps ? latestWithSteps.from : "",
+        wakeAt,
+      };
+    }
+
+    if (wakeAt) {
+      const label = wakeStatusText(wakeAt, wakeTitle, false);
+      return {
+        key: `wake:${label}`,
+        html: agentTextHtml(label),
+        openMember: "",
+        openStep: "",
+        openReasoning: "",
+        wakeAt,
+      };
+    }
+
+    return null;
+  }
+
+  const SUMMARY_PLAYED_KEY = "agentix.liveSummary.played";
+  function readPlayedSeq(sid) {
+    if (!sid) return 0;
+    try {
+      const map = JSON.parse(localStorage.getItem(SUMMARY_PLAYED_KEY) || "{}");
+      return typeof map[sid] === "number" ? map[sid] : 0;
+    } catch (_) { return 0; }
+  }
+  function writePlayedSeq(sid, seq) {
+    if (!sid || typeof seq !== "number" || seq <= 0) return;
+    try {
+      const map = JSON.parse(localStorage.getItem(SUMMARY_PLAYED_KEY) || "{}");
+      if ((map[sid] || 0) >= seq) return;
+      map[sid] = seq;
+      const keys = Object.keys(map);
+      if (keys.length > 80) for (const k of keys.slice(0, keys.length - 80)) delete map[k];
+      localStorage.setItem(SUMMARY_PLAYED_KEY, JSON.stringify(map));
+    } catch (_) {}
+  }
+
+  function currentTurnAnchorId(block) {
+    if (block && block.opener) return String(block.opener);
+    for (let i = appState.itemsOrder.length - 1; i >= 0; i--) {
+      const it = appState.itemsMap.get(appState.itemsOrder[i]);
+      if (!it) continue;
+      if (it.kind === "user" || (it.kind === "inbox" && it.sender !== "agentix")) {
+        return String(it.id || it.ord || "");
+      }
+    }
+    return "";
+  }
+
+  function activeSummaryEntries(block) {
+    const sum = appState.liveSummary;
+    if (!sum || !Array.isArray(sum.entries) || !sum.entries.length) return [];
+    const turnId = String(sum.turnId || sum.turn_id || "");
+    const anchor = currentTurnAnchorId(block);
+    const openerIds = block && Array.isArray(block.openerIds) ? block.openerIds : [];
+    const matched = !turnId || !anchor || turnId === anchor || openerIds.includes(turnId);
+    if (!matched) return [];
+    return sum.entries.filter((e) => e && typeof e.text === "string" && e.text.trim());
+  }
+
+  function headRowHtml(it) {
+    if (it.kind === "summary") {
+      return `<span class="live-head-text">${esc(it.text)}</span>`;
+    }
+    if (it.kind === "thought-line") {
+      return `<span class="live-head-text">${esc(it.text)}</span>`;
+    }
+    if (it.kind === "phase") {
+      const icon = it.error ? `<span class="live-icon">${sym("error", 16)}</span>` : "";
+      const badge = it.id === "ph:error" && it.secs ? `<span class="live-time">${esc(it.secs)}</span>` : "";
+      return `${icon}<span class="live-head-text">${esc(it.act)}</span>${badge}`;
+    }
+    return `<span class="live-head-text">${esc(it.text || "")}</span>`;
+  }
+
+  let liveVisSession = "";
+  let liveVisState = null;
+  let liveVisObserver = null;
+  let liveVisTarget = null;
+
+  function reportLiveAvatarVisibility(visible) {
+    const sid = appState.screen === "chat" ? (appState.sessionId || "") : "";
+    const next = Boolean(visible && sid && !hostHidden && !document.hidden);
+    if (liveVisSession === sid && liveVisState === next) return;
+    if (liveVisSession && liveVisSession !== sid && liveVisState) {
+      postToSwift({ action: "liveAvatarVisibility", sessionId: liveVisSession, visible: false });
+    }
+    liveVisSession = sid;
+    liveVisState = next;
+    if (sid) postToSwift({ action: "liveAvatarVisibility", sessionId: sid, visible: next });
+  }
+
+  function observeLiveAvatar(el) {
+    if (typeof IntersectionObserver !== "function") {
+      reportLiveAvatarVisibility(Boolean(el));
+      return;
+    }
+    if (!liveVisObserver) {
+      liveVisObserver = new IntersectionObserver((entries) => {
+        const hit = entries.some((e) => e.isIntersecting && e.intersectionRatio > 0);
+        reportLiveAvatarVisibility(hit);
+      }, { threshold: [0, 0.05] });
+    }
+    if (liveVisTarget === el) {
+      if (el) {
+        const r = el.getBoundingClientRect();
+        const inView = r.width > 0 && r.height > 0 && r.bottom > 0 && r.top < window.innerHeight;
+        reportLiveAvatarVisibility(inView);
+      }
+      return;
+    }
+    if (liveVisTarget) liveVisObserver.unobserve(liveVisTarget);
+    liveVisTarget = el || null;
+    if (liveVisTarget) {
+      liveVisObserver.observe(liveVisTarget);
+      const r = liveVisTarget.getBoundingClientRect();
+      const inView = r.width > 0 && r.height > 0 && r.bottom > 0 && r.top < window.innerHeight;
+      reportLiveAvatarVisibility(inView);
+    } else {
+      reportLiveAvatarVisibility(false);
+    }
+  }
 
   const AFTER_TEXT_MS = 3000;
   const liveArea = {
@@ -2775,8 +3442,9 @@
     },
 
     needsClock(st) {
-      if (!st || !st.el.isConnected || !st.phases || st.done || st.rest || hostHidden || document.hidden) return false;
-      return phaseEntries(st.phases, Date.now()).some((it) => it.running);
+      if (!st || !st.el.isConnected || st.done || st.rest || st.restingCard || hostHidden || document.hidden) return false;
+      if (st.phases) return phaseEntries(st.phases, Date.now()).some((it) => it.running);
+      return Boolean(st.waiting && st.waitStart && !st.waitTimedOut);
     },
 
     syncClock(st) {
@@ -2791,11 +3459,17 @@
         if (!st.clock) st.clock = setInterval(() => this.tick(st), 100);
       } else {
         this.stopClock(st);
-        if (!st.phases || st.done) this.tracked.delete(st);
+        if ((!st.phases && !st.waiting) || st.done) this.tracked.delete(st);
       }
     },
 
     setHidden(hidden) {
+      if (hidden || document.hidden) {
+        reportLiveAvatarVisibility(false);
+      } else if (liveVisTarget && liveVisTarget.isConnected) {
+        const r = liveVisTarget.getBoundingClientRect();
+        reportLiveAvatarVisibility(r.width > 0 && r.height > 0 && r.bottom > 0 && r.top < window.innerHeight);
+      }
       for (const st of Array.from(this.tracked)) {
         if (!st.el.isConnected) {
           this.stopClock(st);
@@ -2816,46 +3490,79 @@
       if (st) {
         this.stopClock(st);
         clearTimeout(st.afterTimer);
+        clearTimeout(st.wakeTimer);
         clearTimeout(st.timer);
+        clearTimeout(st.summaryTimer);
+        clearTimeout(st.clearTimer);
         this.tracked.delete(st);
         this.states.delete(el);
+      }
+      observeLiveAvatar(null);
+    },
+
+    toggleCard(el) {
+      const st = this.states.get(el);
+      if (!st || !st.canToggle) return;
+      const motion = !reduceMotion.matches && !document.hidden;
+      st.userCollapsed = !st.isCollapsed;
+      this.render(st, motion);
+      if (motion && stickToBottom) {
+        if (st.isCollapsed) smoothLiveUntil = performance.now() + 380;
+        followBottom(380);
       }
     },
 
     update(el, block, animate) {
       let st = this.states.get(el);
-      // A card that comes in already resting (the turn's first words arrived with it) takes its
-      // resting size at once: easing it down from the working size the new markup has before
-      // "rest" is set made the block's entrance grow to that size, then drop to the rest.
       const fresh = !st;
-      // A timed send starts its own card, even where the turn it interrupted had one.
       const phases = block.phases || null;
-      if (!st || (!block.rest && st.phases !== phases)) {
+      const opener = block.opener || "";
+      if (!st || (!block.rest && (st.phases !== phases || (opener && st.opener && st.opener !== opener)))) {
+        const oldLook = st ? st.look : "";
         if (st) {
           this.stopClock(st);
           clearTimeout(st.afterTimer);
+          clearTimeout(st.wakeTimer);
           clearTimeout(st.timer);
+          clearTimeout(st.summaryTimer);
+          clearTimeout(st.clearTimer);
           this.tracked.delete(st);
         }
-        st = { el, phases, rows: new Map(), block: null, seen: new Set(), items: new Map(), order: [], last: -1e9, lastKind: "", timer: 0, clock: 0, look: "" };
-        // A card that was resting (only the avatar) keeps its avatar; only the lines start over.
+        st = {
+          el, phases, opener, rows: new Map(), block: null, seen: new Set(), items: new Map(), order: [],
+          last: -1e9, lastKind: "", timer: 0, clock: 0, wakeTimer: 0, summaryTimer: 0, clearTimer: 0,
+          summaryPlaying: null, summaryQueue: [], summarySession: appState.sessionId || "",
+          headKey: "", headId: "", headRow: null,
+          userCollapsed: null, isCollapsed: true, canToggle: false, wasWorking: null,
+          look: "", statusKey: "",
+        };
         const prev = el.querySelector(".live-area");
-        if (prev && prev.classList.contains("rest")) {
+        if (prev && prev.querySelector(".live-head-pane") && prev.querySelector(".live-card")) {
           prev.querySelector(".live-pane").replaceChildren();
-          st.look = (this.states.get(el) || {}).look || "";
+          prev.querySelector(".live-head-pane").replaceChildren();
+          prev.classList.add("no-card");
+          prev.classList.remove("can-toggle", "collapsed");
+          st.look = oldLook;
+          if (!el.querySelector(".live-status")) {
+            const s = document.createElement("div");
+            s.className = "live-status";
+            s.hidden = true;
+            el.appendChild(s);
+          }
         } else {
-          el.innerHTML = `<button class="live-area paned" type="button" data-open-reasoning="">` +
-            `<span class="live-avatar"></span><div class="live-pane live-tools"></div></button>`;
+          el.innerHTML = `<button class="live-area paned no-card" type="button" data-open-reasoning="">` +
+            `<div class="live-head"><span class="live-avatar"></span><div class="live-head-pane"></div></div>` +
+            `<div class="live-card"><div class="live-pane live-tools"></div></div></button>` +
+            `<div class="live-status" hidden></div>`;
         }
         this.states.set(el, st);
+      } else if (opener && !st.opener) {
+        st.opener = opener;
+        st.last = -1e9;
       }
       st.block = block;
       const area = el.querySelector(".live-area");
       area.dataset.openReasoning = block.from;
-      // Between resting and working the card eases its height (a script animation, so the scroll
-      // follower sees each frame's height: a CSS transition moved the page under it).
-      const fromH = area.offsetHeight;
-      // After text, working: rest for AFTER_TEXT_MS from the text's last change, then show "Working".
       let rest = Boolean(block.rest);
       clearTimeout(st.afterTimer);
       if (block.after) {
@@ -2866,22 +3573,58 @@
       } else {
         st.after = "";
       }
-      st.rest = rest;
-      area.classList.toggle("rest", st.rest);
-      const toH = area.offsetHeight;
-      if (!fresh && Math.abs(toH - fromH) > 1 && animate !== false && !reduceMotion.matches && !document.hidden && el.isConnected) {
-        area.animate([{ height: `${fromH}px` }, { height: `${toH}px` }], { duration: 320, easing: "cubic-bezier(.2, .8, .2, 1)" });
-        followBottom(360);
+      const steps = block.items.filter((it) => it.kind === "tool" || it.kind === "thought");
+      st.progress = shouldShowProgress(block, appState.progress, steps);
+      const statusInfo = rest ? avatarStatus(block) : null;
+      const restingCard = rest && st.progress.length > 0;
+      const isWorkingNow = !rest;
+      if (st.wasWorking !== null && st.wasWorking !== isWorkingNow) {
+        // Working <-> resting transition returns collapse state to automatic (expanded while working, collapsed when resting).
+        st.userCollapsed = null;
       }
-      area.tabIndex = st.rest ? -1 : 0;
+      st.wasWorking = isWorkingNow;
+      st.rest = rest && !restingCard;
+      st.restingCard = restingCard;
+      area.classList.toggle("rest", st.rest);
+      area.classList.toggle("rest-progress", restingCard);
+      delete area.dataset.openMember;
+      delete area.dataset.openStep;
+      if (restingCard) {
+        if (statusInfo && statusInfo.openMember) {
+          area.dataset.openMember = statusInfo.openMember;
+          area.dataset.openReasoning = "";
+        } else if (statusInfo && statusInfo.openStep) {
+          area.dataset.openStep = statusInfo.openStep;
+          area.dataset.openReasoning = "";
+        } else {
+          area.dataset.openReasoning = (statusInfo && statusInfo.openReasoning) || block.from || "";
+        }
+      } else {
+        area.dataset.openReasoning = block.from;
+      }
+      const clickable = !st.rest && Boolean(area.dataset.openReasoning || area.dataset.openStep || area.dataset.openMember);
+      area.tabIndex = clickable ? 0 : -1;
+      area.classList.toggle("static", restingCard && !clickable);
       area.classList.toggle("joined", Boolean(block.joined));
       this.avatar(st);
-      const steps = block.items.filter((it) => it.kind === "tool" || it.kind === "thought");
+      this.status(st, block, animate, statusInfo);
+      st.waiting = Boolean(block.waiting) && !phases && !rest && !steps.length && !(block.errors && block.errors.length) && !block.stop;
+      if (st.waiting) {
+        if (!st.waitStart || st.waitFrom !== block.from) {
+          st.waitFrom = block.from;
+          st.waitTimedOut = false;
+          const now = Date.now();
+          const startedMs = block.start ? block.start * 1000 : 0;
+          st.waitStart = startedMs > 0 && now >= startedMs && now - startedMs < PHASE_LIMIT["ph:ttft"][0] ? startedMs : now;
+        }
+      } else {
+        st.waitStart = 0;
+        st.waitFrom = "";
+        st.waitTimedOut = false;
+      }
       const entries = phases ? phaseEntries(phases, block.stop ? block.stopAt : Date.now()) : [];
-      // Phases are a state, not a stream: each shows the moment it starts.
+      if (st.waiting) entries.push(waitPhaseEntry(st, Date.now()));
       for (const it of entries) st.seen.add(it.id);
-      // A thought line is known by its text, not by its thought's id: when the live thought is saved
-      // (a new id, the same paragraphs) its lines stay where they are instead of coming in again.
       const copies = new Map();
       steps.forEach((it, k) => {
         if (it.kind === "tool") { entries.push(it); return; }
@@ -2891,79 +3634,197 @@
           entries.push(Object.assign(line, { id: `t:${n}:${line.text}` }));
         }
       });
-      // A turn that failed (agy restarted, a load that failed) ends with its error as the newest
-      // line, in red, instead of a separate line under the card: nothing runs any more.
-      st.done = Boolean(block.errors && block.errors.length);
-      for (const it of block.errors || []) {
-        entries.push({ kind: "phase", id: `err:${it.id}`, icon: "error", error: true, running: false, act: it.text || "Failed", secs: "" });
+      const errs = block.errors || [];
+      st.done = errs.length > 0;
+      if (errs.length) {
+        const lastErr = errs[errs.length - 1];
+        entries.push({
+          kind: "phase",
+          id: "ph:error",
+          icon: "error",
+          error: true,
+          running: false,
+          act: lastErr.text || "执行出错",
+          secs: errs.length > 1 ? `×${errs.length}` : "",
+        });
+        st.seen.add("ph:error");
       }
       if (block.stop) {
         st.done = true;
         const stopping = block.stop === "stopping";
         const failed = block.stop === "failed";
         entries.push({ kind: "phase", id: "ph:stop", icon: "stop_circle", running: stopping, error: failed,
-          act: failed ? "Couldn't stop" : stopping ? "Stopping" : "Stopped",
+          act: failed ? "没能停下来" : stopping ? "正在停下来" : "已停下",
           secs: block.stopSecs != null ? phaseSpan(block.stopSecs * 1000) : "" });
         st.seen.add("ph:stop");
       }
       if (st.done) for (const it of entries) if (it.kind === "phase" && it.id !== "ph:stop") it.running = false;
-      // A turn opened elsewhere with nothing to show yet still has a line by the avatar.
-      if (!entries.length && !st.rest) {
-        entries.push({ kind: "phase", id: "ph:work", icon: "more_horiz", running: true, act: "Working", secs: "" });
+      if (!entries.length && !rest) {
+        entries.push({ kind: "phase", id: "ph:work", icon: "more_horiz", running: true, act: "开始处理你的请求", secs: "" });
         st.seen.add("ph:work");
       }
-      // Only a run of steps that itself updated the progress shows it, under the avatar's line.
-      const touched = steps.some((it) => it.kind === "tool" && it.tool && Array.isArray(it.tool.act) && /^Updated? progress$/.test(it.tool.act[1]));
-      st.progress = touched ? progressRows(appState.progress) : [];
       st.items = new Map(entries.map((it) => [it.id, it]));
       st.order = entries.map((it) => it.id);
       const motion = animate !== false && !reduceMotion.matches && !document.hidden;
-      // Opening a chat mid-turn shows what is there at once; only what has just come is paced.
       if (!motion || !st.primed) {
         const recent = Date.now() / 1000 - 5;
         for (const it of entries) {
-          // Phases do not hold back the first step: it comes in the moment it arrives.
           if (it.kind === "phase" || (motion && (it.ts || 0) > recent)) continue;
           st.seen.add(it.id);
-          // The next entry keeps its distance from the last one shown.
           st.last = performance.now();
           st.lastKind = it.kind;
         }
         st.primed = true;
       }
+      if (st.last === -1e9 && !st.timer) {
+        const firstUnseen = st.order.find((i) => !st.seen.has(i));
+        if (firstUnseen) {
+          st.seen.add(firstUnseen);
+          st.lastKind = st.items.get(firstUnseen).kind;
+          st.last = performance.now();
+        }
+      }
+      const wasCardVisible = !area.classList.contains("no-card");
+      const prevRowsH = st.rowsH || 0;
+      this.syncSummary(st, motion);
       this.render(st, motion);
+      observeLiveAvatar(el.querySelector(".live-avatar"));
+      const nowCardVisible = !area.classList.contains("no-card");
+      const heightChanged = wasCardVisible !== nowCardVisible || (nowCardVisible && Math.abs((st.rowsH || 0) - prevRowsH) > 1);
+      if (!fresh && motion && el.isConnected && heightChanged) {
+        followBottom(380);
+        if (!stickToBottom) holdFloor(performance.now());
+      } else if (!fresh && !stickToBottom) {
+        holdFloor(performance.now());
+      }
       this.pump(st);
       this.syncClock(st);
     },
 
-    // The conversation's own avatar, moving as the agent does.
+    // Quietly plays unseen buffered Chinese summaries beside the working avatar (no extra chrome).
+    syncSummary(st, motion) {
+      const sid = appState.sessionId || "";
+      if (st.summarySession !== sid) {
+        clearTimeout(st.summaryTimer);
+        st.summaryTimer = 0;
+        st.summaryPlaying = null;
+        st.summaryQueue = [];
+        st.summarySession = sid;
+      }
+      const list = activeSummaryEntries(st.block);
+      if (!list.length || st.rest || st.restingCard || st.done) {
+        clearTimeout(st.summaryTimer);
+        st.summaryTimer = 0;
+        if (!list.length) { st.summaryPlaying = null; st.summaryQueue = []; }
+        return;
+      }
+      const played = readPlayedSeq(sid);
+      const unseen = list.filter((e) => e.seq > played).slice(-8);
+      const canPlay = !reduceMotion.matches && !document.hidden;
+      if (st.summaryPlaying) {
+        const curSeq = st.summaryPlaying.seq;
+        const more = list.filter((e) => e.seq > curSeq);
+        st.summaryQueue = more;
+        if (!st.summaryTimer && more.length) this.scheduleNextSummary(st, canPlay);
+        return;
+      }
+      if (!canPlay || unseen.length <= 1) {
+        const latest = list[list.length - 1];
+        st.summaryPlaying = latest;
+        st.summaryQueue = [];
+        writePlayedSeq(sid, latest.seq);
+        return;
+      }
+      st.summaryPlaying = unseen[0];
+      st.summaryQueue = unseen.slice(1);
+      writePlayedSeq(sid, unseen[0].seq);
+      this.scheduleNextSummary(st, canPlay);
+    },
+
+    scheduleNextSummary(st, motion) {
+      clearTimeout(st.summaryTimer);
+      st.summaryTimer = 0;
+      if (!st.summaryQueue.length) return;
+      const curText = (st.summaryPlaying && st.summaryPlaying.text) || "";
+      const delay = Math.min(2500, Math.max(1500, 1150 + curText.length * 48));
+      st.summaryTimer = setTimeout(() => {
+        st.summaryTimer = 0;
+        if (this.states.get(st.el) !== st || !st.el.isConnected || st.rest || st.restingCard || st.done) return;
+        const next = st.summaryQueue.shift();
+        if (!next) return;
+        st.summaryPlaying = next;
+        writePlayedSeq(appState.sessionId || "", next.seq);
+        this.render(st, motion && !reduceMotion.matches && !document.hidden);
+        if (st.summaryQueue.length) this.scheduleNextSummary(st, motion);
+      }, delay);
+    },
+
     avatar(st) {
       const look = appState.look;
-      const key = look ? `${look.shape}/${look.face}/${look.color}` : "";
+      const key = look ? `${look.conversation || ""}/${look.shape}/${look.face}/${look.color}` : "";
       if (st.look === key) return;
       st.look = key;
       const slot = st.el.querySelector(".live-avatar");
       if (slot) {
-        slot.innerHTML = look && look.shape ? window.Bloub.svg(look, 32, { badge: false }) : "";
+        slot.innerHTML = look && look.shape ? window.Bloub.svg(look, 32, { badge: false, tier: "page" }) : "";
         if (window.Bloub && window.Bloub.wake) window.Bloub.wake();
       }
     },
 
-    // A phase in progress counts its time.
+    // Single quiet Chinese status line right of the resting avatar (whether bare or with a Progress card below).
+    status(st, block, animate, statusInfo) {
+      clearTimeout(st.wakeTimer);
+      st.wakeTimer = 0;
+      const slot = st.el.querySelector(".live-status");
+      const isResting = st.rest || st.restingCard;
+      const info = statusInfo !== undefined ? statusInfo : (isResting ? avatarStatus(block) : null);
+      if (info && info.wakeAt) {
+        const delay = Math.max(500, Math.round(info.wakeAt * 1000 - Date.now()) + 1000);
+        if (delay < 2147483647) {
+          st.wakeTimer = setTimeout(() => {
+            if (this.states.get(st.el) === st && st.block === block) this.update(st.el, block, animate);
+          }, delay);
+        }
+      }
+      if (!slot) return;
+      if (!isResting || !info) {
+        slot.hidden = true;
+        if (st.statusKey) {
+          slot.replaceChildren();
+          st.statusKey = "";
+        }
+        return;
+      }
+      slot.hidden = false;
+      if (st.statusKey !== info.key) {
+        st.statusKey = info.key;
+        const attr = info.openMember ? ` data-open-member="${esc(info.openMember)}"`
+          : info.openStep ? ` data-open-step="${esc(info.openStep)}"`
+          : info.openReasoning ? ` data-open-reasoning="${esc(info.openReasoning)}"` : "";
+        const lineCls = info.hasIcon ? "live-status-line with-icon" : "live-status-line";
+        slot.innerHTML = attr
+          ? `<button class="live-status-btn" type="button"${attr}><span class="${lineCls}">${info.html}</span></button>`
+          : `<span class="live-status-plain"><span class="${lineCls}">${info.html}</span></span>`;
+        fitStatusLine(slot.querySelector(".live-status-line"));
+        if (window.Bloub && window.Bloub.wake) window.Bloub.wake();
+      }
+    },
+
+    // A phase in progress counts its time on the avatar's head row.
     tick(st) {
       if (!st.el.isConnected) { this.stopClock(st); this.tracked.delete(st); return; }
-      if (!st.phases || st.done || st.rest || hostHidden || document.hidden) { this.stopClock(st); return; }
+      if ((!st.phases && !st.waiting) || st.done || st.rest || st.restingCard || hostHidden || document.hidden) { this.stopClock(st); return; }
       const now = Date.now();
+      const list = st.phases ? phaseEntries(st.phases, now) : st.waitStart ? [waitPhaseEntry(st, now)] : [];
       let anyRunning = false;
-      for (const it of phaseEntries(st.phases, now)) {
-        // A phase that ran past its limit turns red: draw the card again.
+      for (const it of list) {
         const shown = st.items.get(it.id);
         if (it.error && shown && !shown.error) { if (st.block) this.update(st.el, st.block); return; }
         if (!it.running) continue;
         anyRunning = true;
-        const r = st.rows.get(it.id);
-        const t = r && r.querySelector(".live-time");
-        if (t && t.textContent !== it.secs) t.textContent = it.secs;
+        if (st.headRow && st.headId === it.id) {
+          st.headRow.dataset.elapsed = it.secs || "";
+        }
       }
       if (!anyRunning) {
         this.stopClock(st);
@@ -2987,22 +3848,127 @@
       st.seen.add(id);
       st.lastKind = st.items.get(id).kind;
       st.last = performance.now();
-      this.render(st, !reduceMotion.matches && !document.hidden);
+      const area = st.el.querySelector(".live-area");
+      const wasCardVisible = area ? !area.classList.contains("no-card") : false;
+      const prevRowsH = st.rowsH || 0;
+      const motion = !reduceMotion.matches && !document.hidden;
+      this.render(st, motion);
+      const nowCardVisible = area ? !area.classList.contains("no-card") : false;
+      const heightChanged = wasCardVisible !== nowCardVisible || (nowCardVisible && Math.abs((st.rowsH || 0) - prevRowsH) > 1);
+      if (area && motion && st.el.isConnected && heightChanged && stickToBottom) {
+        followBottom(380);
+      }
       this.pump(st);
+    },
+
+    renderHead(st, headItem, motion) {
+      const pane = st.el.querySelector(".live-head-pane");
+      if (!pane) return;
+      if (!headItem) {
+        pane.replaceChildren();
+        st.headKey = "";
+        st.headId = "";
+        st.headRow = null;
+        return;
+      }
+      const running = headItem.id === "ph:stop"
+        ? Boolean(headItem.running)
+        : (!st.done && !headItem.error && liveRunning(headItem));
+      const errBadge = headItem.id === "ph:error" ? (headItem.secs || "") : "";
+      const key = `${headItem.kind}|${headItem.id}|${headItem.text || headItem.act || ""}|${headItem.error ? 1 : 0}|${running ? 1 : 0}|${errBadge}`;
+      if (st.headKey === key) {
+        if (headItem.kind === "phase" && st.headRow) {
+          st.headRow.dataset.elapsed = headItem.secs || "";
+        }
+        return;
+      }
+      const prevRow = st.headRow;
+      const sameId = st.headId === headItem.id && prevRow && prevRow.isConnected;
+      st.headKey = key;
+      st.headId = headItem.id;
+
+      if (sameId) {
+        prevRow.innerHTML = headRowHtml(headItem);
+        prevRow.dataset.elapsed = headItem.kind === "phase" ? (headItem.secs || "") : "";
+        prevRow.classList.toggle("running", running);
+        prevRow.classList.toggle("live-error", Boolean(headItem.error));
+        return;
+      }
+
+      const nextRow = document.createElement("div");
+      nextRow.className = "live-head-row" + (running ? " running" : "") + (headItem.error ? " live-error" : "");
+      nextRow.innerHTML = headRowHtml(headItem);
+      if (headItem.kind === "phase" && headItem.secs) nextRow.dataset.elapsed = headItem.secs;
+      pane.appendChild(nextRow);
+      st.headRow = nextRow;
+
+      if (!motion || !prevRow || !prevRow.isConnected) {
+        if (prevRow && prevRow !== nextRow) prevRow.remove();
+        return;
+      }
+      prevRow.classList.add("leaving");
+      const outAnim = prevRow.animate(
+        [{ opacity: 1, transform: "translateY(0)" }, { opacity: 0, transform: "translateY(-4px)" }],
+        { duration: 200, easing: "cubic-bezier(.2,.8,.2,1)", fill: "forwards" },
+      );
+      outAnim.onfinish = outAnim.oncancel = () => prevRow.remove();
+      nextRow.animate(
+        [{ opacity: 0, transform: "translateY(5px)" }, { opacity: 1, transform: "translateY(0)" }],
+        { duration: 220, easing: "cubic-bezier(.2,.8,.2,1)" },
+      );
     },
 
     render(st, motion) {
       const all = st.order.filter((id) => st.seen.has(id)).map((id) => st.items.get(id));
-      // Newest first. With a progress, the avatar's line and then every step of it.
-      const head = all.slice(-1);
-      const shown = st.progress.length ? head.concat(st.progress) : all.slice(-LIVE_ROWS).reverse();
-      this.patchRows(st, shown, motion);
+      const hasTool = all.some((it) => it.kind === "tool");
+      const terminal = all.slice().reverse().find((it) => it.id === "ph:error" || it.id === "ph:stop");
+
+      // 1. Head row beside the standalone avatar:
+      //    - Resting (bare or with progress below): cleared so `.live-status` occupies that slot.
+      //    - Error / Stop: shown in head row.
+      //    - Live summary (triggers for both tool calls AND pure-thinking turns): replaces raw
+      //      thought line as soon as it arrives.
+      //    - Before first live summary arrives: raw thought line, send phases, or "开始处理你的请求".
+      let headItem = null;
+      if (st.rest || st.restingCard) {
+        headItem = null;
+      } else if (terminal) {
+        headItem = terminal;
+      } else if (st.summaryPlaying) {
+        headItem = { kind: "summary", id: `sum:${st.summaryPlaying.seq}`, text: st.summaryPlaying.text };
+      } else if (hasTool) {
+        const latestThought = all.slice().reverse().find((it) => it.kind === "thought-line");
+        headItem = latestThought || { kind: "summary", id: "sum:boot", text: "开始处理你的请求" };
+      } else {
+        headItem = all[all.length - 1] || null;
+      }
+      this.renderHead(st, headItem, motion);
+
+      // 2. Below-avatar 3-state card:
+      //    - State 1 (Progress): `st.progress` rows whenever active (expanded while working,
+      //      auto-collapsed whenever resting/not working; tappable via `.live-avatar`).
+      //    - State 2 (Steps): up to 5 tool/thought rows once a tool call appears while working
+      //      (expanded by default, collapsible via `.live-avatar`).
+      //    - State 0 (None): no card below.
+      let cardRows = [];
+      if (st.progress.length) {
+        cardRows = st.progress;
+      } else if (!st.rest && !st.restingCard && hasTool) {
+        const multi = all.filter((it) => it.kind === "tool" || it.kind === "thought-line");
+        cardRows = multi.slice(-LIVE_ROWS).reverse();
+      }
+      const canToggle = cardRows.length > 0;
+      const defaultCollapsed = Boolean(st.rest || st.restingCard);
+      const isCollapsed = canToggle ? (st.userCollapsed !== null ? st.userCollapsed : defaultCollapsed) : true;
+      st.canToggle = canToggle;
+      st.isCollapsed = isCollapsed;
+      this.patchRows(st, cardRows, motion, isCollapsed);
     },
 
     sig(st, it) {
       if (it.kind === "progress") return progressRowSig(it);
       if (it.kind === "phase") return `ph|${it.act}|${it.running ? "" : it.secs}`;
-      return it.kind === "thought-line" ? `t|${it.text}` : liveRowSig(it);
+      return it.kind === "thought-line" ? `t|${it.text}` : `${st.done ? 1 : 0}|${liveRowSig(it)}`;
     },
 
     fill(st, r, it) {
@@ -3010,11 +3976,13 @@
       if (it.kind === "progress") {
         r.className = `live-row progress-row ${["working", "completed", "cancelled"].includes(it.step.status) ? it.step.status : "pending"}`;
         r.innerHTML = progressRowHtml(it);
+        fitProgressRow(r);
         return;
       }
+      // Thinking rows inside the Steps card carry the lightbulb icon so all left icons align flush.
       r.innerHTML = it.kind === "thought-line"
         ? `<span class="live-icon">${sym("lightbulb", 16)}</span><span class="live-thought-line">${esc(it.text)}</span>`
-        : it.kind === "phase" ? phaseRowHtml(it) : liveRowHtml(it);
+        : it.kind === "phase" ? phaseRowHtml(it) : liveRowHtml(it, st.done);
       r.classList.toggle("live-error", Boolean(it.error));
     },
 
@@ -3026,21 +3994,66 @@
       return r;
     },
 
-    patchRows(st, shown, animate) {
+    patchRows(st, shown, animate, collapsed) {
       const pane = st.el.querySelector(".live-pane");
       const area = st.el.querySelector(".live-area");
+      const card = st.el.querySelector(".live-card");
       const keep = new Set(shown.map((it) => it.id));
       const motion = animate !== false && !reduceMotion.matches && !document.hidden;
-      // With a progress under it, the avatar's line changes in place: a cross-fade, nothing moves.
+      const canToggle = shown.length > 0;
+      const hideCard = !canToggle || Boolean(collapsed);
+      if (st.clearTimer) {
+        clearTimeout(st.clearTimer);
+        st.clearTimer = 0;
+      }
+      area.classList.toggle("can-toggle", canToggle);
+      area.classList.toggle("collapsed", Boolean(canToggle && collapsed));
+      if (!canToggle) {
+        const wasVisible = !area.classList.contains("no-card");
+        area.classList.add("no-card");
+        st.rowsH = 0;
+        if (card) card.style.setProperty("--rows-h", "0px");
+        if (!motion || !wasVisible) {
+          for (const r of st.rows.values()) r.remove();
+          st.rows.clear();
+          if (st.leavingRows) { for (const r of st.leavingRows) r.remove(); st.leavingRows = null; }
+          if (!motion) {
+            area.classList.add("still");
+            void area.offsetHeight;
+            area.classList.remove("still");
+          }
+        } else {
+          // Mark rows `.leaving` in place while `.live-card` smoothly collapses & fades out, then clear DOM.
+          const doomed = [...st.rows.values()].map((r) => [r, r.offsetTop]);
+          st.rows.clear();
+          for (const [r, top] of doomed) {
+            r.style.top = `${top}px`;
+            r.classList.add("leaving");
+          }
+          st.leavingRows = (st.leavingRows || []).concat(doomed.map(([r]) => r));
+          st.clearTimer = setTimeout(() => {
+            st.clearTimer = 0;
+            if (this.states.get(st.el) !== st) return;
+            if (st.leavingRows) {
+              for (const r of st.leavingRows) r.remove();
+              st.leavingRows = null;
+            }
+          }, 340);
+        }
+        return;
+      }
+      if (st.leavingRows) {
+        for (const r of st.leavingRows) r.remove();
+        st.leavingRows = null;
+      }
       const fade = st.progress.length > 0;
       const before = new Map();
-      if (motion) for (const [id, r] of st.rows) before.set(id, r.getBoundingClientRect().top);
-      // A row that leaves holds its place, absolutely, and goes on down with the rest.
+      if (motion && !hideCard) for (const [id, r] of st.rows) before.set(id, r.getBoundingClientRect().top);
       const leaving = [];
       for (const [id, r] of st.rows) {
         if (keep.has(id)) continue;
         st.rows.delete(id);
-        if (!motion) { r.remove(); continue; }
+        if (!motion || hideCard) { r.remove(); continue; }
         r.style.top = `${r.offsetTop}px`;
         r.classList.add("leaving");
         leaving.push(r);
@@ -3049,29 +4062,25 @@
       shown.forEach((it, i) => {
         let r = st.rows.get(it.id);
         if (!r) { r = this.row(st, it); entering.push(r); }
-        pane.appendChild(r); // in order, newest first, after any leaving rows
+        pane.appendChild(r);
         if (r.dataset.sig !== this.sig(st, it)) this.fill(st, r, it);
         const newest = i === 0 && it.kind !== "progress";
         r.classList.toggle("newest", newest);
-        r.classList.toggle("running", newest && liveRunning(it));
       });
-      // The outline grows with what it holds, up to all its lines, and never shrinks while the turn
-      // runs. Rows sit at its top; once full, the oldest go past the bottom edge.
-      const row = parseFloat(getComputedStyle(pane).getPropertyValue("--live-row")) || 24;
-      const content = [...pane.children].reduce((h, r) => h + (r.classList.contains("leaving") ? 0 : r.offsetHeight), 0);
-      const lines = fade ? Math.max(LIVE_ROWS, shown.length) : LIVE_ROWS;
+      const row = parseFloat(getComputedStyle(pane).getPropertyValue("--live-row")) || 26;
+      const content = [...pane.children].reduce((h, r) => h + (r.classList.contains("leaving") ? 0 : (r.offsetHeight || row)), 0);
+      const lines = st.progress.length ? Math.max(1, shown.length) : LIVE_ROWS;
       const max = lines * row;
-      area.style.setProperty("--live-rows", lines);
-      // Resting, it holds nothing: the next turn's outline grows again from one line.
-      st.rowsH = st.rest ? 0 : Math.min(max, Math.max(st.rowsH || 0, content));
-      area.style.setProperty("--rows-h", `${st.rowsH}px`);
+      st.rowsH = st.progress.length ? content : Math.min(max, Math.max(st.rowsH || 0, content));
+      if (card) card.style.setProperty("--rows-h", `${st.rowsH}px`);
+      area.classList.toggle("no-card", hideCard);
       pane.classList.toggle("over", content > max + 1 || (leaving.length > 0 && !fade));
-      if (!motion) {
-        // The card takes its size at once (opening a chat, a snapshot): with its transitions held,
-        // the outline does not grow from one line as if every step had just come in.
-        area.classList.add("still");
-        void area.offsetHeight;
-        area.classList.remove("still");
+      if (!motion || hideCard) {
+        if (!motion) {
+          area.classList.add("still");
+          void area.offsetHeight;
+          area.classList.remove("still");
+        }
         return;
       }
       const ease = { duration: 320, easing: "cubic-bezier(.2,.8,.2,1)" };
@@ -3084,8 +4093,6 @@
         for (const r of entering) r.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 260 });
         return;
       }
-      // How far the kept rows moved down: the leaving rows go the same way, the entering one comes
-      // down from above by as much.
       let shift = 0;
       const moves = [];
       for (const [id, r] of st.rows) {
@@ -3112,10 +4119,16 @@
   // calls and thoughts: the steps it is working on (up to three) and the next one waiting. Agents sit
   // on the step's own line; the full list is in the Overview. Nothing left to do: the steps come back.
   function progressRows(progress) {
-    const groups = progress && Array.isArray(progress.groups) ? progress.groups : [];
-    // Every top-level step, finished ones too, in the agent's order: nothing folds away.
-    const steps = groups.flatMap((g) => (Array.isArray(g.steps) ? g.steps : [])).filter((st) => !st.indent);
-    return steps.map((step) => ({ kind: "progress", id: `p:${step.id}`, step }));
+    const groups = (progress && Array.isArray(progress.groups) ? progress.groups : [])
+      .filter((g) => Array.isArray(g.steps) && g.steps.length);
+    // Every top-level step, finished ones too, in the agent's order: nothing folds away. No group
+    // title or done/total line here (the Overview has them; the user 2026-12-03). Steps set under one
+    // go with it (the Overview opens to them; here a step does not open).
+    const rows = [];
+    groups.forEach((g, gi) => {
+      for (const step of g.steps.filter((st) => !st.indent)) rows.push({ kind: "progress", id: `p:${gi}:${step.id}`, step });
+    });
+    return rows;
   }
 
   function progressFraction(step) {
@@ -3138,9 +4151,7 @@
         `<circle cx="8" cy="8" r="5.9" fill="none" stroke-width="2.2" stroke-linecap="round" class="arc" stroke-dasharray="${(c * Math.max(0.04, fraction)).toFixed(2)} ${c.toFixed(2)}" transform="rotate(-90 8 8)"/></svg>`;
     }
     if (state === "working") {
-      let spokes = "";
-      for (let k = 0; k < 8; k++) spokes += `<path d="M8 1.2v3.3" transform="rotate(${k * 45} 8 8)" opacity="${(0.25 + 0.75 * k / 7).toFixed(2)}"/>`;
-      return `${open}<g class="spokes" fill="none" stroke-width="1.7" stroke-linecap="round">${spokes}</g></svg>`;
+      return `<span class="glyph working" aria-hidden="true"><span class="spinner sm"></span></span>`;
     }
     return `${open}<circle cx="8" cy="8" r="6.25" fill="none" class="line" stroke-width="1.5"/></svg>`;
   }
@@ -3156,20 +4167,43 @@
 
   function progressRowSig(it) {
     const st = it.step;
-    const marks = (st.involved || []).map((n) => { const m = appState.members.find((x) => x.name === n); return m ? `${m.color}${m.shape}${m.face}` : ""; }).join(",");
+    const marks = (st.involved || []).map((n) => { const m = appState.members.find((x) => x.name === n); return m ? `${m.color}${m.shape}${m.face}${m.state || ""}` : ""; }).join(",");
     return `p|${st.path || ""}|${st.status}|${st.title}|${progressFraction(st)}|${(st.involved || []).join(",")}|${marks}`;
   }
 
-  // In the conversation a step is one line and does not open (the card keeps its height); its
-  // figure, agents' roles and output are under the same step in the Overview.
+  // A step is drawn as in the Overview's card (PaneOverviewView.stepLine): its state, its title,
+  // its output and its agents (named where the whole line fits, marks otherwise), on a tool line's
+  // height. Here a step does not open (no chevron, the card keeps its height) and there is no group
+  // title line; the Overview has both, with taller lines. scripts/design-lint.js keeps the marks,
+  // type and capsules in step.
+  function progressOutName(path) {
+    if (/^https?:\/\//i.test(path)) {
+      try { const u = new URL(path); return u.host + (u.pathname === "/" ? "" : u.pathname); } catch (_) { return path; }
+    }
+    return path.replace(/^file:\/\//, "").split("/").filter(Boolean).pop() || path;
+  }
+
   function progressRowHtml(it) {
     const st = it.step;
     const state = ["working", "completed", "cancelled"].includes(st.status) ? st.status : "pending";
-    const marks = (st.involved || []).slice(0, 4).map((n) => appState.members.find((m) => m.name === n)).filter(Boolean).map(memberMarkHtml).join("");
-    return `<span class="live-icon">${statusGlyph(state, state === "working" ? progressFraction(st) : null)}</span>` +
-      `<span class="progress-title">${esc(st.title)}</span>${st.path ? progressOutIcon(st.path) : ""}` +
-      (marks ? `<span class="progress-marks">${marks}</span>` : "");
+    const members = (st.involved || []).slice(0, 4).map((n) => appState.members.find((m) => m.name === n)).filter(Boolean);
+    const out = st.path ? progressOutIcon(st.path) : "";
+    const named = (out ? `<span class="progress-chip progress-out-chip">${out}<span>${esc(progressOutName(st.path))}</span></span>` : "") +
+      members.map((m) => agentChipHtml({ id: m.name, conv: "", label: agentRef(m.name).label || m.name, look: m, known: true })).join("");
+    const marks = out + (members.length ? `<span class="progress-marks">${members.map((m) => memberMarkHtml(m, 20)).join("")}</span>` : "");
+    return `<span class="live-icon progress-glyph">${statusGlyph(state, state === "working" ? progressFraction(st) : null)}</span>` +
+      `<span class="progress-title">${esc(st.title)}</span>` +
+      (named ? `<span class="progress-named">${named}</span><span class="progress-compact">${marks}</span>` : "");
   }
+
+  // One line always: the names where the whole title fits beside them, else only the marks.
+  function fitProgressRow(r) {
+    if (!r.querySelector(".progress-named")) return;
+    r.classList.remove("compact");
+    const title = r.querySelector(".progress-title");
+    if (title && title.scrollWidth > title.clientWidth + 1) r.classList.add("compact");
+  }
+  window.addEventListener("resize", () => document.querySelectorAll(".live-area .progress-row").forEach(fitProgressRow));
 
   function liveRowSig(it) {
     const t = it.tool || {};
@@ -3194,7 +4228,8 @@
     blockNodes.clear();
     root.innerHTML = `<div class="transcript">` +
       `<div class="earlier-wrap" data-slot="earlier" hidden>` +
-      `<button class="earlier-btn" type="button" data-load-older="1">Earlier messages</button></div>` +
+      `<button class="earlier-btn" type="button" data-load-older="1">Earlier messages</button>` +
+      `<span class="earlier-wait waits" aria-hidden="true"><span class="spinner"></span></span></div>` +
       `<div class="transcript-blocks" data-slot="blocks" style="display:flex;flex-direction:column;gap:8px"></div>` +
       `<div data-slot="question" hidden></div>` +
       `</div>`;
@@ -3236,20 +4271,25 @@
     // The pinned block keeps its place through this render (see holdPin); blocks above the first one
     // on screen change without animating, since nobody sees them.
     if (!loopRaf) pinBlock();
+    if (preservePrepend) unpinFirstBlock();
+    if (!reduceMotion.matches) floorTotal = Math.max(floorTotal, contentHeight());
     const onScreen = firstVisibleBlock();
+    inRenderChat = true;
+    try {
 
     ensureTranscriptShell();
     // New blocks fade in only on incremental patches, never on a fresh transcript, older-page
     // prepend, or same-session full snapshot resync.
     const rawAnimate = blockNodes.size > 0 && !preservePrepend && !forceScrollBottom && !noAnimate;
 
-    const { transcriptItems, pendingItems } = partitionItems(appState.itemsOrder);
+    const parts = partitionItems(appState.itemsOrder);
+    const pendingItems = parts.pendingItems;
+    const transcriptItems = holdOlder(parts.transcriptItems, preservePrepend, forceScrollBottom);
     if (renderPendingTray(pendingItems, rawAnimate)) {
       composer.syncHeight();
     }
 
-    const earlierSlot = transcriptEl.querySelector("[data-slot='earlier']");
-    earlierSlot.hidden = !appState.hasOlder || fillingOlder();
+    syncEarlier();
 
     const blocksSlot = transcriptEl.querySelector("[data-slot='blocks']");
     syncStop();
@@ -3267,14 +4307,15 @@
       }
     }
     const orphans = new Map();
-    // A board card under a new id keeps its element when it shares an item: the window moving on drops
-    // a block's first items.
-    const boardByItem = new Map();
+    // A board card or collapsed failure under a new id keeps its element when it shares an item:
+    // the window moving on drops a block's first items.
+    const sharedByItem = new Map();
     for (const [id, entry] of blockNodes.entries()) {
       if (nextIds.has(id) || entry.kept) continue;
       if (entry.key && !orphans.has(entry.key)) orphans.set(entry.key, id);
-      if (id.startsWith("b:")) {
-        for (const itemId of entry.itemIds || []) boardByItem.set(itemId, id);
+      const kind = id.startsWith("b:") ? "board" : entry.el.dataset.blockType === "failure" ? "failure" : "";
+      if (kind) {
+        for (const itemId of entry.itemIds || []) sharedByItem.set(`${kind}:${itemId}`, id);
       }
     }
     // Remap renamed ids before walking the DOM cursor so in-place reused nodes keep their exact
@@ -3286,13 +4327,13 @@
       const orphanKey = key ? (orphans.has(key) ? key : similarAgentOrphan(key, orphans)) : null;
       let oldId = orphanKey ? orphans.get(orphanKey) : null;
       if (orphanKey) orphans.delete(orphanKey);
-      if (!oldId && block.type === "board" && block.items && block.items.length) {
+      if (!oldId && (block.type === "board" || block.type === "failure") && block.items && block.items.length) {
         for (const it of block.items) {
-          const hit = boardByItem.get(it.id);
+          const hit = sharedByItem.get(`${block.type}:${it.id}`);
           if (hit) { oldId = hit; break; }
         }
         if (oldId) {
-          for (const [k, v] of boardByItem) if (v === oldId) boardByItem.delete(k);
+          for (const [k, v] of sharedByItem) if (v === oldId) sharedByItem.delete(k);
         }
       }
       if (oldId && blockNodes.has(oldId)) {
@@ -3358,8 +4399,13 @@
           grown.push([el, fromAnswer]);
         } else if (animate) {
           if (!reduceMotion.matches && !document.hidden) {
-            el.className = "fade-in";
-            setTimeout(() => el.classList.remove("fade-in"), 320);
+            if (block.type === "user") {
+              el.className = "user-in";
+              setTimeout(() => el.classList.remove("user-in"), 360);
+            } else {
+              el.className = "fade-in";
+              setTimeout(() => el.classList.remove("fade-in"), 320);
+            }
           }
           // The turn's first text taking the work area's place appears where the area was, with no
           // growing: the area fades out over it (below), its room held by the spacer.
@@ -3375,6 +4421,7 @@
         // Strip any finished entrance class from existing nodes so DOM reconciliation never replays fade-in.
         if (entry.el.classList.contains("fade-in")) entry.el.classList.remove("fade-in");
         if (entry.sig !== sig) {
+          if (entry.el.classList.contains("user-in")) entry.el.classList.remove("user-in");
           if (text !== null && (entry.stream || (block.item.live && animate))) {
             if (!animate && !block.item.live) {
               streams.delete(entry);
@@ -3387,9 +4434,11 @@
           } else if (animate && text === null && entry.el.isConnected) {
             // A block that changes height (thinking replaced by a tool step) eases to its new height.
             const from = entry.el.offsetHeight;
+            preserveFloor(from);
             entry.el.innerHTML = renderBlockHtml(block, ctx);
             grown.push([entry.el, from]);
           } else {
+            if (text === null && entry.el.isConnected) preserveFloor(entry.el.offsetHeight);
             entry.el.innerHTML = renderBlockHtml(block, ctx);
           }
           entry.textLength = text === null ? 0 : text.length;
@@ -3399,6 +4448,7 @@
       }
 
       entry.itemIds = (block.items || []).map((it) => it.id);
+      entry.el.dataset.blockType = block.type;
       entry.el.classList.toggle("meta-host", block.type === "meta");
       if (entry.el !== cursor) {
         blocksSlot.insertBefore(entry.el, cursor);
@@ -3457,6 +4507,7 @@
         qSlot.innerHTML = answered.html;
       }
     } else {
+      if (!qSlot.hidden && qSlot.offsetHeight > 0) preserveFloor(qSlot.offsetHeight);
       delete qSlot.dataset.answered;
       qSlot.hidden = true;
       qSlot.innerHTML = "";
@@ -3470,28 +4521,80 @@
       stabilize();
       followBottom(300);
     }
-    fillOlder(earlierSlot);
+    fillOlder();
+    } finally {
+      inRenderChat = false;
+    }
   }
 
-  // Earlier messages load by themselves while the transcript is shorter than two screens: folds and
-  // hidden events can make a page of items look like almost nothing, and a button then is just a chore.
-  // One request at a time (waiting until the first item changes), at most 12 pages per conversation.
+  // Earlier messages load by themselves (app-bugs#130): while the transcript is shorter than two
+  // screens (folds and hidden events can make a page of items look like almost nothing), and when the
+  // reader scrolls up to within a screen of its top. One request at a time, until the first item
+  // changes; at most 12 in a row without the reader scrolling. A request that brings nothing in 8 s
+  // stops them, and the slot at the top shows the Earlier messages button instead of the spinner
+  // (which itself only shows after 1 s, DESIGN.md "Placeholders wait"). The slot keeps one height
+  // whichever it shows, so nothing above the reader moves when it changes.
   function fillingOlder() {
     return olderFill.session === appState.sessionId && olderFill.waitingFor !== undefined && Date.now() - olderFill.since < 8000;
   }
-  function fillOlder(earlierSlot) {
-    if (appState.screen !== "chat") return;
+  function olderNearTop() {
+    return !stickToBottom && window.scrollY <= Math.max(600, window.innerHeight);
+  }
+  function requestOlder() {
+    olderFill.session = appState.sessionId;
+    olderFill.waitingFor = appState.itemsOrder[0] ? appState.itemsOrder[0].id : null;
+    olderFill.since = Date.now();
+    olderFill.pages += 1;
+    postToSwift({ action: "loadOlder", sessionId: appState.sessionId });
+    clearTimeout(olderTimeoutTimer);
+    olderTimeoutTimer = setTimeout(syncEarlier, 8050);
+    syncEarlier();
+  }
+  function fillOlder() {
+    if (appState.screen !== "chat" || !transcriptEl) return;
     if (olderFill.session !== appState.sessionId) olderFill = { session: appState.sessionId, waitingFor: undefined, since: 0, pages: 0 };
     const first = appState.itemsOrder[0] ? appState.itemsOrder[0].id : null;
     if (olderFill.waitingFor !== undefined && olderFill.waitingFor !== first) olderFill.waitingFor = undefined;
     const short = document.documentElement.scrollHeight < window.innerHeight * 2;
-    if (appState.hasOlder && short && !fillingOlder() && olderFill.waitingFor === undefined && olderFill.pages < 12) {
-      olderFill.waitingFor = first;
-      olderFill.since = Date.now();
-      olderFill.pages += 1;
-      postToSwift({ action: "loadOlder", sessionId: appState.sessionId });
+    if (appState.hasOlder && !olderHold && olderFill.waitingFor === undefined && olderFill.pages < 12 &&
+        (short || olderNearTop())) {
+      requestOlder();
     }
-    earlierSlot.hidden = !appState.hasOlder || fillingOlder();
+    syncEarlier();
+  }
+  function syncEarlier() {
+    const slot = transcriptEl && transcriptEl.querySelector("[data-slot='earlier']");
+    if (!slot) return;
+    slot.hidden = !appState.hasOlder;
+    const state = fillingOlder() || olderHold ? "load" : "button";
+    if (slot.dataset.state !== state) slot.dataset.state = state;
+  }
+  // Older items never go in above the reader while the page still moves under the finger or its
+  // momentum: nothing may write the scroll position then (see "Scroll position"), so the block on
+  // screen could not be kept in place and would jump down by everything added. They wait, off
+  // screen, until the page has settled, and then go in with the pinned block held in the same frame.
+  function holdOlder(items, prepend, fresh) {
+    if (fresh) olderHold = null;
+    else if (!olderHold && prepend && renderedFirst && settling(performance.now())) olderHold = renderedFirst;
+    if (olderHold) {
+      const at = items.findIndex((it) => it.id === olderHold);
+      if (at > 0) {
+        items = items.slice(at);
+        if (!olderHoldTimer) olderHoldTimer = setTimeout(releaseOlder, 80);
+      } else {
+        olderHold = null;
+      }
+    }
+    renderedFirst = items[0] ? items[0].id : null;
+    return items;
+  }
+  function releaseOlder() {
+    olderHoldTimer = 0;
+    if (!olderHold) return;
+    if (appState.screen !== "chat") { olderHold = null; return; }
+    if (settling(performance.now())) { olderHoldTimer = setTimeout(releaseOlder, 80); return; }
+    olderHold = null;
+    renderChat({ preservePrepend: true, noAnimate: true });
   }
 
   // What a block shows, for recognizing the same message under a new id.
@@ -3505,6 +4608,7 @@
     if (block.type === "user") return `u:${squash(it.text)}|${(it.media || []).length}`;
     if (block.type === "agent") return `a:${squash(it.text)}`;
     if (block.type === "inbox") return `i:${it.sender || ""}|${it.text || ""}`;
+    if (block.type === "failure") return `f:${squash(it.text)}`;
     return null;
   }
 
@@ -3548,27 +4652,42 @@
     return true;
   }
 
-  function firstVisibleBlock() {
-    if (!transcriptEl) return null;
+  function visiblePinAnchors(fromBottom) {
+    if (!transcriptEl) return [];
     const slot = transcriptEl.querySelector("[data-slot='blocks']");
-    if (!slot) return null;
-    for (const el of slot.children) {
-      if (el.classList.contains("leaving") || el.classList.contains("kept")) continue;
-      if (el.getBoundingClientRect().bottom > 0) return el;
+    if (!slot) return [];
+    const out = [];
+    if (fromBottom) {
+      for (let el = slot.lastElementChild; el && out.length < 6; el = el.previousElementSibling) {
+        // A turn's meta block, turn-source line and the agent's card are not what is being read:
+        // the text above them is (and an orphan source line collapses when a silent turn ends).
+        if (el.classList.contains("leaving") || el.classList.contains("kept") || el.classList.contains("meta-host") ||
+            el.dataset.blockId === "live" || el.dataset.blockType === "source") continue;
+        if (el.getBoundingClientRect().top < window.innerHeight) out.push(el);
+      }
+    } else {
+      for (const el of slot.children) {
+        if (out.length >= 6) break;
+        if (el.classList.contains("leaving") || el.classList.contains("kept") || el.classList.contains("meta-host")) continue;
+        if (el.getBoundingClientRect().bottom > 0) out.push(el);
+      }
     }
-    return null;
+    return out;
   }
 
-  function lastVisibleBlock() {
-    if (!transcriptEl) return null;
-    const slot = transcriptEl.querySelector("[data-slot='blocks']");
-    if (!slot) return null;
-    for (let el = slot.lastElementChild; el; el = el.previousElementSibling) {
-      // A turn's meta block and the agent's card are not what is being read: the text above them is.
-      if (el.classList.contains("leaving") || el.classList.contains("kept") || el.classList.contains("meta-host") || el.dataset.blockId === "live") continue;
-      if (el.getBoundingClientRect().top < window.innerHeight) return el;
-    }
-    return null;
+  // Older items going in above take the date line (and the time over the user's bubble) from the old
+  // first block, so its top moves by that much against everything under it: kept in place it threw
+  // the text being read 39 px up (measured, iPhone width). The block under it is kept instead.
+  function unpinFirstBlock() {
+    if (!pin || pin.anchors.length < 2) return;
+    const slot = transcriptEl && transcriptEl.querySelector("[data-slot='blocks']");
+    let top = slot && slot.firstElementChild;
+    while (top && (top.classList.contains("leaving") || top.classList.contains("kept") || top.classList.contains("meta-host"))) top = top.nextElementSibling;
+    if (top && pin.anchors[0].el === top) pin.anchors.shift();
+  }
+
+  function firstVisibleBlock() {
+    return visiblePinAnchors(false)[0] || null;
   }
 
   // True when el sits above the anchor block, where an animated collapse would move what is read.
@@ -3578,8 +4697,19 @@
 
   // A removed block fades out and folds its height away, so nothing below it jumps.
   function leave(el, animated) {
-    if (!animated || !el.isConnected || reduceMotion.matches) { el.remove(); return; }
-    el.classList.remove("fade-in");
+    if (!animated || !el.isConnected || reduceMotion.matches) {
+      if (el.isConnected) preserveFloor(el.offsetHeight + gapAbove(el));
+      el.remove();
+      return;
+    }
+    // At the bottom of a scrolled chat, shrinking an in-flow block via CSS height transition dips
+    // scrollHeight between JS ticks and WebKit clamps scrollY. Hand its room to the spacer first
+    // and fade it out of flow so scrollHeight never shrinks by a pixel.
+    if (stickToBottom && appState.screen === "chat") {
+      crossfadeOut(el);
+      return;
+    }
+    el.classList.remove("fade-in", "user-in");
     el.classList.add("leaving");
     el.style.height = `${el.offsetHeight}px`;
     el.getBoundingClientRect();
@@ -3589,7 +4719,11 @@
     el.style.borderTopWidth = el.style.borderBottomWidth = "0px";
     el.style.marginTop = `${-gapAbove(el)}px`;
     el.style.opacity = "0";
-    setTimeout(() => el.remove(), 260);
+    setTimeout(() => {
+      if (el.isConnected) preserveFloor(el.offsetHeight + gapAbove(el));
+      el.remove();
+      if (appState.screen === "chat") stabilize();
+    }, 260);
     followBottom(300);
   }
 
@@ -3601,7 +4735,7 @@
     const top = el.offsetTop; // where it is, and where the text (after it) moves up to
     floorTotal = Math.max(floorTotal, contentHeight());
     if (stickToBottom && appState.screen === "chat") setFloor(floorHeight() + el.offsetHeight + gapAbove(el));
-    el.classList.remove("fade-in");
+    el.classList.remove("fade-in", "user-in");
     el.classList.add("leaving");
     el.style.position = "absolute";
     el.style.left = "0";
@@ -4020,6 +5154,7 @@
     appState.artifact = { sessionId: appState.sessionId, relPath, name, kind, url, updatedAt: msg.updatedAt || "" };
 
     const token = ++artifactFetchToken;
+    if (window.SwarmFileView) window.SwarmFileView.clear();
     root.classList.toggle("artifact-kind-html", kind === "html");
 
     if (kind === "image") {
@@ -4054,6 +5189,16 @@
         root.innerHTML = `<article class="artifact-doc md">${window.SwarmMarkdown.render(text)}</article>`;
         hydrateRichContent(root);
         window.scrollTo(0, 0);
+        return;
+      }
+      // Structured data (CSV/TSV/JSON/JSONL/Diff) or code artifacts share SwarmFileView.
+      if (window.SwarmFileView) {
+        window.SwarmFileView.set({
+          path: relPath || name,
+          name,
+          text,
+          size: text.length,
+        });
         return;
       }
       // Plain text / code / JSON fallback
@@ -4107,6 +5252,9 @@
   root.addEventListener("animationend", (e) => {
     if (e.animationName === "swarm-fade-in" && e.target && e.target.classList && e.target.classList.contains("fade-in")) {
       e.target.classList.remove("fade-in");
+    } else if (e.animationName === "user-bubble-in" && e.target && e.target.closest) {
+      const host = e.target.closest(".user-in");
+      if (host) host.classList.remove("user-in");
     }
   });
   if (pendingTray) {
@@ -4116,6 +5264,16 @@
       }
     });
   }
+
+  root.addEventListener("keydown", (e) => {
+    if ((e.key === "Enter" || e.key === " ") && e.target && e.target.closest) {
+      const toggle = e.target.closest(".user-quote-toggle");
+      if (toggle) {
+        e.preventDefault();
+        toggle.click();
+      }
+    }
+  });
 
   root.addEventListener("click", (e) => {
     // Copy code block
@@ -4228,6 +5386,37 @@
       return;
     }
 
+    // Independent quote fold inside a user bubble: tap anywhere on a collapsed quote (or its
+    // chevron when expanded) to toggle without affecting whole-bubble folding or text selection.
+    const quoteToggle = e.target.closest(".user-quote-toggle");
+    const collapsedQuote = !quoteToggle && !e.target.closest("a, .member-ref")
+      ? e.target.closest(".user-quote-fold.clamp:not(.open)")
+      : null;
+    if (quoteToggle || collapsedQuote) {
+      const sel = window.getSelection();
+      if (collapsedQuote && sel && !sel.isCollapsed) return;
+      const fold = (quoteToggle || collapsedQuote).closest(".user-quote-fold");
+      if (fold && fold.classList.contains("clamp")) {
+        const key = fold.dataset.quoteFold;
+        const beforeBottom = fold.getBoundingClientRect().bottom;
+        const opening = !fold.classList.contains("open");
+        if (key) {
+          if (opening) openQuoteFolds.add(key);
+          else openQuoteFolds.delete(key);
+        }
+        fold.classList.toggle("open", opening);
+        const btn = fold.querySelector(".user-quote-toggle");
+        if (btn) btn.setAttribute("aria-expanded", String(opening));
+        const textEl = fold.closest(".user-text");
+        if (textEl) syncUserClamps([textEl]);
+        if (!opening) {
+          const moved = fold.getBoundingClientRect().bottom - beforeBottom;
+          if (Math.abs(moved) >= 1) setScroll(Math.max(0, window.scrollY + moved));
+        }
+      }
+      return;
+    }
+
     // Show More / Show Less under a long message of yours. Folding keeps the button where it was
     // on screen, so the reader stays at the message instead of somewhere far below it.
     const moreBtn = e.target.closest("[data-user-more]");
@@ -4252,6 +5441,32 @@
     if (boardEl) {
       const post = boardMessages.get(boardEl.dataset.openBoardMsg);
       if (post) postToSwift({ action: "openBoardMessage", message: boardMessagePayload(post) });
+      return;
+    }
+
+    // Tapping the small Bloub avatar toggles expand/collapse of the below-avatar card without opening Reasoning.
+    // While resting/static without a card, tapping `.live-avatar` does nothing (right-click / long-press opens AgentMenu).
+    const liveAvatar = e.target.closest(".live-avatar");
+    if (liveAvatar) {
+      const area = liveAvatar.closest(".live-area");
+      if (area && area.classList.contains("can-toggle")) {
+        e.preventDefault();
+        e.stopPropagation();
+        const blockEl = liveAvatar.closest("[data-block-id='live']");
+        if (blockEl) liveArea.toggleCard(blockEl);
+        return;
+      }
+      if (area && (area.classList.contains("rest") || area.classList.contains("static"))) {
+        e.preventDefault();
+        e.stopPropagation();
+        return;
+      }
+    }
+
+    // One step's detail sheet (e.g. a running background command from the avatar status line).
+    const stepBtn = e.target.closest("[data-open-step]");
+    if (stepBtn && stepBtn.dataset.openStep) {
+      postToSwift({ action: "openStep", itemId: stepBtn.dataset.openStep });
       return;
     }
 
@@ -4304,7 +5519,8 @@
     // Earlier messages
     const olderBtn = e.target.closest("[data-load-older]");
     if (olderBtn) {
-      postToSwift({ action: "loadOlder", sessionId: appState.sessionId });
+      olderFill.pages = 0;
+      requestOlder();
       return;
     }
 
@@ -4778,9 +5994,9 @@
   function swipeBlockAt(target) {
     const el = target && target.closest ? target : target && target.parentElement;
     if (!el || appState.screen !== "chat" || appState.readOnly) return null;
-    if (el.closest("a, button, input, textarea, [contenteditable], .member-ref, [data-open-member], details > summary")) return null;
-    const bubble = el.closest(".block-user .user-text, .inbox-card");
-    if (bubble) return { el: bubble, kind: bubble.classList.contains("user-text") ? "user" : "inbox" };
+    if (el.closest("a, button, input, textarea, [contenteditable], .member-ref, [data-open-member], .user-quote-toggle, details > summary")) return null;
+    const bubble = el.closest(".block-user .user-bubble, .inbox-card");
+    if (bubble) return { el: bubble, kind: bubble.classList.contains("user-bubble") ? "user" : "inbox" };
     const body = el.closest(".agent-body");
     if (!body) return null;
     const unit = el.closest(".md-code, .md-mermaid, .md-math, .katex-display, tr, li, h1, h2, h3, h4, h5, h6, p, .md-alert, blockquote");
@@ -5031,10 +6247,21 @@
     }
   });
 
+  // Capture Enter while voice recording so even a focused button inside the voice bar cannot eat it.
+  document.addEventListener("keydown", (e) => {
+    if (e.isComposing || e.keyCode === 229 || e.which === 229 || composer.isComposingRecently()) return;
+    if (e.key === "Enter" && !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey) {
+      if (composer.handleVoiceEnter()) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+    }
+  }, true);
+
   // Single document-level keyboard shortcuts:
   // - Enter while voice recording -> stop, keep the text and focus the message box
   // - Enter with a draft while no field has the cursor -> send it
-  // - Layered Escape: msgContextMenu -> selectionReplyBtn + clear selection -> voice -> openMenu -> target -> quote -> stop
+  // - Layered Escape: msgContextMenu -> selectionReplyBtn + clear selection -> voice -> openMenu -> quote -> stop
   document.addEventListener("keydown", (e) => {
     if (e.isComposing || e.keyCode === 229 || e.which === 229 || composer.isComposingRecently()) return;
     if (e.key === "Enter" && !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey) {
@@ -5066,6 +6293,7 @@
 
   window.addEventListener("scroll", () => {
     if (isAutoScrolling) return;
+    clearAvatarHold(true);
     hideSelectionPill();
     if (msgContextMenu && !msgContextMenu.hidden && Math.abs(window.scrollY - contextMenuScrollY) > 6) {
       hideContextMenu();
@@ -5073,9 +6301,86 @@
   }, { passive: true });
 
   window.addEventListener("blur", () => {
+    clearAvatarHold(true);
     hideSelectionPill();
     hideContextMenu();
   });
+
+  // Live avatar menu: right-click (Mac / iPad trackpad) or touch long-press (iPhone / iPad) opens
+  // the native system AgentMenu anchored to `.live-avatar`, without triggering tap-to-toggle or
+  // text selection.
+  const AVATAR_LONG_PRESS_MS = 420;
+  const AVATAR_LONG_PRESS_SLOP = 10;
+  let avatarHold = null;
+  let avatarMenuSwallowClick = -1e9;
+
+  function liveAvatarFrom(target) {
+    const el = target && target.closest ? target : target && target.parentElement;
+    return el && el.closest ? el.closest(".live-avatar") : null;
+  }
+
+  function openLiveAvatarMenu(avatar) {
+    if (!avatar || appState.screen !== "chat" || !appState.sessionId) return;
+    const sel = window.getSelection();
+    if (sel && !sel.isCollapsed) sel.removeAllRanges();
+    const r = avatar.getBoundingClientRect();
+    postToSwift({
+      action: "agentMenu",
+      sessionId: appState.sessionId,
+      rect: {
+        x: Math.round(r.left),
+        y: Math.round(r.top),
+        w: Math.max(1, Math.round(r.width)),
+        h: Math.max(1, Math.round(r.height)),
+      },
+    });
+  }
+
+  function clearAvatarHold(swallowIfFired) {
+    const h = avatarHold;
+    if (!h) return;
+    avatarHold = null;
+    if (h.timer) clearTimeout(h.timer);
+    h.el.classList.remove("holding");
+    if (swallowIfFired && h.fired) {
+      avatarMenuSwallowClick = performance.now();
+    }
+  }
+
+  document.addEventListener("touchstart", (e) => {
+    if (e.touches.length !== 1) { clearAvatarHold(true); return; }
+    const avatar = liveAvatarFrom(e.target);
+    if (!avatar || appState.screen !== "chat" || !appState.sessionId) return;
+    clearAvatarHold(false);
+    const t = e.touches[0];
+    const h = { el: avatar, x0: t.clientX, y0: t.clientY, fired: false, timer: 0 };
+    avatar.classList.add("holding");
+    h.timer = setTimeout(() => {
+      if (avatarHold !== h) return;
+      h.timer = 0;
+      h.fired = true;
+      h.el.classList.remove("holding");
+      avatarMenuSwallowClick = performance.now();
+      openLiveAvatarMenu(h.el);
+    }, AVATAR_LONG_PRESS_MS);
+    avatarHold = h;
+  }, { passive: true });
+  document.addEventListener("touchmove", (e) => {
+    if (!avatarHold) return;
+    if (e.touches.length !== 1) { clearAvatarHold(true); return; }
+    const t = e.touches[0];
+    if (Math.hypot(t.clientX - avatarHold.x0, t.clientY - avatarHold.y0) > AVATAR_LONG_PRESS_SLOP) {
+      clearAvatarHold(true);
+    }
+  }, { passive: true });
+  document.addEventListener("touchend", () => clearAvatarHold(true), { capture: true, passive: true });
+  document.addEventListener("touchcancel", () => clearAvatarHold(true), { capture: true, passive: true });
+  document.addEventListener("click", (e) => {
+    if (performance.now() - avatarMenuSwallowClick < 500) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+  }, true);
 
   // Context menu integration:
   // - Inside composer: keep native edit menu.
@@ -5093,6 +6398,13 @@
         action: "voiceInputMenu",
         rect: { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) },
       });
+      return;
+    }
+    const liveAvatar = liveAvatarFrom(e.target);
+    if (liveAvatar) {
+      e.preventDefault();
+      clearAvatarHold(false);
+      openLiveAvatarMenu(liveAvatar);
       return;
     }
     // A link gets the system's link menu (open, open in browser, copy link) from ChatWebHost.
@@ -5153,8 +6465,6 @@
     if ("model" in msg) appState.model = msg.model || null;
     if (Array.isArray(msg.models)) appState.models = msg.models;
     if (typeof msg.engine === "string") appState.engine = msg.engine;
-    if (typeof msg.folder === "string") appState.folderLabel = msg.folder;
-    if ("target" in msg) appState.target = msg.target || null;
     const hasMembers = Array.isArray(msg.members);
     if (hasMembers) {
       appState.members = msg.members;
@@ -5163,14 +6473,21 @@
       if (key !== window.SwarmMarkdown.contextKey) agentLabelsMissed();
       window.SwarmMarkdown.contextKey = key;
     }
-    if ("look" in msg) appState.look = msg.look || null;
+    // The page's own look is this conversation's mark: keyed by it, so it matches its member row
+    // (when it is in `members`) and never another agent's that shares its look.
+    if ("look" in msg) appState.look = msg.look ? Object.assign({ conversation: appState.sessionId || "" }, msg.look) : null;
     if (hasMembers || ("look" in msg && appState.look)) {
-      const batch = hasMembers ? msg.members.slice() : [];
+      // Always the whole set: a mark whose agent is not in it rests.
+      const batch = appState.members.slice();
       if (appState.look) batch.push(appState.look);
       window.Bloub.setMembers(batch);
     }
     if (Array.isArray(msg.artifacts)) appState.artifacts = msg.artifacts;
     if ("progress" in msg) appState.progress = msg.progress || null;
+    if ("liveSummary" in msg) appState.liveSummary = msg.liveSummary || null;
+    if ("nextWake" in msg) appState.nextWake = typeof msg.nextWake === "number" ? msg.nextWake : null;
+    if ("nextWakeTitle" in msg) appState.nextWakeTitle = typeof msg.nextWakeTitle === "string" && msg.nextWakeTitle.trim() ? msg.nextWakeTitle.trim() : null;
+    if (Array.isArray(msg.backgroundTasks)) appState.backgroundTasks = msg.backgroundTasks;
     if (typeof msg.connection === "string") renderConnection(msg.connection);
 
     // Support string state ("loading" | "working" | "asking" | "idle" | "error") and object state
@@ -5218,9 +6535,22 @@
       case "toggleVoice":
         composer.toggleVoice();
         break;
-      case "submitQueue":
+      case "voiceEnter":
+        composer.handleVoiceEnter();
+        break;
+      case "voiceCancel":
+        composer.handleVoiceEscape();
+        break;
+      case "submitQueue": {
+        const qInput = document.activeElement && document.activeElement.closest && document.activeElement.closest("[data-q-text]");
+        if (qInput) {
+          const btn = qInput.closest(".question-card")?.querySelector("[data-q-submit]");
+          if (btn && !btn.disabled) btn.click();
+          break;
+        }
         composer.submit("queue");
         break;
+      }
       case "submitSteer":
         composer.submit("steer");
         break;
@@ -5236,10 +6566,6 @@
           syncStop();
           scheduleChatRender();
         }
-        break;
-      case "setTarget":
-        appState.target = payload || null;
-        composer.setTarget(appState.target);
         break;
       case "replySelection":
         applyQuoteReply(typeof payload === "string" ? payload : undefined);
@@ -5288,17 +6614,17 @@
             offset: msg.keyboardOpen ? Math.max(0, Math.round(Number(msg.keyboardOffset) || 0)) : 0,
           };
         }
+        if (msg.voice === false) {
+          document.body.classList.add("no-voice");
+          composer.setVoiceEnabled(false);
+        }
         applyTextScale();
         syncVisualViewport();
         break;
 
-      case "hardwareKeyboard": {
-        const connected = typeof msg.connected === "boolean"
-          ? msg.connected
-          : (typeof msg.hardwareKeyboard === "boolean" ? msg.hardwareKeyboard : Boolean(msg.enabled));
-        setHardwareKeyboard(connected);
+      case "hardwareKeyboard":
+        setHardwareKeyboard(Boolean(msg.connected));
         break;
-      }
 
       case "setTheme":
         applyTheme(msg.theme);
@@ -5339,6 +6665,7 @@
             offset: msg.keyboardOpen ? Math.max(0, Math.round(Number(msg.keyboardOffset) || 0)) : 0,
           };
           syncVisualViewport();
+          composer.refreshVoiceMetrics();
           if (msg.settled) {
             composer.syncHeight();
             composer.repositionMenus();
@@ -5348,6 +6675,7 @@
                 syncVisualViewport();
                 composer.syncHeight();
                 composer.repositionMenus();
+                composer.refreshVoiceMetrics();
               });
             }
           }
@@ -5373,7 +6701,26 @@
         break;
 
       case "setArtifact":
+        observeLiveAvatar(null);
         renderArtifact(msg);
+        break;
+
+      case "setFile":
+        observeLiveAvatar(null);
+        enterArtifactChrome();
+        document.documentElement.dataset.mode = "artifact";
+        appState.screen = "file";
+        appState.artifactKey = "";
+        root.classList.remove("artifact-kind-html");
+        transcriptEl = null;
+        blockNodes.clear();
+        clearPendingTray();
+        if (msg.theme) applyTheme(msg.theme);
+        if (window.SwarmFileView) window.SwarmFileView.set(msg);
+        break;
+
+      case "fileCommand":
+        if (window.SwarmFileView) window.SwarmFileView.command(msg);
         break;
 
       case "boardJump":
@@ -5384,6 +6731,7 @@
         break;
 
       case "setBoard":
+        observeLiveAvatar(null);
         enterArtifactChrome();
         document.documentElement.dataset.mode = "board";
         appState.screen = "board";
@@ -5394,6 +6742,7 @@
         break;
 
       case "setSession": {
+        if (window.SwarmFileView) window.SwarmFileView.clear();
         const changed = appState.screen !== "chat" || appState.sessionId !== msg.sessionId;
         if (changed) loadAgentLabels();
         delete document.documentElement.dataset.mode;
@@ -5409,6 +6758,10 @@
         appState.loading = false;
         if (changed) {
           appState.artifacts = [];
+          appState.nextWake = null;
+          appState.nextWakeTitle = null;
+          appState.liveSummary = null;
+          appState.backgroundTasks = [];
           if (window.Bloub && window.Bloub.reset) window.Bloub.reset();
         }
         applySessionMeta(msg);
@@ -5417,6 +6770,7 @@
           floorTotal = 0;
           setFloor(0);
           openFolds.clear();
+          openQuoteFolds.clear();
           const prevLive = blockNodes.get("live");
           if (prevLive) liveArea.cleanup(prevLive.el);
           blockNodes.clear();
@@ -5456,9 +6810,7 @@
           readOnlyText: appState.readOnlyText,
           model: appState.model,
           models: appState.models,
-          target: appState.target,
           engine: appState.engine || "",
-          folderLabel: appState.folderLabel || "",
           members: appState.members || [],
         }, (changed && typeof msg.draft === "string") ? { draft: msg.draft } : undefined);
         if (!changed) syncEditingState();
@@ -5475,7 +6827,11 @@
         const hasUpsert = Array.isArray(msg.upsert) && msg.upsert.length > 0;
         const checkQuestion = "question" in msg || (msg.state && typeof msg.state === "object" && "question" in msg.state);
         const checkProgress = "progress" in msg;
+        const checkLiveSummary = "liveSummary" in msg;
         const checkLook = "look" in msg;
+        const checkWake = "nextWake" in msg;
+        const checkWakeTitle = "nextWakeTitle" in msg;
+        const checkBg = Array.isArray(msg.backgroundTasks);
         const checkMembers = Array.isArray(msg.members);
         const checkArtifacts = Array.isArray(msg.artifacts);
         const prevHasOlder = appState.hasOlder;
@@ -5484,7 +6840,11 @@
         const prevWorking = appState.working;
         const prevQuestion = checkQuestion ? JSON.stringify(appState.question) : "";
         const prevProgress = checkProgress ? JSON.stringify(appState.progress) : "";
+        const prevLiveSummary = checkLiveSummary ? JSON.stringify(appState.liveSummary) : "";
         const prevLook = checkLook && appState.look ? `${appState.look.shape}/${appState.look.face}/${appState.look.color}` : "";
+        const prevWake = checkWake ? appState.nextWake : null;
+        const prevWakeTitle = checkWakeTitle ? appState.nextWakeTitle : null;
+        const prevBg = checkBg ? JSON.stringify(appState.backgroundTasks) : "";
         const prevMembers = checkMembers ? membersKey() : "";
         const prevArtifacts = checkArtifacts ? JSON.stringify(appState.artifacts) : "";
 
@@ -5519,9 +6879,7 @@
           readOnlyText: appState.readOnlyText,
           model: appState.model,
           models: appState.models,
-          target: appState.target,
           engine: appState.engine || "",
-          folderLabel: appState.folderLabel || "",
           members: appState.members || [],
         });
         syncEditingState();
@@ -5534,7 +6892,11 @@
           appState.working !== prevWorking ||
           (checkQuestion && JSON.stringify(appState.question) !== prevQuestion) ||
           (checkProgress && JSON.stringify(appState.progress) !== prevProgress) ||
+          (checkLiveSummary && JSON.stringify(appState.liveSummary) !== prevLiveSummary) ||
           (checkLook && nextLook !== prevLook) ||
+          (checkWake && appState.nextWake !== prevWake) ||
+          (checkWakeTitle && appState.nextWakeTitle !== prevWakeTitle) ||
+          (checkBg && JSON.stringify(appState.backgroundTasks) !== prevBg) ||
           (checkMembers && membersKey() !== prevMembers) ||
           (checkArtifacts && JSON.stringify(appState.artifacts) !== prevArtifacts);
         if (transcriptDirty) {
@@ -5544,6 +6906,7 @@
       }
 
       case "setHome": {
+        observeLiveAvatar(null);
         const changed = appState.screen !== "home";
         delete document.documentElement.dataset.mode;
         root.classList.remove("artifact-kind-html");
@@ -5567,17 +6930,11 @@
           if (window.Bloub && window.Bloub.reset) window.Bloub.reset();
           resetEditingState();
         }
-        const folderList = Array.isArray(msg.folderItems) && msg.folderItems.length
-          ? msg.folderItems
-          : (Array.isArray(msg.folders) ? msg.folders : []);
         appState.home = {
-          mode: msg.mode === "claude" ? "claude" : "chat",
-          folders: folderList,
-          selectedFolder: msg.selectedFolder || null,
+          mode: (typeof msg.mode === "string" && msg.mode) ? msg.mode : "chat",
           model: msg.model || null,
           models: Array.isArray(msg.models) ? msg.models : [],
           engines: Array.isArray(msg.engines) ? msg.engines : [],
-          machine: typeof msg.machine === "string" ? msg.machine : "",
           active: Array.isArray(msg.active) ? msg.active : [],
           sending: Boolean(msg.sending),
           error: msg.error || null,
@@ -5590,12 +6947,8 @@
           readOnly: false,
           model: appState.home.model,
           models: appState.home.models,
-          target: null,
           homeMode: appState.home.mode,
           engines: appState.home.engines,
-          machine: appState.home.machine,
-          folders: appState.home.folders,
-          selectedFolder: appState.home.selectedFolder,
           error: appState.home.error,
         }, (changed && typeof msg.draft === "string") ? { draft: msg.draft } : undefined);
         renderHome();
@@ -5608,6 +6961,10 @@
 
       case "voice":
         composer.handleVoiceEvent(msg);
+        break;
+
+      case "voiceGesture":
+        composer.handleVoiceGesture(msg);
         break;
 
       case "command":
@@ -5625,6 +6982,7 @@
     // For board.js (the Board pane), which draws members and messages the way the transcript does.
     kit: {
       esc, sym, postToSwift, memberChipHtml, agentTextHtml, leadingMentions, boardWho, firstLine, plainMarkdown,
+      hydrateRichContent,
       mediaUrl: resolveMediaUrl,
       setMembers: (members) => {
         appState.members = Array.isArray(members) ? members : [];
@@ -5633,6 +6991,8 @@
       },
     },
     setArtifact: (msg) => receive(Object.assign({ type: "setArtifact" }, msg)),
+    setFile: (msg) => receive(Object.assign({ type: "setFile" }, msg)),
+    fileCommand: (msg) => receive(Object.assign({ type: "fileCommand" }, msg)),
     setTheme: (theme) => receive({ type: "setTheme", theme }),
     getState: () => ({
       platform: appState.platform,
@@ -5644,6 +7004,9 @@
       working: appState.working,
       openFolds: Array.from(openFolds),
       stickToBottom,
+      // True while the spacer is giving its room back, so a test can tell the turn's own frames
+      // and scrolls (nothing may move) from the ease's that follow it (`easeFloor`).
+      floorEasing,
       itemCount: appState.itemsOrder.length,
       artifactCount: appState.artifacts.length,
       embedCount: liveEmbeds.size,
