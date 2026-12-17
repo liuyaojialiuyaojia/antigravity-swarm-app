@@ -1,6 +1,6 @@
 import SwiftUI
 /// One bloub, `size` points square. A still one redraws only while it settles; a moving one runs at
-/// 15 fps while watching and 24 fps while working/speaking, paused while the scene is inactive.
+/// 24 fps while working/speaking, paused while the scene is inactive.
 /// A change of motion eases over from where the head was instead of snapping.
 struct BloubMark: View {
     @Environment(\.scenePhase) private var scenePhase
@@ -36,8 +36,7 @@ struct BloubMark: View {
                     }
                 }
             } else {
-                let interval = motion == .watching ? 1.0 / 15.0 : 1.0 / 24.0
-                TimelineView(.animation(minimumInterval: interval, paused: scenePhase != .active)) { ctx in
+                TimelineView(.animation(minimumInterval: 1.0 / 24.0, paused: scenePhase != .active)) { ctx in
                     canvas(at: ctx.date.timeIntervalSinceReferenceDate)
                 }
             }

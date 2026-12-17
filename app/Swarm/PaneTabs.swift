@@ -8,7 +8,7 @@ import WebKit
 // the Hub's ports site, which keeps the machine, port and sign-in in cookies, so such a tab gets
 // a cookie store of its own and `url` keeps showing the localhost address; inside any such page the
 // Hub turns other localhost addresses into `/__port/<port>/…` on the same site
-// (`direct runner port`). A `file://` address (an HTML, PDF or SVG file) opens the same
+// (localhost / file routing). A `file://` address (an HTML, PDF or SVG file) opens the same
 // way but through swarmd's `/__fs/open` instead, which reads it from the runner on the machine that has
 // the file (`node`, which swarmd names when the app asks for it). Both addresses are worked out in
 // Swarm/PageRoute.swift.
@@ -220,7 +220,7 @@ final class WebTab: Identifiable {
     }
 
     /// Enables `-apple-visual-effect: -apple-system-glass-material` on `WebPage`'s underlying
-    /// `WKWebView` for trusted local (local/configured) pages only.
+    /// `WKWebView` for trusted local pages only.
     private static func enableSystemAppearance(on page: WebPage) {
         _ = page.customUserAgent
         guard let webView = backingWebView(of: page) else { return }
@@ -297,7 +297,7 @@ final class WebTab: Identifiable {
     }
 
     /// A machine's short name, as localhost/file tabs show it: the part before the first hyphen, skipping a Mac
-    /// model prefix ("cloud-box" is cloud, "macbookpro-work" is work, "mbp1" stays).
+    /// model prefix ("cloud-server" is cloud, "macbookpro-work" is work, "devbox" stays).
     static func shortMachine(_ machine: String) -> String {
         let parts = machine.split(separator: "-").map(String.init)
         guard parts.count > 1 else { return machine }
@@ -405,8 +405,8 @@ extension Nav {
         }
     }
 
-    /// Opens a link: an outside web address in the system browser (`LinkRoute`), local/configured
-    /// sites and machines in the built-in viewer: the right pane beside any conversation on iPad and Mac, the
+    /// Opens a link: an outside web address in the system browser (`LinkRoute`), the user's own sites and
+    /// machines in the built-in viewer: the right pane beside any conversation on iPad and Mac, the
     /// right drawer on iPhone, and the system browser only when no conversation scope exists.
     func openWeb(_ url: URL?, in scope: String?, node: String? = nil) {
         if let url, !LinkRoute.opensInApp(url) {

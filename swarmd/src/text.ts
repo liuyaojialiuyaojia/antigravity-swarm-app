@@ -1,6 +1,30 @@
 // Pure helpers: names, channels, mentions, engine/model spellings, plain-text helpers.
 
-export const RESERVED = new Set(["user", "all", "agentix", "system"]);
+/** The one person the board works for: the only sender whose words carry authority (`cited from`, `subscribe
+ *  from`). A deployment sets it once at startup (the Cloudflare one from PERSON in wrangler.jsonc, the Node host
+ *  from --user/--name/--pronoun). */
+export const person = { id: "user", name: "the user", Name: "The user", he: "they", him: "them", his: "their", lang: "en" };
+
+/** The board's own notices in the person's language: Chinese (`zh`) or English. */
+export const say = (zh: string, en: string): string => (person.lang === "zh" ? zh : en);
+
+/** `pronoun` is he, she or they; `Name` is `name` for the start of a sentence ("the user" → "The user"). */
+export function setPerson(id: string, name: string, pronoun = "they", lang = "en"): void {
+  const forms: Record<string, [string, string, string]> = { he: ["he", "him", "his"], she: ["she", "her", "her"], they: ["they", "them", "their"] };
+  const [he, him, his] = forms[pronoun] ?? forms.they;
+  Object.assign(person, { id: id.toLowerCase(), name, Name: name.charAt(0).toUpperCase() + name.slice(1), he, him, his, lang: lang === "zh" ? "zh" : "en" });
+}
+
+/** Sets the person from a deployment's "<id>/<name>/<pronoun>/<lang>" (PERSON in wrangler.jsonc). */
+export function setPersonFrom(spec: string | undefined): void {
+  if (!spec) return;
+  const [id, name, pronoun, lang] = spec.split("/");
+  setPerson(id, name || id, pronoun, lang);
+}
+
+const RESERVED_NAMES = new Set(["all", "agentix", "system", "none", "toplevel"]);
+/** Names no agent may take: the person's id and the board's own words. */
+export const RESERVED = { has: (name: string) => name === person.id || RESERVED_NAMES.has(name) };
 
 export function slug(text: string): string {
   const s = text.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 24).replace(/-+$/, "");
@@ -34,7 +58,14 @@ export function mentions(text: string): string[] {
   return out;
 }
 
-export interface EngineInfo { models: string[]; default: string }
+export interface EngineInfo {
+  models: string[];
+  default: string;
+  family?: string;
+  account_id?: string;
+  email?: string;
+  label?: string;
+}
 export interface Model { engine: string; model: string }
 
 /** "model", "engine/model" or "engine" against the caller's own engine. */
@@ -54,17 +85,28 @@ export function parseModel(input: string | undefined, own: Model | null, engines
   return { engine: own.engine, model: text };
 }
 
+/** Canonical engine family for a slot/engine id: prefers explicit `family` reported by the runner,
+ *  falling back to prefix matching for older runners. */
+export function engineFamily(engine: string, engines?: Record<string, EngineInfo>): string {
+  const declared = engines?.[engine]?.family?.trim().toLowerCase();
+  if (declared) {
+    if (declared === "claude" || declared === "claude-code") return "claude-code";
+    if (declared === "agy" || declared === "antigravity") return "antigravity";
+    if (declared === "codex") return "codex";
+    return declared;
+  }
+  if (engine === "claude" || engine === "claude-code" || engine.startsWith("claude-code-")) return "claude-code";
+  if (engine === "agy" || engine === "antigravity" || engine.startsWith("antigravity-")) return "antigravity";
+  if (engine === "codex" || engine.startsWith("codex-")) return "codex";
+  return engine;
+}
+
 /** Two engines belong to the same family when they share transcripts on disk and can resume in place:
  *  the accounts of one engine (`claude-code` / `claude-code-2`, `antigravity` / `antigravity-2`).
  *  Switching within a family keeps the agent's conversation; across families it gets a new one. */
-export function sameEngineFamily(a: string, b: string): boolean {
+export function sameEngineFamily(a: string, b: string, engines?: Record<string, EngineInfo>): boolean {
   if (a === b) return true;
-  const family = (e: string) => {
-    if (e === "claude-code" || e.startsWith("claude-code-")) return "claude-code";
-    if (e === "antigravity" || e.startsWith("antigravity-")) return "antigravity";
-    return e;
-  };
-  return family(a) === family(b);
+  return engineFamily(a, engines) === engineFamily(b, engines);
 }
 
 export function cut(text: string, limit: number): string {

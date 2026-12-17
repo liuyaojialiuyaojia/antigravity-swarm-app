@@ -21,6 +21,7 @@ enum HardwareKeyboard {
         GCKeyboard.coalesced != nil
 #endif
     }
+
 }
 
 // MARK: - Image normalization (for native PhotosPicker & FileImporter)
@@ -419,8 +420,7 @@ enum WebAction: Sendable {
     case openMember(sessionId: String)
     case openLink(url: URL)
     case openArtifact(sessionId: String?, relPath: String, url: String?)
-    case openSwarmPane(target: String?, seq: Int?, channel: String?)
-    case openReel(frameId: String?, seq: Int?)
+    case openSwarmPane(target: String?, seq: Int?, channel: String?, focus: String?)
     case openFileLink(path: String, lineStart: Int?, lineEnd: Int?, href: String?)
     case fileState(viewKind: String, mode: String, canToggleMode: Bool, wrap: Bool, headingCount: Int, source: String)
     case loadFileChunk(kind: String, offset: Int, nextOffset: Int)
@@ -433,6 +433,8 @@ enum WebAction: Sendable {
     case showMarkdown(text: String)
     case retryLoad
     case openAgentMenu(sessionId: String?, rect: CGRect)
+    /// The model picker (ModelPicker.swift) at the chip above the composer or at +.
+    case openModelPicker(rect: CGRect)
 }
 
 // MARK: - WKWebView subclass (transparent + Liquid Glass + clean iOS keyboard)
@@ -446,27 +448,69 @@ final class SwarmWebView: WKWebView {
     /// the selection and added to the same menu; a pick goes back to the page by id.
     var selectionActions: [(id: String, title: String, icon: String)] = []
     var onSelectionAction: ((String) -> Void)?
-    /// True while a text field inside the page (the composer) has DOM focus (synced from JS).
-    var isEditingText = false
+    /// The native composer laid over this page (`HostContainerView` adopts it with the page); nil
+    /// for pages without one (an artifact).
+    var composer: ComposerView?
+
+#if !targetEnvironment(macCatalyst)
+    /// The keyboard of the native composer is none of the page's business. WebKit otherwise takes it
+    /// for its own (the keyboard comes from another process, so it counts as one WebKit must avoid)
+    /// and shrinks and scrolls the page's visual viewport under it: the fixed boxes and the page's
+    /// end moved by the keyboard's height a second time. A field of the page itself (a question's
+    /// answer) still gets WebKit's own keyboard handling.
+    @objc(_shouldUpdateKeyboardWithInfo:)
+    private func swarmShouldUpdateKeyboard(withInfo info: NSDictionary?) -> Bool {
+        guard pageOwnsKeyboard else { return false }
+        return Self.webKitShouldUpdateKeyboard(self, info)
+    }
+
+    /// WebKit takes the keyboard's frame once it settled without asking `_shouldUpdateKeyboardWithInfo:`;
+    /// it gets the keyboard as down unless its own field has it.
+    @objc(_keyboardDidChangeFrame:)
+    private func swarmKeyboardDidChangeFrame(_ note: NSNotification) {
+        guard let original = Self.webKitKeyboardDidChangeFrame else { return }
+        if pageOwnsKeyboard { return original(self, note) }
+        var info = note.userInfo ?? [:]
+        let screen = window?.windowScene?.screen.bounds ?? bounds
+        info[UIResponder.keyboardFrameEndUserInfoKey] = NSValue(cgRect: CGRect(x: 0, y: screen.maxY, width: screen.width, height: 0))
+        original(self, NSNotification(name: note.name, object: note.object, userInfo: info))
+    }
+
+    private var pageOwnsKeyboard: Bool { scrollView.subviews.contains(where: { $0.isFirstResponder }) }
+
+    private static let webKitShouldUpdateKeyboard: (WKWebView, NSDictionary?) -> Bool = {
+        let sel = NSSelectorFromString("_shouldUpdateKeyboardWithInfo:")
+        guard let method = class_getInstanceMethod(WKWebView.self, sel) else { return { _, _ in true } }
+        typealias Imp = @convention(c) (AnyObject, Selector, NSDictionary?) -> Bool
+        let imp = unsafeBitCast(method_getImplementation(method), to: Imp.self)
+        return { imp($0, sel, $1) }
+    }()
+
+    private static let webKitKeyboardDidChangeFrame: ((WKWebView, NSNotification) -> Void)? = {
+        let sel = NSSelectorFromString("_keyboardDidChangeFrame:")
+        guard let method = class_getInstanceMethod(WKWebView.self, sel) else { return nil }
+        typealias Imp = @convention(c) (AnyObject, Selector, NSNotification) -> Void
+        let imp = unsafeBitCast(method_getImplementation(method), to: Imp.self)
+        return { imp($0, sel, $1) }
+    }()
+#endif
     /// The container that shows this web view; see `HostContainerView`.
     weak var owner: HostContainerView?
     /// Invoked when this web view gains first responder or user interaction, for active-pane routing.
     var onInteraction: (() -> Void)?
     /// Invoked when `HostContainerView` attaches this web view to a window (used to lazily reload after WebContent termination).
     var onAttachToWindow: (() -> Void)?
-#if !targetEnvironment(macCatalyst)
-    /// Invoked when `HostContainerView` attaches to a window or changes bounds/safe-area insets.
+    /// Invoked whenever `HostContainerView` adopts or resizes this web view to a valid non-zero size.
+    var onBoundsChange: ((CGSize) -> Void)?
+    /// Invoked when `HostContainerView` attaches to a window or its safe area changes.
     var onLayoutChange: (() -> Void)?
-#endif
 
 #if !targetEnvironment(macCatalyst)
     /// The bottom safe area the page sees (`env(safe-area-inset-bottom)`) is the window's, as far as
     /// this view reaches down to it. SwiftUI hands the views under a root that ignores the keyboard
     /// a bottom safe area of 0 while any keyboard is up, an external keyboard's shortcut bar included,
     /// so on the iPad the composer lost its 20 pt above the home indicator whenever it had focus and
-    /// got it back on blur: it sank on focus and rose on blur (the user, build 357, app-bugs#5). A docked
-    /// software keyboard shortens this view (`setKeyboardBottomInset`), which leaves no window inset
-    /// below it, so the page's keyboard layout is unchanged.
+    /// got it back on blur: it sank on focus and rose on blur (the user, build 357, app-bugs#5).
     override var safeAreaInsets: UIEdgeInsets {
         var insets = super.safeAreaInsets
         guard let window else { return insets }
@@ -476,10 +520,11 @@ final class SwarmWebView: WKWebView {
     }
 #endif
 
-    /// WebKit keeps first responder on its inner content view, so check the whole subtree.
+    /// WebKit keeps first responder on its inner content view, so check the whole subtree, and the
+    /// composer laid over the page.
     var containsFirstResponder: Bool {
         func walk(_ v: UIView) -> Bool { v.isFirstResponder || v.subviews.contains(where: walk) }
-        return walk(self)
+        return walk(self) || composer.map(walk) == true
     }
 
     @discardableResult
@@ -508,7 +553,7 @@ final class SwarmWebView: WKWebView {
         let menu = UIMenu(
             title: "",
             image: nil,
-            identifier: UIMenu.Identifier("com.agentix.app.reply"),
+            identifier: UIMenu.Identifier("com.example.agentix.reply"),
             options: .displayInline,
             children: [reply]
         )
@@ -517,7 +562,7 @@ final class SwarmWebView: WKWebView {
         let turn = UIMenu(
             title: "",
             image: nil,
-            identifier: UIMenu.Identifier("com.agentix.app.turn"),
+            identifier: UIMenu.Identifier("com.example.agentix.turn"),
             options: .displayInline,
             children: selectionActions.map {
                 UICommand(title: $0.title, image: UIImage(systemName: $0.icon),
@@ -545,7 +590,6 @@ final class SwarmWebView: WKWebView {
         guard let id = (sender as? UICommand)?.propertyList as? String else { return }
         onSelectionAction?(id)
     }
-
 
 #if !targetEnvironment(macCatalyst)
     override var inputAccessoryView: UIView? { nil }
@@ -587,16 +631,21 @@ final class SwarmWebView: WKWebView {
 final class ChatWebHost {
     let webView: SwarmWebView
     var apiProvider: (() -> API)?
-    /// The composer's `@` menu (`Mentions.complete`): the draft's conversation and the text after "@";
-    /// a nil text asks for every agent's name (`Mentions.labels`).
-    var mentionProvider: ((String?, String?) async -> Data)?
+    /// Every agent's name and mark for the page's chips (`Mentions.labels`).
+    var mentionProvider: (() async -> Data)?
     var onAction: ((WebAction) -> Void)?
+    /// Set only after the transcript is laid out, never for the delayed spinner.
+    private(set) var presentedSession: String?
+    var onTranscriptReady: (() -> Void)?
     /// Called when the WebContent process recovers after a termination and reaches `ready`.
     var onReloadReady: (() -> Void)?
     /// Called on user interaction inside this host so multi-pane shortcuts route to the active pane.
     var onInteraction: (() -> Void)? {
         didSet { webView.onInteraction = onInteraction }
     }
+    /// Called whenever this host enters or leaves active voice recording (for window-level Return shortcut).
+    var onVoiceRecordingChanged: ((Bool) -> Void)?
+    private(set) var isVoiceRecording = false
 
     private let bridge = Bridge()
     private let initialURL: URL
@@ -609,9 +658,12 @@ final class ChatWebHost {
     private var activeOwnerID: UUID?
     private var hasUserScriptIcons = false
     private var sentIcons = false
+    private var lastVoiceDraftsSignature: String?
     private var latestBootstrap: [String: Any]?
     private var queuedMessages: [[String: Any]] = []
     private var currentTheme: String?
+    private var currentVoiceSessionID: String?
+    private var voiceController: VoiceInputController?
 
     // Coalesced patch queue (24 ms throttle window)
     private var pendingPatchSession: String?
@@ -634,29 +686,35 @@ final class ChatWebHost {
     private var sentDisplay: [String: Double] = [:]
     private nonisolated(unsafe) var defaultsObserver: NSObjectProtocol?
     private nonisolated(unsafe) var iconObserver: NSObjectProtocol?
+    private nonisolated(unsafe) var voiceDraftsObserver: NSObjectProtocol?
     private var scrollOffsetObservation: NSKeyValueObservation?
-    /// Guards against WebKit's UIProcess `_zoomToFocusRect` / `_scrollToRevealSelection` jumping
-    /// `scrollView.contentOffset` upward or sideways right after the fixed composer takes focus
-    /// (voice final on Mac Catalyst / iPad / iPhone, app-bugs#11).
-    private var focusScrollGuard: (deadline: CFTimeInterval, height: CGFloat, offset: CGPoint)?
-    private var lastSessionSwitchAt: CFTimeInterval = 0
-    private var isRestoringFocusScroll = false
-    private var caretShowTask: Task<Void, Never>?
-    private var caretScrollPolicy = CaretScrollPolicy()
+    private var contentSizeObservation: NSKeyValueObservation?
+    /// The native composer over the page (none on an artifact page).
+    let composer: ComposerView?
+    private var composerConfig = ComposerConfig()
+    /// Home's engine and model, for New Chat.
+    private var homeMode = "chat"
+    private var homeModel: String?
+    /// What the page was last told the composer covers (`--dock-height`).
+    private var sentCovers: [CGFloat] = []
+    /// The latest keyboard move; its `settled` message is sent only if no later move started.
+    private var keyboardSettleMark = 0
+    /// Room the transcript's scroll view lends a pinned chat while the keyboard comes up, until the
+    /// page's own padding has grown by as much (see `keyboardMoved`).
+    private var lentInset: (amount: CGFloat, until: CGFloat)?
+    private var scrollIndicatorRestoreTask: Task<Void, Never>?
+    private var scrollIndicatorPolicy = ScrollIndicatorPolicy()
 #if !targetEnvironment(macCatalyst)
     private nonisolated(unsafe) var keyboardObservers: [NSObjectProtocol] = []
     private nonisolated(unsafe) var hwKeyboardObservers: [NSObjectProtocol] = []
-    private var keyboardVisible = false
-    /// The scroll view's content height and offset when the keyboard last came up.
-    private var scrollAtKeyboard: (height: CGFloat, offset: CGFloat)?
     private var lastKeyboardEndFrame: CGRect = .zero
     private var lastHardwareKeyboard = HardwareKeyboard.isConnected
-    private var keyboardSettleTask: Task<Void, Never>?
 #endif
 
     init(initialURL: String = "swarm://app/index.html", mode: String? = nil) {
         self.initialURL = URL(string: initialURL) ?? URL(string: "swarm://app/index.html")!
         self.hostMode = mode
+        composer = mode == nil ? ComposerView() : nil
         UserDefaults.standard.register(defaults: Self.displayDefaults)
         let config = WKWebViewConfiguration()
         config.setURLSchemeHandler(bridge, forURLScheme: "swarm")
@@ -671,10 +729,14 @@ final class ChatWebHost {
         if MotionProbe.enabled {
             config.userContentController.addUserScript(WKUserScript(source: MotionProbe.pageScript, injectionTime: .atDocumentEnd,
                                                                     forMainFrameOnly: true))
+            config.userContentController.addUserScript(WKUserScript(source: MotionProbe.errorScript, injectionTime: .atDocumentStart,
+                                                                    forMainFrameOnly: true))
         }
 
         webView = SwarmWebView(frame: .zero, configuration: config)
         BugReport.watch(webView, name: mode ?? "chat")
+        // Pin LTR semantics explicitly so UIKit never lays out scroll indicators on the left edge (app-bugs#290).
+        webView.semanticContentAttribute = .forceLeftToRight
         // Links get the system menu on long press (iOS) and right click (Mac); `Bridge` builds it
         // without a page preview.
         webView.allowsLinkPreview = true
@@ -683,14 +745,21 @@ final class ChatWebHost {
         webView.underPageBackgroundColor = .clear
 
         let scroll = webView.scrollView
+        scroll.semanticContentAttribute = .forceLeftToRight
         scroll.backgroundColor = .clear
         scroll.keyboardDismissMode = .interactive
         // The page lays out its own safe areas with env(safe-area-inset-*). Automatic adjustment added them a
         // second time as scroll insets, so even an empty page scrolled and the fixed composer rode up with it.
+        // Disable automatic scroll-indicator inset adjustments too so off-screen drawer slides never push
+        // `_UIScrollViewScrollIndicator` inward toward the left edge (app-bugs#290).
         scroll.contentInsetAdjustmentBehavior = .never
+        scroll.automaticallyAdjustsScrollIndicatorInsets = false
+        scroll.verticalScrollIndicatorInsets = .zero
         scroll.bouncesHorizontally = false
         scroll.alwaysBounceHorizontal = false
         scroll.showsHorizontalScrollIndicator = false
+        // Kept hidden until ready, adopted at non-zero bounds, and settled after any page swap (`ScrollIndicatorPolicy`).
+        scroll.showsVerticalScrollIndicator = false
         scroll.minimumZoomScale = 1
         scroll.maximumZoomScale = 1
         scroll.bouncesZoom = false
@@ -698,34 +767,16 @@ final class ChatWebHost {
         // Mac and iPad and would stack on ours on iPhone.
         scroll.topEdgeEffect.isHidden = true
 
-        scrollOffsetObservation = scroll.observe(\.contentOffset, options: [.old, .new]) { [weak self] scroll, change in
-            let oldY = change.oldValue?.y
+        scrollOffsetObservation = scroll.observe(\.contentOffset) { [weak self] scroll, _ in
             MainActor.assumeIsolated {
-                guard let self else { return }
-                let restoring = self.isRestoringFocusScroll
-                let undidFocusJump = self.undoFocusRevealScroll(scroll)
-                let userDragging = scroll.isDragging || scroll.isDecelerating
-                switch self.caretScrollPolicy.handleContentOffsetChange(
-                    oldY: oldY,
-                    newY: scroll.contentOffset.y,
-                    isDragging: scroll.isDragging,
-                    isDecelerating: scroll.isDecelerating,
-                    isRestoringFocusScroll: restoring || undidFocusJump,
-                    isEditingText: self.webView.isEditingText
-                ) {
-                case .ignore:
-                    break
-                case .hideWhileScrolling:
-                    self.hideCaretWhileScrolling()
-                case .hideImmediately:
-                    self.setCaret(alpha: 0)
-                }
-#if !targetEnvironment(macCatalyst)
-                if userDragging { return }
-                self.undoKeyboardRevealScroll(scroll)
-#endif
+                guard let self, scroll.isTracking || scroll.isDragging else { return }
+                self.handleUserScrollInteraction()
             }
         }
+        contentSizeObservation = scroll.observe(\.contentSize) { [weak self] scroll, _ in
+            MainActor.assumeIsolated { self?.returnLentInset(scroll) }
+        }
+        webView.composer = composer
 #if !targetEnvironment(macCatalyst)
         webView.suppressFormAccessoryBar()
 #endif
@@ -741,28 +792,34 @@ final class ChatWebHost {
         webView.onAttachToWindow = { [weak self] in
             self?.reloadIfNeededOnAttach()
         }
+        webView.onBoundsChange = { [weak self] size in
+            self?.handleWebViewBoundsChange(size)
+        }
+        composer?.lockedScroll = scroll
+        composer?.apiProvider = { [weak self] in self?.apiProvider?() }
+        composer?.onEvent = { [weak self] event in self?.handleComposer(event) }
         bridge.host = self
         iconObserver = NotificationCenter.default.addObserver(
             forName: IconIndex.didLoadNotification, object: nil, queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated { self?.injectIconNamesIfReady() }
         }
+        voiceDraftsObserver = NotificationCenter.default.addObserver(
+            forName: VoiceDrafts.changed, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.pushVoiceDrafts() }
+        }
         webView.load(URLRequest(url: self.initialURL))
-#if !targetEnvironment(macCatalyst)
-        // Track the full native keyboard lifecycle so the web layer never relies on lagging
-        // WKWebView visualViewport heuristics (which can freeze --kb-offset > 0 after interactive
-        // swipe-down, IME candidate bar changes, or drawer dismissal), and hold scroll writes while
-        // the keyboard animates.
         webView.onLayoutChange = { [weak self] in
             self?.handleLayoutChange()
         }
+#if !targetEnvironment(macCatalyst)
+        // The keyboard moves the composer and the end of a pinned chat with it, in its own animation.
         let center = NotificationCenter.default
         let kbNames: [Notification.Name] = [
             UIResponder.keyboardWillShowNotification,
             UIResponder.keyboardWillHideNotification,
-            UIResponder.keyboardDidHideNotification,
             UIResponder.keyboardWillChangeFrameNotification,
-            UIResponder.keyboardDidChangeFrameNotification,
         ]
         keyboardObservers = kbNames.map { name in
             center.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
@@ -774,6 +831,7 @@ final class ChatWebHost {
                 }
             }
         }
+        scroll.panGestureRecognizer.addTarget(self, action: #selector(transcriptPanned(_:)))
         let hwNames: [Notification.Name] = [
             .GCKeyboardDidConnect,
             .GCKeyboardDidDisconnect,
@@ -790,11 +848,11 @@ final class ChatWebHost {
 
     deinit {
         patchTask?.cancel()
-        caretShowTask?.cancel()
+        scrollIndicatorRestoreTask?.cancel()
         if let defaultsObserver { NotificationCenter.default.removeObserver(defaultsObserver) }
         if let iconObserver { NotificationCenter.default.removeObserver(iconObserver) }
+        if let voiceDraftsObserver { NotificationCenter.default.removeObserver(voiceDraftsObserver) }
 #if !targetEnvironment(macCatalyst)
-        keyboardSettleTask?.cancel()
         for observer in keyboardObservers { NotificationCenter.default.removeObserver(observer) }
         for observer in hwKeyboardObservers { NotificationCenter.default.removeObserver(observer) }
 #endif
@@ -804,15 +862,16 @@ final class ChatWebHost {
     func tearDown() {
         patchTask?.cancel()
         patchTask = nil
-        caretShowTask?.cancel()
-        caretShowTask = nil
+        scrollIndicatorRestoreTask?.cancel()
+        scrollIndicatorRestoreTask = nil
         if let defaultsObserver { NotificationCenter.default.removeObserver(defaultsObserver); self.defaultsObserver = nil }
         if let iconObserver { NotificationCenter.default.removeObserver(iconObserver); self.iconObserver = nil }
+        if let voiceDraftsObserver { NotificationCenter.default.removeObserver(voiceDraftsObserver); self.voiceDraftsObserver = nil }
         scrollOffsetObservation?.invalidate()
         scrollOffsetObservation = nil
+        contentSizeObservation?.invalidate()
+        contentSizeObservation = nil
 #if !targetEnvironment(macCatalyst)
-        keyboardSettleTask?.cancel()
-        keyboardSettleTask = nil
         for observer in keyboardObservers { NotificationCenter.default.removeObserver(observer) }
         keyboardObservers.removeAll()
         for observer in hwKeyboardObservers { NotificationCenter.default.removeObserver(observer) }
@@ -824,8 +883,12 @@ final class ChatWebHost {
         mentionProvider = nil
         onReloadReady = nil
         onInteraction = nil
+        onVoiceRecordingChanged = nil
+        setVoiceRecording(false)
+        composer?.onEvent = nil
         bridge.host = nil
         webView.onAttachToWindow = nil
+        webView.onBoundsChange = nil
         webView.onReplySelection = nil
         webView.onSelectionAction = nil
         webView.configuration.userContentController.removeScriptMessageHandler(forName: "swarm")
@@ -865,23 +928,36 @@ final class ChatWebHost {
     func setSession(sessionId: String, title: String, state: String, working: Bool,
                     loading: Bool, placeholder: String,
                     question: Question?, error: String?, readOnly: Bool, readOnlyText: String, isWorker: Bool,
-                    model: String?, models: [ModelInfo], engine: String = "",
-                    items: [Item], members: [Member], memberStates: [String: AgentState], memberLooks: [String: Look], artifacts: [ArtifactSummary] = [], progress: WorkProgress? = nil, liveSummary: LiveSummary? = nil,
+                    model: String?, models: [ModelInfo], engine: String = "", chip: ModelChip? = nil,
+                    items: [Item], peers: [PeerAgent], peerStates: [String: AgentState], peerLookFor: (PeerAgent) -> Look, artifacts: [ArtifactSummary] = [], progress: WorkProgress? = nil, liveSummary: LiveSummary? = nil,
                     hasOlder: Bool, refreshing: Bool = false, connection: String = "", draft: String,
-                    look: [String: Any] = [:], nextWake: Double? = nil, nextWakeTitle: String? = nil, backgroundTasks: [BackgroundTask] = []) {
+                    look: [String: Any] = [:], nextWake: Double? = nil, nextWakeTitle: String? = nil, backgroundTasks: [BackgroundTask] = [],
+                    promotedFrom: String? = nil) {
         clearPendingPatch()
         let prevSession = latestBootstrap?["sessionId"] as? String
-        let swapping = swap(to: "session:" + sessionId)
-        if prevSession != sessionId || readOnly {
-            webView.isEditingText = false
-            cancelPendingCaretShow()
-            setCaret(alpha: 0)
+        let isPromoted = promotedFrom != nil && prevSession == promotedFrom
+        let swapping: Bool
+        if isPromoted {
+            // Promoting a pending `new-*` conversation to its real session id keeps the live
+            // transcript and composer intact in place without a full-page swap flash.
+            contentKey = "session:" + sessionId
+            presentedSession = sessionId
+            swapping = false
+        } else {
+            swapping = swap(to: "session:" + sessionId)
         }
-        if prevSession != sessionId {
-            caretScrollPolicy.reset()
+        if !isPromoted && prevSession != sessionId {
             webView.canReplySelection = false
+            suspendVoiceInput()
         }
-        let payload: [String: Any] = [
+        currentVoiceSessionID = sessionId
+        if isPromoted { composer?.promote(to: sessionId) }
+        var next = ComposerConfig(screen: .chat, sessionId: sessionId, readOnly: readOnly, readOnlyText: readOnlyText,
+                                  working: working, chip: chip, hasModels: !models.isEmpty)
+        configureComposer(next, draft: isPromoted || composerConfig.sessionId == sessionId ? nil : draft)
+        composer?.setMembers(peers.map { ($0.label, $0.name, $0.session) })
+        defer { pushVoiceDrafts() }
+        var payload: [String: Any] = [
             "type": "setSession",
             "sessionId": sessionId,
             "title": title,
@@ -897,8 +973,9 @@ final class ChatWebHost {
             "model": model ?? "",
             "models": models.map { ["id": $0.id, "name": $0.label] },
             "engine": engine,
+            "chip": chip?.json ?? NSNull(),
             "items": items.map(Self.serializeItem),
-            "members": Self.serializeMembers(members, looks: memberLooks) { memberStates[$0.id] ?? .idle },
+            "members": Self.serializePeers(peers, lookFor: peerLookFor) { peerStates[$0.id] ?? .idle },
             "artifacts": Self.serializeArtifacts(artifacts),
             "progress": progress?.json ?? NSNull(),
             "liveSummary": liveSummary?.json ?? NSNull(),
@@ -911,6 +988,9 @@ final class ChatWebHost {
             "nextWakeTitle": nextWakeTitle ?? NSNull(),
             "backgroundTasks": Self.serializeBackgroundTasks(backgroundTasks),
         ]
+        if isPromoted, let promotedFrom {
+            payload["promotedFrom"] = promotedFrom
+        }
         latestBootstrap = payload
         if ready {
             deliver(payload)
@@ -929,8 +1009,6 @@ final class ChatWebHost {
     private var swapCover: UIView?
     /// A chat shown from nothing waits for its transcript (`arrived`), so it fades in whole.
     private var swapAwaitsArrived = false
-    /// The composer's height as the page last reported it (`dock`): the swap's picture leaves it out.
-    private var dockHeight: CGFloat = 0
 
     /// Call before the payload for `key` goes to the page. True when it replaces what the page shows.
     ///
@@ -944,10 +1022,13 @@ final class ChatWebHost {
     private func swap(to key: String) -> Bool {
         guard key != contentKey else { return false }
         contentKey = key
+        presentedSession = nil
         swapMark += 1
         swapPending = true
+        scrollIndicatorPolicy.beginSwap()
+        syncVerticalScrollIndicator()
         if swapCover == nil {
-            if ready, webView.alpha == 1, let cover = PageTransition.cover(webView, bottom: dockHeight) {
+            if ready, webView.alpha == 1, let cover = PageTransition.cover(webView, bottom: 0) {
                 swapCover = cover
             } else {
                 webView.layer.removeAllAnimations()
@@ -980,12 +1061,68 @@ final class ChatWebHost {
         guard swapPending else { return }
         swapPending = false
         swapMark += 1
+        scrollIndicatorPolicy.endSwap(now: CACurrentMediaTime())
+        syncVerticalScrollIndicator()
         if MotionProbe.enabled { MotionProbe.log("swap end \(contentKey ?? "") cover=\(swapCover != nil) alpha=\(webView.alpha)") }
         if let cover = swapCover {
             swapCover = nil
             PageTransition.leave(cover)
         }
         if webView.alpha < 1 { PageTransition.arrive(webView) }
+    }
+
+    private func handleWebViewBoundsChange(_ size: CGSize) {
+        scrollIndicatorPolicy.updateBounds(size, now: CACurrentMediaTime())
+        syncVerticalScrollIndicator()
+    }
+
+    private func handleUserScrollInteraction() {
+        if scrollIndicatorPolicy.userBeganDragging(now: CACurrentMediaTime()) {
+            syncVerticalScrollIndicator()
+        }
+    }
+
+    private func syncVerticalScrollIndicator() {
+        let now = CACurrentMediaTime()
+        let show = scrollIndicatorPolicy.shouldShowVerticalIndicator(at: now)
+        applyVerticalScrollIndicatorVisibility(show)
+        if show {
+            scrollIndicatorRestoreTask?.cancel()
+            scrollIndicatorRestoreTask = nil
+        } else if let delay = scrollIndicatorPolicy.pendingRestoreDelay(at: now) {
+            scheduleVerticalScrollIndicatorRestore(after: delay)
+        } else {
+            scrollIndicatorRestoreTask?.cancel()
+            scrollIndicatorRestoreTask = nil
+        }
+    }
+
+    private func applyVerticalScrollIndicatorVisibility(_ show: Bool) {
+        let scroll = webView.scrollView
+        if scroll.semanticContentAttribute != .forceLeftToRight {
+            scroll.semanticContentAttribute = .forceLeftToRight
+        }
+        if scroll.automaticallyAdjustsScrollIndicatorInsets {
+            scroll.automaticallyAdjustsScrollIndicatorInsets = false
+        }
+        guard scroll.showsVerticalScrollIndicator != show || (show && scroll.verticalScrollIndicatorInsets != .zero) else { return }
+        UIView.performWithoutAnimation {
+            if scroll.verticalScrollIndicatorInsets != .zero {
+                scroll.verticalScrollIndicatorInsets = .zero
+            }
+            scroll.showsVerticalScrollIndicator = show
+        }
+    }
+
+    private func scheduleVerticalScrollIndicatorRestore(after delay: Double) {
+        scrollIndicatorRestoreTask?.cancel()
+        let ms = max(10, Int((delay * 1000).rounded(.up)))
+        scrollIndicatorRestoreTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(ms))
+            guard !Task.isCancelled, let self else { return }
+            self.scrollIndicatorRestoreTask = nil
+            self.syncVerticalScrollIndicator()
+        }
     }
 
     func setArtifact(sessionId: String, artifact: ArtifactSummary, content: String?, theme: String? = nil) {
@@ -1037,110 +1174,6 @@ final class ChatWebHost {
         if ready { deliver(payload) }
     }
 
-    /// What the Board pane last sent, so a new post goes over as an append instead of the whole board
-    /// (a big swarm's board is megabytes), and member-only updates skip serializing posts altogether.
-    private var boardSent: (id: String, count: Int, lastSeq: Int, lastTextLen: Int)?
-
-    /// The Board pane (`index.html?mode=board`, `Web/board.js`): members, every post, frames.
-    func setBoard(swarm: SwarmDetail, looks: [String: Look], coordinator: [String: Any], states: (Member) -> AgentState, theme: String?) {
-        if let theme { currentTheme = theme }
-        let swapping = swap(to: "board:\(swarm.id)")
-        defer { if swapping, ready { armSwap() } }
-        let members: [[String: Any]] = swarm.members.map { member in
-            var m = Self.serializeMember(member, look: looks[member.name] ?? Looks.member(member), state: states(member))
-            m.removeValue(forKey: "lastPost")
-            m.removeValue(forKey: "activity")
-            return m
-        }
-        let swBase: [String: Any] = [
-            "id": swarm.id,
-            "title": swarm.title ?? "",
-            "members": members,
-            "channels": (swarm.channels ?? []).map { c -> [String: Any] in
-                ["name": c.name, "archived": c.archived ?? false]
-            },
-            "frames": (swarm.frames ?? []).map { f -> [String: Any] in
-                var d: [String: Any] = ["id": f.id, "url": Self.rewriteMediaURL(f.url)]
-                if let seq = f.seq { d["seq"] = seq }
-                if let caption = f.caption { d["caption"] = caption }
-                if let thumb = f.thumbUrl { d["thumbUrl"] = Self.rewriteMediaURL(thumb) }
-                return d
-            },
-        ]
-        var payload: [String: Any] = ["type": "setBoard", "coordinator": coordinator, "view": "board"]
-        if let theme = theme ?? currentTheme { payload["theme"] = theme }
-
-        let boardSlice = swarm.board
-        let lastSeq = boardSlice.last?.seq ?? -1
-        let lastTextLen = boardSlice.last?.text.count ?? 0
-        let prev = boardSent
-        let prevBoard = (latestBootstrap?["swarm"] as? [String: Any])?["board"] as? [[String: Any]]
-
-        if let prev, prev.id == swarm.id,
-           prev.count == boardSlice.count, prev.lastSeq == lastSeq, prev.lastTextLen == lastTextLen {
-            var fullSw = swBase
-            if let prevBoard { fullSw["board"] = prevBoard }
-            var fullPayload = payload
-            fullPayload["swarm"] = fullSw
-            latestBootstrap = fullPayload
-            guard ready else { return }
-            var msg = payload
-            msg["swarm"] = swBase
-            msg["postsUnchanged"] = true
-            deliver(msg)
-            return
-        }
-
-        if ready, let prev, prev.id == swarm.id,
-           boardSlice.count > prev.count, prev.count > 0,
-           boardSlice.indices.contains(prev.count - 1), boardSlice[prev.count - 1].seq == prev.lastSeq {
-            let addedPosts = boardSlice[prev.count...].map(Self.serializePost)
-            var fullSw = swBase
-            if let prevBoard {
-                fullSw["board"] = prevBoard + addedPosts
-            } else {
-                fullSw["board"] = boardSlice.map(Self.serializePost)
-            }
-            var fullPayload = payload
-            fullPayload["swarm"] = fullSw
-            latestBootstrap = fullPayload
-            boardSent = (swarm.id, boardSlice.count, lastSeq, lastTextLen)
-
-            var deltaSw = swBase
-            deltaSw["board"] = addedPosts
-            var msg = payload
-            msg["swarm"] = deltaSw
-            msg["append"] = true
-            deliver(msg)
-            return
-        }
-
-        let posts = boardSlice.map(Self.serializePost)
-        var sw = swBase
-        sw["board"] = posts
-        payload["swarm"] = sw
-        latestBootstrap = payload
-        boardSent = (swarm.id, boardSlice.count, lastSeq, lastTextLen)
-        guard ready else { return }
-        deliver(payload)
-    }
-
-    /// Scrolls the Board pane to a post and opens it.
-    func boardJump(seq: Int) { sendOrQueue(["type": "boardJump", "seq": seq]) }
-
-    func boardScrollTop() { sendOrQueue(["type": "boardTop"]) }
-
-    func boardChannel(_ name: String?) { sendOrQueue(["type": "boardChannel", "channel": name ?? NSNull()]) }
-
-    static func serializePost(_ p: Post) -> [String: Any] {
-        var d: [String: Any] = ["seq": p.seq, "agent": p.agent, "text": p.text]
-        if let title = p.title, !title.isEmpty { d["title"] = title }
-        if let time = p.time { d["time"] = time }
-        if let kind = p.kind { d["kind"] = kind }
-        if let channel = p.channel { d["channel"] = channel }
-        return d
-    }
-
     func setTheme(_ theme: String) {
         guard currentTheme != theme else { return }
         currentTheme = theme
@@ -1148,21 +1181,25 @@ final class ChatWebHost {
     }
 
     func setHome(mode: String,
-                 model: String?, models: [ModelInfo], engines: [HomeEngine] = [],
+                 model: String?, models: [ModelInfo], engines: [HomeEngine] = [], chip: ModelChip? = nil,
                  active: [SessionSummary], sending: Bool, error: String?, draft: String = "") {
         clearPendingPatch()
         webView.canReplySelection = false
         if (latestBootstrap?["type"] as? String) != "setHome" {
-            webView.isEditingText = false
-            cancelPendingCaretShow()
-            setCaret(alpha: 0)
-            caretScrollPolicy.reset()
+            suspendVoiceInput()
         }
+        currentVoiceSessionID = nil
+        homeMode = mode
+        homeModel = model
+        configureComposer(ComposerConfig(screen: .home, sending: sending, chip: chip, hasModels: !models.isEmpty, error: error),
+                          draft: composerConfig.screen == .home ? nil : draft)
+        defer { pushVoiceDrafts() }
         let payload: [String: Any] = [
             "type": "setHome",
             "mode": mode,
             "model": model ?? "",
             "models": models.map { ["id": $0.id, "name": $0.label] },
+            "chip": chip?.json ?? NSNull(),
             "engines": engines.map { e in
                 [
                     "mode": e.mode,
@@ -1194,6 +1231,7 @@ final class ChatWebHost {
     }
 
     func enqueuePatch(sessionId: String, fields: [String: Any] = [:], upsert: [Item] = [], remove: [String] = []) {
+        patchComposer(sessionId: sessionId, fields: fields)
         guard ready else { return }
         if pendingPatchSession != nil, pendingPatchSession != sessionId {
             clearPendingPatch()
@@ -1229,18 +1267,169 @@ final class ChatWebHost {
     }
 
     func appendAttachments(_ attachments: [(id: String, attachment: Attachment)]) {
-        guard !attachments.isEmpty else { return }
-        let list: [[String: Any]] = attachments.map { entry in
-            [
-                "id": entry.id,
-                "name": entry.attachment.name,
-                "mime": entry.attachment.mime,
-                "previewUrl": "swarm://draft/\(entry.id)",
-                "isImage": entry.attachment.isImage,
-                "size": entry.attachment.data.count,
-            ]
+        composer?.appendAttachments(attachments)
+    }
+
+    // MARK: Composer
+
+    private func configureComposer(_ next: ComposerConfig, draft: String?) {
+        guard let composer else { return }
+        composerConfig = next
+        composer.configure(next, draft: draft)
+        webView.owner?.composerChanged()
+        syncComposerCovers(animated: nil)
+    }
+
+    /// A chat's own changes reach the composer at once, whatever the page's 24 ms batching.
+    private func patchComposer(sessionId: String, fields: [String: Any]) {
+        guard composer != nil, composerConfig.screen == .chat, composerConfig.sessionId == sessionId else { return }
+        var next = composerConfig
+        if let working = fields["working"] as? Bool { next.working = working }
+        if let readOnly = fields["readOnly"] as? Bool { next.readOnly = readOnly }
+        if let text = fields["readOnlyText"] as? String { next.readOnlyText = text }
+        if let models = fields["models"] as? [Any] { next.hasModels = !models.isEmpty }
+        if fields.keys.contains("chip") {
+            next.chip = (fields["chip"] as? [String: Any]).flatMap { d in
+                guard let title = d["title"] as? String else { return nil }
+                return ModelChip(title: title, effort: d["effort"] as? String ?? "", symbol: d["symbol"] as? String ?? "",
+                                 warn: d["warn"] as? Bool ?? false)
+            }
         }
-        sendOrQueue(["type": "appendAttachments", "attachments": list])
+        if let members = fields["members"] as? [[String: Any]] {
+            composer?.setMembers(members.map { (($0["label"] as? String) ?? "", ($0["name"] as? String) ?? "", $0["conversation"] as? String) })
+        }
+        if next != composerConfig { configureComposer(next, draft: nil) }
+    }
+
+    private func handleComposer(_ event: ComposerEvent) {
+        switch event {
+        case .send(let text, let mode, let attachments):
+            onInteraction?()
+            onAction?(.send(text: text, mode: mode, attachments: attachments))
+            // The page holds the room of the emptied draft until the sent message comes back.
+            sendOrQueue(["type": "composerSent"])
+        case .createSession(let text, let attachments):
+            onInteraction?()
+            onAction?(.createSession(mode: homeMode, model: homeModel, text: text, attachments: attachments))
+        case .stop:
+            onInteraction?()
+            // Through the page, which shows Stopping on the button and the reasoning card at once.
+            sendOrQueue(["type": "command", "name": "stop"])
+        case .continueTurn:
+            onInteraction?()
+            sendOrQueue(["type": "command", "name": "continueTurn"])
+        case .toggleProgress:
+            onInteraction?()
+            sendOrQueue(["type": "command", "name": "toggleProgress"])
+        case .draftChanged(let text):
+            onAction?(.draftChanged(sessionId: composerConfig.screen == .home ? "" : composerConfig.sessionId ?? "", text: text))
+        case .pickPhotos:
+            onInteraction?()
+            onAction?(.pickPhotos)
+        case .pickFiles:
+            onInteraction?()
+            onAction?(.pickFiles)
+        case .modelPicker(let rect):
+            onInteraction?()
+            guard let composer else { return }
+            onAction?(.openModelPicker(rect: composer.convert(rect, to: webView)))
+        case .previewImages(let urls, let index):
+            onAction?(.previewImage(urls: urls, index: index))
+        case .voiceStart:
+            onInteraction?()
+            setVoiceRecording(true)
+            sendOrQueue(["type": "command", "name": "dismissProgress"])
+            ensureVoiceController().start(sessionId: currentVoiceSessionID)
+        case .voiceEnd(let mode):
+            setVoiceRecording(false)
+            switch mode {
+            case "send": voiceController?.finish(mode: .send)
+            case "stop": voiceController?.finish(mode: .stop)
+            default: voiceController?.cancel()
+            }
+        case .voiceCancel:
+            setVoiceRecording(false)
+            voiceController?.cancel()
+        case .voiceDraft(let id, let op):
+            if op == "discard" {
+                VoiceDrafts.shared.remove(id)
+            } else {
+                Task { await VoiceDrafts.shared.transcribe(id) }
+            }
+        case .voiceDelivered(let id):
+            VoiceDrafts.shared.delivered(id)
+        case .mentioned(let name, let session):
+            Mentions.picked(name, session: session)
+        case .layout:
+            webView.owner?.composerChanged()
+            syncComposerCovers(animated: nil)
+        case .interaction:
+            onInteraction?()
+        }
+    }
+
+    /// Tells the page how much of its foot the composer covers (`--dock-height`) and how wide its
+    /// side margin is now, so the transcript, the queued messages and the progress card keep clear.
+    /// `settled`: the keyboard's move is over and a pinned chat's offset is where it rides to. The page
+    /// waits for this rather than for the duration on its own clock: its frames can come hundreds of
+    /// milliseconds apart, and its follower then moved the chat before the app had (release#836).
+    private func syncComposerCovers(animated: (duration: Double, curve: UInt)?, settled: Bool = false) {
+        guard let owner = webView.owner, owner.hostWebView === webView else { return }
+        let half: (CGFloat) -> CGFloat = { ($0 * 2).rounded() / 2 }
+        let frame = composer?.panelFrame ?? .zero
+        let panel: [CGFloat] = [half(frame.minX), half(frame.width), half(frame.height)]
+        let keyboard = half(owner.keyboardCovers)
+        let next = [half(owner.composerCovers), keyboard] + panel
+        guard next != sentCovers || animated != nil || settled else { return }
+        sentCovers = next
+        var msg: [String: Any] = ["type": "dock", "height": next[0], "keyboard": keyboard, "panel": panel]
+        if let animated { msg["duration"] = animated.duration }
+        if settled { msg["settled"] = true }
+        sendOrQueue(msg)
+    }
+
+    /// The keyboard came up or went down: the end of a pinned chat rides with the composer in the
+    /// keyboard's own animation. Going up, the scroll view lends the room the page's padding has not
+    /// grown by yet, so the offset is never cut short; it gives it back once the page caught up.
+    private func keyboardMoved(from before: CGFloat, to after: CGFloat, duration: Double, curveRaw: UInt) {
+        let delta = after - before
+        guard abs(delta) > 0.5 else { return }
+        let scroll = webView.scrollView
+        let maxY = scroll.contentSize.height + scroll.contentInset.bottom - scroll.bounds.height
+        let y = scroll.contentOffset.y
+        var target = y
+        if delta > 0 {
+            // A reader in the history stays put; a chat at its end rises with the composer.
+            guard maxY > 1, y >= maxY - 2, !scroll.isDragging else { return }
+            let lend = (lentInset?.amount ?? 0) + delta
+            lentInset = (lend, (lentInset?.until ?? scroll.contentSize.height - 1) + delta)
+            scroll.contentInset.bottom += delta
+            target = y + delta
+        } else {
+            // Going down, whatever would be past the shorter page's end comes down with it.
+            target = min(y, max(0, maxY + delta))
+            if let lent = lentInset {
+                lentInset = nil
+                scroll.contentInset.bottom = max(0, scroll.contentInset.bottom - lent.amount)
+            }
+            guard target < y - 0.5 else { return }
+        }
+        let move = { scroll.contentOffset = CGPoint(x: scroll.contentOffset.x, y: target) }
+        if duration > 0.01, webView.window != nil {
+            UIView.animate(withDuration: duration, delay: 0, // design-lint: allow (the keyboard's own timing)
+                           options: UIView.AnimationOptions(rawValue: curveRaw << 16).union([.beginFromCurrentState, .allowUserInteraction]),
+                           animations: move)
+        } else {
+            move()
+        }
+        if MotionProbe.enabled { MotionProbe.log("keyboard transcript \(y) -> \(target) lent=\(lentInset?.amount ?? 0)") }
+    }
+
+    /// The page's padding grew by what the scroll view lent: give it back. The offset stays valid.
+    private func returnLentInset(_ scroll: UIScrollView) {
+        guard let lent = lentInset, scroll.contentSize.height >= lent.until else { return }
+        lentInset = nil
+        scroll.contentInset.bottom = max(0, scroll.contentInset.bottom - lent.amount)
     }
 
     // MARK: Link menu
@@ -1327,9 +1516,26 @@ final class ChatWebHost {
     }
 
     func sendCommand(_ name: String, payload: Any? = nil) {
-        if name == "focus" { onInteraction?() }
-        if name == "focus" {
-            webView.becomeFirstResponder()
+        if let composer {
+            // The composer's own commands never go through the page.
+            switch name {
+            case "focus":
+                onInteraction?()
+                composer.focus(quiet: true)
+                return
+            case "openMenu":
+                if (payload as? String) == "model" { handleComposer(.modelPicker(composer.panelFrame)) }
+                return
+            case "toggleVoice": composer.toggleVoice(); return
+            case "voiceEnter": _ = composer.handleVoiceEnter(); return
+            case "voiceCancel": _ = composer.handleVoiceEscape(); return
+            case "submitSteer": composer.submit("steer"); return
+            case "clearDraft": composer.clearDraft(); return
+            case "submitQueue":
+                // A question's free-form field in the page takes ⌘⏎ first (app.js hands it back otherwise).
+                if composer.isEditing { composer.submit("queue"); return }
+            default: break
+            }
         }
         var msg: [String: Any] = ["type": "command", "name": name]
         if let payload { msg["payload"] = payload }
@@ -1414,14 +1620,8 @@ final class ChatWebHost {
 
     private func deliver(_ payload: [String: Any]) {
         let type = payload["type"] as? String ?? ""
-        if type == "setSession" || type == "showHome" {
-            focusScrollGuard = nil
-            lastSessionSwitchAt = CACurrentMediaTime()
-        } else if type == "voice", (payload["kind"] as? String) == "final" {
-            armFocusScrollGuard()
-        }
         Perf.count("deliver." + type)
-        if type != "voice" {  // voice states are traced where they start (ensureVoiceController)
+        do {
             Trace.log("to_web", ["type": type, "page": hostMode ?? "chat",
                                  "session": payload["sessionId"] as? String ?? "",
                                  "upsert": (payload["upsert"] as? [Any])?.count ?? (payload["items"] as? [Any])?.count ?? 0])
@@ -1448,23 +1648,77 @@ final class ChatWebHost {
         webView.evaluateJavaScript(script, completionHandler: nil)
     }
 
-#if !targetEnvironment(macCatalyst)
-    private lazy var mediumHaptic = UIImpactFeedbackGenerator(style: .medium) // design-lint: allow (DESIGN.md)
-    private lazy var selectionHaptic = UISelectionFeedbackGenerator() // design-lint: allow (DESIGN.md)
-    private lazy var lightHaptic = UIImpactFeedbackGenerator(style: .light) // design-lint: allow (swipe-to-quote, DESIGN.md)
-#endif
+    private func setVoiceRecording(_ recording: Bool) {
+        guard isVoiceRecording != recording else { return }
+        isVoiceRecording = recording
+        onVoiceRecordingChanged?(recording)
+    }
+
+    /// The chat is going away: the recording is kept and transcribed for when it comes back.
+    func suspendVoiceInput() {
+        setVoiceRecording(false)
+        voiceController?.suspend()
+    }
+
+    /// Recordings of the shown chat that outlived their composer (`VoiceDrafts`): finished ones go into
+    /// the draft, the rest show as a row above the composer while they are transcribed or wait for a retry.
+    private func pushVoiceDrafts() {
+        guard let composer else { return }
+        let chat = currentVoiceSessionID ?? ""
+        let store = VoiceDrafts.shared
+        if voiceController?.isActive != true {
+            for d in store.readyToInsert(chat: chat) {
+                guard let text = d.text else { continue }
+                store.handOver(d.id, result: .init(text: text, audioPath: d.audioPath))
+                var event: [String: Any] = ["type": "voice", "kind": "final", "text": text, "mode": "stop", "draftId": d.id]
+                if let path = d.audioPath { event["audioPath"] = path }
+                composer.handleVoiceEvent(event)
+            }
+        }
+        let pending = store.pending(chat: chat)
+        let signature = chat + "/" + pending.map { "\($0.draft.id):\(Int($0.seconds.rounded())):\($0.state.rawValue)" }.joined(separator: ",")
+        if signature != lastVoiceDraftsSignature {
+            lastVoiceDraftsSignature = signature
+            let items: [[String: Any]] = pending.map {
+                ["id": $0.draft.id, "seconds": Int($0.seconds.rounded()), "state": $0.state.rawValue]
+            }
+            composer.handleVoiceEvent(["type": "voice", "kind": "drafts", "items": items])
+        }
+        if !pending.isEmpty {
+            store.resume(chat: chat)
+        }
+    }
+
+    private func ensureVoiceController() -> VoiceInputController {
+        if let existing = voiceController { return existing }
+        let ctrl = VoiceInputController(
+            apiProvider: { [weak self] in self?.apiProvider?() },
+            deliver: { [weak self] msg in
+                if let kind = msg["kind"] as? String, kind != "level" {
+                    Trace.log("voice", ["kind": kind, "chars": (msg["text"] as? String)?.count ?? 0,
+                                        "message": msg["message"] as? String ?? ""])
+                    if kind == "final" || kind == "cancelled" || kind == "error" || kind == "finalizing" {
+                        self?.setVoiceRecording(false)
+                    }
+                }
+                self?.composer?.handleVoiceEvent(msg)
+            }
+        )
+        voiceController = ctrl
+        return ctrl
+    }
 
     fileprivate func handleProcessTerminated() {
         ready = false
         sentIcons = hasUserScriptIcons
-        boardSent = nil
+        lastVoiceDraftsSignature = nil
         needsFullResync = true
         clearPendingPatch()
         queuedMessages.removeAll()
         webView.canReplySelection = false
-        webView.isEditingText = false
-        cancelPendingCaretShow()
-        caretScrollPolicy.reset()
+        sentCovers = []
+        scrollIndicatorPolicy.markProcessTerminated()
+        syncVerticalScrollIndicator()
         Telemetry.log("web_process_terminated")
         if webView.window != nil {
             needsReloadOnAttach = false
@@ -1495,18 +1749,16 @@ final class ChatWebHost {
             "platform": "ios",
             "hardwareKeyboard": lastHardwareKeyboard,
             "display": sentDisplay,
-            "keyboardOpen": keyboardVisible,
-            "keyboardOffset": 0,
             "phone": UIDevice.current.userInterfaceIdiom == .phone,
             "screenRadius": Double(Corner.screen),
         ]
 #endif
-        initMsg["voice"] = false
         if let hostMode { initMsg["mode"] = hostMode }
         if let currentTheme { initMsg["theme"] = currentTheme }
-        initMsg["sfSymbols"] = Self.sfSymbolMasks
         if Perf.on { initMsg["perf"] = true }
         deliver(initMsg)
+        sentCovers = []
+        syncComposerCovers(animated: nil)
         if isHidden {
             deliver(["type": "setHidden", "hidden": true])
         }
@@ -1542,6 +1794,8 @@ final class ChatWebHost {
             deliver(latestBootstrap)
         }
         armSwap()
+        scrollIndicatorPolicy.markReady(now: CACurrentMediaTime())
+        syncVerticalScrollIndicator()
         if !queuedMessages.isEmpty {
             let pending = queuedMessages
             queuedMessages.removeAll()
@@ -1552,6 +1806,8 @@ final class ChatWebHost {
                 deliver(msg)
             }
         }
+        lastVoiceDraftsSignature = nil
+        pushVoiceDrafts()
     }
 
     private func syncDisplay() {
@@ -1570,238 +1826,116 @@ final class ChatWebHost {
         deliver(["type": "hardwareKeyboard", "connected": connected])
     }
 
-    /// Overlap between `view` and a real docked software keyboard, returning 0 for floating/split
-    /// iPad keyboards and compact external-keyboard shortcut/IME pills (e.g. iPadOS 27's ~69pt `[双]`
-    /// capsule). Inspects `kbInWindow.height` rather than the clipped intersection height so
-    /// interactive drag-to-dismiss of a real software keyboard still tracks smoothly down to 0.
-    static func dockedSoftwareKeyboardOverlap(endFrame: CGRect, in view: UIView) -> CGFloat {
+    /// How far a docked software keyboard (or a hardware keyboard's shortcut bar) reaches over
+    /// `view`'s foot; 0 for a floating or split iPad keyboard, which the composer does not ride.
+    static func dockedKeyboardOverlap(endFrame: CGRect, in view: UIView) -> CGFloat {
         guard endFrame.height > 1, let window = view.window else { return 0 }
-        let kbInWindow = window.convert(endFrame, from: nil)
-        let hit = kbInWindow.intersection(window.bounds)
-        guard !hit.isNull, hit.height > 1 else { return 0 }
-        // Ignore floating / split iPad keyboards that hover above the bottom edge.
-        guard kbInWindow.maxY >= window.bounds.maxY - 20 else { return 0 }
-        // Ignore hardware-keyboard compact shortcut bars & narrow floating IME pills.
-        let minFullHeight: CGFloat = UIDevice.current.userInterfaceIdiom == .pad ? 160 : 140
-        guard kbInWindow.height >= minFullHeight,
-              kbInWindow.width >= window.bounds.width * 0.6 else { return 0 }
-        let bottom = (view as? HostContainerView)?.bottomInWindow ?? view.convert(view.bounds, to: window).maxY
-        return max(0, bottom - hit.minY)
+        let kb = window.convert(endFrame, from: nil)
+        guard kb.maxY >= window.bounds.maxY - 20, kb.width >= window.bounds.width * 0.6 else { return 0 }
+        let bottom = view.convert(view.bounds, to: window).maxY
+        return max(0, bottom - kb.minY)
+    }
+
+    // MARK: Interactive keyboard dismissal
+
+    /// A drag on the transcript pulls a docked keyboard down under the finger (`.interactive`), and
+    /// UIKit posts nothing until the finger lifts. For that stretch the composer follows the keyboard's
+    /// placeholder view frame by frame; the notification on release animates the rest.
+    private var keyboardTrack: CADisplayLink?
+    private var keyboardTrackEnds: CFTimeInterval = .infinity
+    private weak var keyboardPlaceholder: UIView?
+
+    @objc private func transcriptPanned(_ pan: UIPanGestureRecognizer) {
+        switch pan.state {
+        case .began:
+            guard let owner = webView.owner, owner.hostWebView === webView, owner.keyboardOverlap > 1,
+                  keyboardTrack == nil else { return }
+            keyboardTrackEnds = .infinity
+            let link = CADisplayLink(target: self, selector: #selector(trackKeyboard))
+            link.add(to: .main, forMode: .common)
+            keyboardTrack = link
+        case .changed:
+            // UIKit moved the keyboard for this touch in the scroll view's own handler, just before.
+            if keyboardTrack != nil { trackKeyboard() }
+        case .ended, .cancelled, .failed:
+            // The keyboard settles on its own if UIKit has no notification for it (it sprang back).
+            if keyboardTrack != nil { keyboardTrackEnds = CACurrentMediaTime() + 0.8 }
+        default:
+            break
+        }
+    }
+
+    private func stopKeyboardTrack() {
+        keyboardTrack?.invalidate()
+        keyboardTrack = nil
+    }
+
+    @objc private func trackKeyboard() {
+        guard CACurrentMediaTime() < keyboardTrackEnds, let owner = webView.owner, owner.hostWebView === webView,
+              let window = owner.window, let top = keyboardTop(in: window) else { return stopKeyboardTrack() }
+        let overlap = max(0, owner.convert(owner.bounds, to: window).maxY - top)
+        guard abs(overlap - owner.keyboardOverlap) > 0.5 else { return }
+        owner.keyboardChanged(overlap: overlap, duration: 0, curveRaw: 7)
+        syncComposerCovers(animated: nil)
+    }
+
+    /// The top of the keyboard as drawn this frame, from the placeholder this process keeps for the
+    /// keyboard of another process (in the text effects window).
+    private func keyboardTop(in window: UIWindow) -> CGFloat? {
+        if keyboardPlaceholder?.window == nil {
+            keyboardPlaceholder = nil
+            let windows = window.windowScene?.windows ?? []
+            search: for w in windows where w !== window {
+                var stack: [UIView] = [w]
+                while let v = stack.popLast() {
+                    if String(describing: type(of: v)).contains("KeyboardPlaceholder") { keyboardPlaceholder = v; break search }
+                    if stack.count < 400 { stack.append(contentsOf: v.subviews) }
+                }
+            }
+        }
+        guard let view = keyboardPlaceholder, let host = view.window, let parent = view.superview else { return nil }
+        let shown = view.layer.presentation()?.frame ?? view.frame
+        guard shown.height > 1 else { return nil }
+        return window.convert(host.convert(parent.convert(shown, to: host), to: nil), from: nil).minY
     }
 
     private func handleKeyboardNotification(name: Notification.Name, endFrame: CGRect, duration: Double, curveRaw: UInt) {
-        let isHide = (name == UIResponder.keyboardWillHideNotification || name == UIResponder.keyboardDidHideNotification)
-        let isDid = (name == UIResponder.keyboardDidHideNotification || name == UIResponder.keyboardDidChangeFrameNotification)
-        lastKeyboardEndFrame = isHide ? .zero : endFrame
-        let anchorView: UIView = webView.owner ?? webView
-        let overlap = isHide ? 0 : Self.dockedSoftwareKeyboardOverlap(endFrame: endFrame, in: anchorView)
-        let visible = overlap > 1
-        if visible && !keyboardVisible {
-            scrollAtKeyboard = (webView.scrollView.contentSize.height, webView.scrollView.contentOffset.y)
-        }
-        keyboardVisible = visible
-
+        stopKeyboardTrack()
+        let hiding = name == UIResponder.keyboardWillHideNotification
+        lastKeyboardEndFrame = hiding ? .zero : endFrame
+        guard let owner = webView.owner, owner.hostWebView === webView, owner.window != nil else { return }
+        let overlap = hiding ? 0 : Self.dockedKeyboardOverlap(endFrame: endFrame, in: owner)
+        // A full keyboard on screen means typing is on it; a connected keyboard's shortcut bar means not.
         if MotionProbe.enabled {
-            MotionProbe.log("kb \(name.rawValue.replacingOccurrences(of: "UIKeyboard", with: "")) end=\(NSCoder.string(for: endFrame)) overlap=\(overlap) state=\(UIApplication.shared.applicationState.rawValue)")
+            MotionProbe.log("kb \(name.rawValue.replacingOccurrences(of: "UIKeyboard", with: "")) end=\(NSCoder.string(for: endFrame)) overlap=\(overlap)")
         }
-        webView.owner?.setKeyboardBottomInset(overlap, duration: isDid ? 0 : duration, curveRaw: curveRaw)
-
-        if visible {
-            keyboardSettleTask?.cancel()
-            keyboardSettleTask = nil
-            guard webView.window != nil else { return }
-            let busyMs = isDid ? 0 : Int(duration * 1000) + 150
-            deliverKeyboardViewport(busyMs: busyMs, settled: isDid)
-            return
-        }
-
-        // Keyboard is hiding, hidden, or only an external-keyboard compact pill: unconditionally
-        // zero keyboard state and clear any residual WKWebView scrollView insets once settled.
-        let busyMs = isDid ? 0 : Int(duration * 1000) + 150
-        deliverKeyboardViewport(busyMs: busyMs, settled: isDid)
-        if isDid || overlap == 0 {
-            resetLeakedScrollInsetsIfHidden()
-            scheduleKeyboardHideSettle()
+        guard abs(overlap - owner.keyboardOverlap) > 0.5 else { return }
+        let before = owner.composerCovers
+        owner.keyboardChanged(overlap: overlap, duration: duration, curveRaw: curveRaw)
+        keyboardMoved(from: before, to: owner.composerCovers, duration: duration, curveRaw: curveRaw)
+        syncComposerCovers(animated: (duration, curveRaw))
+        keyboardSettleMark &+= 1
+        let mark = keyboardSettleMark
+        DispatchQueue.main.asyncAfter(deadline: .now() + max(0, duration)) { [weak self] in
+            guard let self, self.keyboardSettleMark == mark else { return }
+            self.syncComposerCovers(animated: nil, settled: true)
         }
     }
-
-    /// When the keyboard comes up, WebKit scrolls to reveal the focused composer by its place in the
-    /// layout before the keyboard, at the bottom of the taller view: on New Chat the whole page jumped
-    /// up by the keyboard's height for a frame, in a short chat the transcript rode up while the composer
-    /// waited under the keyboard (probe, 2026-11-30; `focus({preventScroll})` does not stop it). The
-    /// composer is fixed and always above the keyboard, so that scroll is undone in the same turn. Only
-    /// for a page no taller than the screen and before the page has laid out at the new size: the page
-    /// cannot scroll itself then, and afterwards it keeps a chat at its bottom on its own.
-    private func undoKeyboardRevealScroll(_ scroll: UIScrollView) {
-        guard keyboardVisible, !scroll.isTracking, let at = scrollAtKeyboard else { return }
-        guard abs(scroll.contentSize.height - at.height) < 0.5,
-              at.height <= (webView.window?.bounds.height ?? 0) + 0.5 else {
-            scrollAtKeyboard = nil
-            return
-        }
-        if abs(scroll.contentOffset.y - at.offset) > 0.5 {
-            if MotionProbe.enabled { MotionProbe.log("undo keyboard reveal scroll \(scroll.contentOffset.y)") }
-            scroll.contentOffset.y = at.offset
-        }
-    }
-
-    private func deliverKeyboardViewport(busyMs: Int, settled: Bool) {
-        guard ready else { return }
-        var payload: [String: Any] = [
-            "type": "viewport",
-            "busyMs": busyMs,
-            "keyboardOpen": keyboardVisible,
-            "keyboardOffset": 0,
-        ]
-        if settled { payload["settled"] = true }
-        deliver(payload)
-    }
-
-    private func resetLeakedScrollInsetsIfHidden() {
-        guard !keyboardVisible else { return }
-        let scroll = webView.scrollView
-        if scroll.contentInset != .zero {
-            scroll.contentInset = .zero
-        }
-        if scroll.verticalScrollIndicatorInsets != .zero {
-            scroll.verticalScrollIndicatorInsets = .zero
-        }
-        if !scroll.isTracking && !scroll.isDragging && !scroll.isDecelerating {
-            let minY = -scroll.adjustedContentInset.top
-            let maxY = max(minY, scroll.contentSize.height + scroll.adjustedContentInset.bottom - scroll.bounds.height)
-            let clampedY = min(max(scroll.contentOffset.y, minY), maxY)
-            if abs(clampedY - scroll.contentOffset.y) > 0.5 {
-                scroll.setContentOffset(CGPoint(x: scroll.contentOffset.x, y: clampedY), animated: false)
-            }
-        }
-        webView.setNeedsLayout()
-    }
-
-    private func scheduleKeyboardHideSettle() {
-        keyboardSettleTask?.cancel()
-        keyboardSettleTask = Task { @MainActor [weak self] in
-            // Pass 1: next runloop tick, after WKWebView's own keyboard observer runs.
-            await Task.yield()
-            guard !Task.isCancelled, let self, !self.keyboardVisible else { return }
-            self.resetLeakedScrollInsetsIfHidden()
-            self.deliverKeyboardViewport(busyMs: 0, settled: true)
-
-            // Pass 2: after WebContent IPC and SwiftUI layout finish settling.
-            try? await Task.sleep(for: .milliseconds(120))
-            guard !Task.isCancelled, !self.keyboardVisible else { return }
-            self.resetLeakedScrollInsetsIfHidden()
-            self.deliverKeyboardViewport(busyMs: 0, settled: true)
-            self.keyboardSettleTask = nil
-        }
-    }
+#endif
 
     private func handleLayoutChange() {
         guard webView.window != nil else { return }
         if minTopClearance > 0 {
             updateEffectiveTopInset()
         }
-        if keyboardVisible, !lastKeyboardEndFrame.isEmpty {
-            let anchorView: UIView = webView.owner ?? webView
-            let overlap = Self.dockedSoftwareKeyboardOverlap(endFrame: lastKeyboardEndFrame, in: anchorView)
-            keyboardVisible = overlap > 1
-            webView.owner?.setKeyboardBottomInset(overlap, duration: 0, curveRaw: 7)
-        } else {
-            webView.owner?.setKeyboardBottomInset(0, duration: 0, curveRaw: 7)
+#if !targetEnvironment(macCatalyst)
+        // While a drag pulls the keyboard down, its place is the one tracked, not the last notification's.
+        if keyboardTrack == nil, let owner = webView.owner, owner.hostWebView === webView {
+            let overlap = lastKeyboardEndFrame.isEmpty ? 0 : Self.dockedKeyboardOverlap(endFrame: lastKeyboardEndFrame, in: owner)
+            if abs(overlap - owner.keyboardOverlap) > 0.5 { owner.keyboardChanged(overlap: overlap, duration: 0, curveRaw: 7) }
         }
-        if !keyboardVisible {
-            resetLeakedScrollInsetsIfHidden()
-            deliverKeyboardViewport(busyMs: 0, settled: true)
-        } else {
-            deliverKeyboardViewport(busyMs: 0, settled: false)
-        }
-    }
 #endif
-
-    private func cancelPendingCaretShow() {
-        caretShowTask?.cancel()
-        caretShowTask = nil
-    }
-
-    /// The composer is `position: fixed` and the transcript scrolls the document. UIKit draws the
-    /// caret at the place WebKit last reported, in document coordinates, and WebKit reports a new one
-    /// only when the scroll settles: until then the caret rode up and down with the transcript
-    /// (iOS build 274; Mac Catalyst app-bugs#256). It is hidden for the length of the scroll.
-    private func hideCaretWhileScrolling() {
-        guard webView.isEditingText else { return }
-        if caretShowTask == nil { setCaret(alpha: 0) }
-        caretShowTask?.cancel()
-        caretShowTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(180))
-            guard !Task.isCancelled, let self else { return }
-            self.caretShowTask = nil
-            self.setCaret(alpha: 1)
-        }
-    }
-
-    private func setCaret(alpha: CGFloat) {
-        let editing = webView.isEditingText
-        func walk(_ v: UIView) {
-            // UIKit animates the cursor's own alpha to blink it: mask its layer instead.
-            // On both iOS and Mac Catalyst (verified on macOS 27), WKContentView's caret is
-            // UIStandardTextCursorView, which conforms to UITextCursorView.
-            if v is UITextCursorView {
-                let h = v.bounds.height
-                let giant = h > CaretScrollPolicy.maxValidCaretHeight
-                let shouldHide = CaretScrollPolicy.shouldHideCaret(alpha: alpha, isEditingText: editing, height: h)
-                if giant && v.layer.mask == nil {
-                    Trace.log("giant_caret_hidden", [
-                        "h": Int(h),
-                        "y": Int(v.convert(v.bounds, to: webView).minY),
-                        "editing": editing,
-                    ])
-                }
-                v.superview?.layer.sublayers?.first { $0 === v.layer }?.mask = shouldHide ? CALayer() : nil
-            } else {
-                v.subviews.forEach(walk)
-            }
-        }
-        walk(webView)
-    }
-
-    private func armFocusScrollGuard() {
-        let now = CACurrentMediaTime()
-        guard now - lastSessionSwitchAt > 0.25 else { return }
-        let scroll = webView.scrollView
-        guard scroll.contentOffset.y > 40, scroll.contentSize.height > scroll.bounds.height + 40 else { return }
-        focusScrollGuard = (now + 0.35, scroll.contentSize.height, CGPoint(x: 0, y: scroll.contentOffset.y))
-    }
-
-    @discardableResult
-    private func undoFocusRevealScroll(_ scroll: UIScrollView) -> Bool {
-        guard !isRestoringFocusScroll, var guardState = focusScrollGuard else { return false }
-        let now = CACurrentMediaTime()
-        if now > guardState.deadline || scroll.isDragging || scroll.isTracking || scroll.isDecelerating ||
-            scroll.panGestureRecognizer.state != .possible || scroll.contentSize.height < guardState.height - 2 {
-            focusScrollGuard = nil
-            return false
-        }
-        let cur = scroll.contentOffset
-        // Downward scroll (e.g. followBottom when the software keyboard opens) is legitimate: track it.
-        if cur.y > guardState.offset.y + 0.5 && abs(cur.x - guardState.offset.x) <= 0.5 {
-            guardState.offset.y = cur.y
-            focusScrollGuard = guardState
-            return false
-        }
-        let jumpedUp = cur.y < guardState.offset.y - 40
-        let shiftedX = abs(cur.x - guardState.offset.x) > 0.5
-        if jumpedUp || shiftedX {
-            if MotionProbe.enabled {
-                MotionProbe.log("undo focus reveal scroll {\(cur.x), \(cur.y)} -> {\(guardState.offset.x), \(guardState.offset.y)}")
-            }
-            isRestoringFocusScroll = true
-            scroll.contentOffset = guardState.offset
-            isRestoringFocusScroll = false
-            return true
-        } else if cur.y < guardState.offset.y - 0.5 {
-            // Small smooth upward move (e.g. user wheel scroll): disarm immediately.
-            focusScrollGuard = nil
-        }
-        return false
+        syncComposerCovers(animated: nil)
     }
 
     fileprivate func didFinishNavigation() {
@@ -1819,12 +1953,12 @@ final class ChatWebHost {
         case "ready":
             handleReady()
         case "arrived":
-            Perf.end("switch")
+            guard let id = body["sessionId"] as? String, contentKey == "session:" + id else { return }
             endSwap()
-        case "liveAvatarVisibility":
-            if let sid = body["sessionId"] as? String, !sid.isEmpty {
-                let visible = (body["visible"] as? Bool) ?? false
-                NotificationManager.shared.updateLiveAvatarVisibility(sessionID: sid, visible: visible)
+            if body["loading"] as? Bool != true {
+                presentedSession = id
+                onTranscriptReady?()
+                Perf.end("switch")
             }
         case "send":
             onInteraction?()
@@ -1849,6 +1983,7 @@ final class ChatWebHost {
             onInteraction?()
             if let id = body["itemId"] as? String { onAction?(.discard(itemId: id)) }
         case "loadOlder":
+            guard let id = body["sessionId"] as? String, contentKey == "session:" + id else { return }
             onAction?(.loadOlder)
         case "setModel":
             onInteraction?()
@@ -1885,12 +2020,8 @@ final class ChatWebHost {
             let target = body["target"] as? String
             let seq = body["seq"] as? Int
             let channel = body["channel"] as? String
-            onAction?(.openSwarmPane(target: target, seq: seq, channel: channel))
-        case "openReel":
-            onInteraction?()
-            let frameId = body["frameId"] as? String
-            let seq = body["seq"] as? Int
-            onAction?(.openReel(frameId: frameId, seq: seq))
+            let focus = body["focus"] as? String
+            onAction?(.openSwarmPane(target: target, seq: seq, channel: channel, focus: focus))
         case "openFileLink":
             onInteraction?()
             if let path = body["path"] as? String, !path.isEmpty {
@@ -1927,27 +2058,13 @@ final class ChatWebHost {
             let urls = (body["urls"] as? [String]) ?? []
             let idx = (body["index"] as? Int) ?? 0
             if !urls.isEmpty { onAction?(.previewImage(urls: urls, index: idx)) }
-        case "draftChanged":
-            onInteraction?()
-            let sid = (body["sessionId"] as? String) ?? ""
-            let text = (body["text"] as? String) ?? ""
-            onAction?(.draftChanged(sessionId: sid, text: text))
-        case "mentioned":
-            if let name = body["name"] as? String { Mentions.picked(name, session: body["session"] as? String) }
         case "copyText":
             onInteraction?()
             if let text = body["text"] as? String { onAction?(.copyText(text: text)) }
         case "haptic":
 #if !targetEnvironment(macCatalyst)
-            switch (body["style"] as? String) ?? "light" {
-            case "selection":
-                selectionHaptic.selectionChanged()
-            case "medium":
-                mediumHaptic.impactOccurred()
-            default:
-                // Swipe to quote crossing its threshold (app.js swipeMove).
-                lightHaptic.impactOccurred()
-            }
+            // Swipe to quote crossing its threshold (app.js swipeMove).
+            quoteHaptic.impactOccurred()
 #endif
         case "showMarkdown":
             onInteraction?()
@@ -1969,16 +2086,35 @@ final class ChatWebHost {
                 return (id, title, ($0["icon"] as? String) ?? "")
             }
             if canReply { onInteraction?() }
-        case "dock":
-            dockHeight = CGFloat((body["height"] as? Double) ?? 0)
-        case "editingState":
-            let editing = (body["editing"] as? Bool) ?? false
-            let gainedFocus = editing && !webView.isEditingText
-            webView.isEditingText = editing
-            if gainedFocus, focusScrollGuard == nil { armFocusScrollGuard() }
-            cancelPendingCaretShow()
-            setCaret(alpha: editing ? 1 : 0)
-            if editing { onInteraction?() }
+        case "composerState":
+            composer?.setPageState(Self.composerPageState(body))
+        case "composerQuote":
+            if let text = body["text"] as? String {
+                composer?.insertQuote(text, focus: (body["focus"] as? Bool) ?? true, unique: (body["unique"] as? Bool) ?? false)
+            }
+        case "composerFiles":
+            // Files dropped on the transcript (the page's drop ring); a drop on the panel is the composer's own.
+            let files = ((body["files"] as? [[String: Any]]) ?? []).compactMap { d -> (Data, String, String)? in
+                guard let b64 = d["data"] as? String, let data = Data(base64Encoded: b64) else { return nil }
+                return (data, (d["name"] as? String) ?? "file", (d["mime"] as? String) ?? "application/octet-stream")
+            }
+            guard !files.isEmpty else { break }
+            onInteraction?()
+            Task { @MainActor [weak self] in
+                var out: [Attachment] = []
+                for (data, name, mime) in files.prefix(ImagePrep.maxAttachments) {
+                    if let att = await ImagePrep.normalizeAsync(data: data, name: name, mime: mime) { out.append(att) }
+                }
+                self?.composer?.addFiles(out)
+            }
+        case "composerKey":
+            // A key pressed while the page has the keyboard focus (the transcript was clicked).
+            switch body["key"] as? String {
+            case "enter": _ = composer?.handleUnfocusedEnter()
+            case "escape": _ = composer?.handleEscape()
+            case "queue": composer?.submit("queue")
+            default: break
+            }
         case "menu":
             onInteraction?()
             guard let rect = Self.rect(body), let menu = body["menu"] as? String else { break }
@@ -1994,6 +2130,24 @@ final class ChatWebHost {
         default:
             break
         }
+    }
+
+#if !targetEnvironment(macCatalyst)
+    private lazy var quoteHaptic = UIImpactFeedbackGenerator(style: .light) // design-lint: allow (swipe to quote, DESIGN.md)
+#endif
+
+    /// The chat as the page sees it, for the composer (`composerState` from app.js).
+    static func composerPageState(_ body: [String: Any]) -> ComposerPageState {
+        var state = ComposerPageState()
+        state.canContinue = (body["canContinue"] as? Bool) ?? false
+        state.stopping = (body["stopping"] as? Bool) ?? false
+        state.history = (body["history"] as? [String]) ?? []
+        state.homeActive = (body["homeActive"] as? Bool) ?? false
+        if let p = body["progress"] as? [String: Any] {
+            state.progress = .init(count: (p["count"] as? String) ?? "", expanded: (p["expanded"] as? Bool) ?? false,
+                                   wide: (p["wide"] as? Bool) ?? false)
+        }
+        return state
     }
 
     private static func parseAttachments(_ raw: [[String: Any]]) -> [IncomingAttachment] {
@@ -2030,6 +2184,9 @@ final class ChatWebHost {
         ]
     }
 
+    /// Placeholder look for a newly created chat before `POST /v1/sessions` returns the adopted agent id.
+    static var pendingLook: [String: Any] { ["pending": true] }
+
     /// The conversation's own avatar for the live area, with its state and pose in the members' terms
     /// (`Bloub.js` motionOf).
     static func serializeLook(_ look: Look, state: AgentState?) -> [String: Any] {
@@ -2037,39 +2194,32 @@ final class ChatWebHost {
         return ["shape": look.shape, "face": look.face, "color": look.hex, "state": wire.state, "pose": wire.pose]
     }
 
-    /// Members for a page. Their state is never the member row's own: it comes from `states`, which is
-    /// `AppModel.agentState`, so a page's marks match the native ones.
-    static func serializeMembers(_ members: [Member], looks: [String: Look], states: (Member) -> AgentState) -> [[String: Any]] {
-        members.map { serializeMember($0, look: looks[$0.name] ?? Looks.member($0), state: states($0)) }
+    /// Interacted peers for a page. Their state comes from `states` (`AppModel.agentState`) and
+    /// their marks come from `lookFor` (`AppModel.looks(of:)`) so page marks match native ones.
+    static func serializePeers(_ peers: [PeerAgent], lookFor: (PeerAgent) -> Look, states: (PeerAgent) -> AgentState) -> [[String: Any]] {
+        peers.map { serializePeer($0, look: lookFor($0), state: states($0)) }
     }
 
-    static func serializeMember(_ m: Member, look: Look, state: AgentState) -> [String: Any] {
+    static func serializePeer(_ p: PeerAgent, look: Look, state: AgentState) -> [String: Any] {
         var out: [String: Any] = [
-            "id": m.id,
-            "name": m.name,
-            "label": m.label,
+            "id": p.id,
+            "name": p.name,
+            "label": p.label,
             "state": state.wire.state,
             "pose": state.wire.pose,
             "shape": look.shape,
             "face": look.face,
             "color": look.hex,
         ]
-        if let role = m.role { out["role"] = role }
-        if m.isSubagent {
+        if p.isSubagent {
             out["kind"] = "subagent"
-            if let parent = m.parent { out["parent"] = parent }
+            if let parent = p.parent { out["parent"] = parent }
         }
         if look.hollow { out["hollow"] = true }
-        if let brief = m.subtitle { out["brief"] = brief }
-        if let conv = m.conversation { out["conversation"] = conv }
-        if let activity = m.activity { out["activity"] = activity }
-        if let last = m.lastPost {
-            var post: [String: Any] = ["seq": last.seq, "text": last.text]
-            if let time = last.time { post["time"] = time }
-            if let kind = last.kind { post["kind"] = kind }
-            out["lastPost"] = post
-        }
-        if let updated = m.updated { out["updated"] = updated }
+        if let brief = p.subtitle { out["brief"] = brief }
+        if let conv = p.session { out["conversation"] = conv }
+        if let activity = p.activity { out["activity"] = activity }
+        if p.effectiveTs > 0 { out["updated"] = p.effectiveTs }
         return out
     }
 
@@ -2107,7 +2257,7 @@ final class ChatWebHost {
         let role: String
         switch item.kind {
         case "user": role = "user"
-        case "agent": role = "assistant"
+        case "agent", "commentary": role = "assistant"
         case "tool", "thought": role = "tool"
         default: role = "system"
         }
@@ -2145,16 +2295,17 @@ final class ChatWebHost {
             "status": status,
         ]
         if let ts = item.ts { out["ts"] = ts }
+        if let start = item.turnStart { out["turnStart"] = start }
         if let local = item.local { out["local"] = local }
-        if let ttft = item.ttft { out["ttft"] = ttft }
-        if let v = item.pendingSecs { out["pendingSecs"] = v }
-        if let v = item.prepSecs { out["prepSecs"] = v }
+        out.merge(item.sendPhaseFields) { _, new in new }
         if let sender = item.sender { out["sender"] = sender }
         if item.subagent == true { out["subagent"] = true }
         if let v = item.seq { out["seq"] = v }
         if let v = item.channel { out["channel"] = v }
         if let v = item.source { out["source"] = v }
         if item.brief == true { out["brief"] = true }
+        if let v = item.cite, !v.isEmpty { out["cite"] = v }
+        if let v = item.citeRef, !v.isEmpty { out["citeRef"] = v }
         if item.kind == "inbox", let v = item.title { out["postTitle"] = v }
 
         if item.isStep {
@@ -2244,44 +2395,7 @@ final class ChatWebHost {
         return CGRect(x: x, y: y, width: w, height: h)
     }
 
-    // MARK: System SF Symbols alpha-mask PNGs for WebView composer controls
-
-    private static let sfSymbolMasks: [String: String] = {
-        let specs: [(name: String, weight: UIImage.SymbolWeight, pointSize: CGFloat)] = [
-            ("mic", .medium, 18),
-            ("waveform", .medium, 19),
-            ("arrow.up", .bold, 15),
-            ("stop.fill", .semibold, 14),
-            ("xmark", .semibold, 14),
-            ("paperplane.fill", .regular, 20),
-            ("plus", .medium, 18),
-            ("chevron.left", .semibold, 16),
-            ("chevron.right", .semibold, 12),
-            ("checkmark", .semibold, 15),
-            ("sparkle", .medium, 15),
-            ("asterisk", .semibold, 15),
-        ]
-        var out: [String: String] = [:]
-        for spec in specs {
-            let config = UIImage.SymbolConfiguration(pointSize: spec.pointSize, weight: spec.weight, scale: .medium)
-            guard let raw = UIImage(systemName: spec.name, withConfiguration: config) else { continue }
-            let img = raw.withTintColor(.black, renderingMode: .alwaysOriginal)
-            let side = ceil(max(img.size.width, img.size.height))
-            guard side > 0 else { continue }
-            let fmt = UIGraphicsImageRendererFormat()
-            fmt.scale = 3.0
-            fmt.opaque = false
-            let rendered = UIGraphicsImageRenderer(size: CGSize(width: side, height: side), format: fmt).image { _ in
-                img.draw(at: CGPoint(x: (side - img.size.width) * 0.5, y: (side - img.size.height) * 0.5))
-            }
-            if let png = rendered.pngData() {
-                out[spec.name] = "data:image/png;base64," + png.base64EncodedString()
-            }
-        }
-        return out
-    }()
-
-    // MARK: Private WebKit Liquid Glass switch
+    // MARK: Private WebKit Liquid Glass switch (shared WebKit Liquid Glass hook)
 
     /// Enables `-apple-visual-effect: -apple-system-glass-material` inside WKWebView.
     private static func enableSystemAppearance(_ preferences: WKPreferences) {
@@ -2394,13 +2508,8 @@ private final class Bridge: NSObject, WKURLSchemeHandler, WKScriptMessageHandler
             Self.reply(task, url: url, status: 204, mime: "text/plain; charset=utf-8", data: Data())
             return
         }
-        if apiPath.hasPrefix("/v1/complete/agents") || apiPath.hasPrefix("/v1/agent-labels") {
+        if apiPath.hasPrefix("/v1/agent-labels") {
             serveMentions(url: url, task: task)
-            return
-        }
-        if apiPath.hasPrefix("/v1/complete/") {
-            // The composer's / and @ menus: live answers, never cached.
-            fetchLive(apiPath, url: url, task: task)
             return
         }
         let cacheControl = (apiPath.contains("/brain/") || apiPath.contains("/frames/"))
@@ -2440,34 +2549,11 @@ private final class Bridge: NSObject, WKURLSchemeHandler, WKScriptMessageHandler
             Self.reply(task, url: url, status: 503, mime: "text/plain; charset=utf-8", data: Data("Unavailable".utf8))
             return
         }
-        let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
-        let session = items.first { $0.name == "session" }?.value.flatMap { $0.isEmpty ? nil : $0 }
-        let query = url.path.hasSuffix("/agent-labels") ? nil : (items.first { $0.name == "q" }?.value ?? "")
         loading.insert(key)
         Task { @MainActor [weak self] in
-            let data = await provider(session, query)
+            let data = await provider()
             guard let self, self.loading.remove(key) != nil else { return }
             Self.reply(task, url: url, status: 200, mime: "application/json; charset=utf-8", data: data, cacheControl: "no-store")
-        }
-    }
-
-    private func fetchLive(_ apiPath: String, url: URL, task: any WKURLSchemeTask) {
-        let key = ObjectIdentifier(task as AnyObject)
-        loading.insert(key)
-        guard let api = host?.apiProvider?() else {
-            _ = loading.remove(key)
-            Self.reply(task, url: url, status: 503, mime: "text/plain; charset=utf-8", data: Data("Unavailable".utf8))
-            return
-        }
-        Task { @MainActor [weak self] in
-            let data = try? await api.data(apiPath)
-            guard let self, self.loading.remove(key) != nil else { return }
-            if let data {
-                Self.reply(task, url: url, status: 200, mime: "application/json; charset=utf-8", data: data,
-                           cacheControl: "no-store")
-            } else {
-                Self.reply(task, url: url, status: 502, mime: "text/plain; charset=utf-8", data: Data("Failed".utf8))
-            }
         }
     }
 
@@ -2605,69 +2691,66 @@ struct ArtifactWebView: View {
     }
 }
 
-// MARK: - BoardWebHost
-
-/// The Board pane's own web view (`index.html?mode=board`): the members tree and every post.
-@MainActor
-final class BoardWebHost {
-    let inner = ChatWebHost(initialURL: "swarm://app/index.html?mode=board", mode: "board")
-}
-
 // MARK: - SwiftUI host wrapper
 
-/// Per-mount container view that adopts a shared `WKWebView`. Two containers can be on screen with
-/// the same web view at once (Home and a chat cross-fading in the root of the detail stack, both on
-/// `nav.rootHost`). Only the last one SwiftUI created or updated owns it (`webView.owner`); the other
-/// leaves it alone. Build 48 let both re-adopt it from `layoutSubviews`, and each move re-laid out the
-/// other: the main thread spun forever and iOS killed the app whenever a chat was opened from Home.
-final class HostContainerView: UIView {
-    weak var hostWebView: SwarmWebView?
+/// Per-mount container view that adopts a shared `WKWebView` and its native composer. Two containers
+/// can be on screen with the same web view at once (Home and a chat cross-fading in the root of the
+/// detail stack, both on `nav.rootHost`). Only the last one SwiftUI created or updated owns it
+/// (`webView.owner`); the other leaves it alone. Build 48 let both re-adopt it from `layoutSubviews`,
+/// and each move re-laid out the other: the main thread spun forever and iOS killed the app whenever
+/// a chat was opened from Home.
+///
+/// The web view always fills the container: the keyboard never resizes the page. The composer is a
+/// UIKit view over it, held above the keyboard in the keyboard's own animation (`keyboardChanged`),
+/// and the page only hears how much of its foot the composer covers (`ChatWebHost.composerCovers`).
 #if !targetEnvironment(macCatalyst)
-    private var lastLayoutSize: CGSize = .zero
-    private var lastSafeArea: UIEdgeInsets = .zero
-    private var keyboardBottomInset: CGFloat = 0
+/// Ends editing in the composer when the page is tapped, as a tap outside a web field did. Watched at
+/// `UIWindow.sendEvent` (`Trace.input`), outside WebKit's gesture recognizers, which keep a recognizer
+/// on the web view from seeing a tap; the page still gets the tap (links, folds, buttons).
+@MainActor
+enum TranscriptTap {
+    private static var start: (point: CGPoint, time: TimeInterval)?
 
-    func setKeyboardBottomInset(_ inset: CGFloat, duration: Double, curveRaw: UInt) {
-        let clamped = max(0, inset)
-        guard abs(clamped - keyboardBottomInset) > 0.5 else { return }
-        keyboardBottomInset = clamped
-        guard let webView = hostWebView, webView.owner === self, webView.superview === self else { return }
-        let target = targetWebViewFrame
-        Trace.log("web_kb_inset", ["inset": clamped, "from": webView.frame, "to": target, "duration": duration])
-        if duration > 0.01 {
-            let options = UIView.AnimationOptions(rawValue: (curveRaw << 16) | UIView.AnimationOptions.beginFromCurrentState.rawValue)
-            UIView.animate(withDuration: duration, delay: 0, options: options) {
-                webView.frame = target
+    static func handle(_ event: UIEvent, in window: UIWindow) {
+        guard event.type == .touches, let touches = event.allTouches, touches.count == 1,
+              let touch = touches.first, touch.type == .direct else { start = nil; return }
+        switch touch.phase {
+        case .began:
+            start = (touch.location(in: window), touch.timestamp)
+        case .ended:
+            defer { start = nil }
+            guard let start, touch.timestamp - start.time < 0.5 else { return }
+            let p = touch.location(in: window)
+            guard hypot(p.x - start.point.x, p.y - start.point.y) < 10 else { return }
+            // The page, or its container while the page is still faded out before its first paint.
+            var view = touch.view
+            var composer: ComposerView?
+            while let v = view {
+                if v is ComposerView { return }
+                if let web = v as? SwarmWebView { composer = web.composer; break }
+                if let host = v as? HostContainerView { composer = host.hostWebView?.composer; break }
+                view = v.superview
             }
-        } else {
-            webView.frame = target
+            guard let composer, composer.isEditing else { return }
+            if MotionProbe.enabled { MotionProbe.log("transcript tap") }
+            composer.blur()
+        case .cancelled:
+            start = nil
+        default:
+            break
         }
     }
+}
 #endif
 
-#if !targetEnvironment(macCatalyst)
-    /// The foot of the page in window coordinates: the window's bottom when this container stops at
-    /// the home indicator's safe area. While a keyboard is up SwiftUI lays the container out that
-    /// much shorter, and it stays short when the keyboard goes away with the app in the background
-    /// (switched away or locked with the keyboard up): the web view then ended 34 pt above the screen's
-    /// foot while the page was still laid out for the whole screen, so the composer's lower corners
-    /// were cut off (the user, 2026-12-01). The keyboard inset is measured against the same foot.
-    var bottomInWindow: CGFloat? {
-        guard let window else { return nil }
-        let maxY = convert(bounds, to: window).maxY
-        let gap = window.bounds.maxY - maxY
-        return gap > 0.5 && gap <= window.safeAreaInsets.bottom + 0.5 ? window.bounds.maxY : maxY
-    }
-#endif
-
-    private var targetWebViewFrame: CGRect {
-#if !targetEnvironment(macCatalyst)
-        let foot = bottomInWindow.map { $0 - convert(bounds, to: window).minY } ?? bounds.height
-        return CGRect(x: 0, y: 0, width: bounds.width, height: max(0, foot - keyboardBottomInset))
-#else
-        bounds
-#endif
-    }
+final class HostContainerView: UIView {
+    weak var hostWebView: SwarmWebView?
+    private weak var composer: ComposerView?
+    private var composerConstraints: [NSLayoutConstraint] = []
+    private var composerHeight: NSLayoutConstraint?
+    private var composerBottom: NSLayoutConstraint?
+    /// The docked software keyboard's overlap with this container's foot (0 when it is down).
+    private(set) var keyboardOverlap: CGFloat = 0
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -2695,53 +2778,142 @@ final class HostContainerView: UIView {
         guard window != nil, let webView = hostWebView else { return }
         if webView.owner == nil { webView.owner = self }
         guard webView.owner === self else { return }
+        var target = bounds
+        target.size.height += footGap
+        // Skip zero-width/zero-height transient mounts (e.g. `didMoveToWindow` before
+        // `layoutSubviews`) so WebKit/UIKit never lays out `_UIScrollViewScrollIndicator` at x = 0
+        // (app-bugs#290).
+        guard ScrollIndicatorPolicy.canAdoptFrame(target) else { return }
         var adopted = false
-        let target = targetWebViewFrame
-        if webView.superview !== self || webView.frame != target {
+        let frameChanged = webView.frame != target
+        if webView.superview !== self || frameChanged {
             Trace.log("web_frame", ["from": webView.frame, "to": target, "adopt": webView.superview !== self,
                                     "safe": safeAreaInsets, "animating": UIView.inheritedAnimationDuration > 0])
         }
-        if MotionProbe.enabled, webView.superview !== self || webView.frame != target {
-            MotionProbe.log("adopt move=\(webView.superview !== self) bounds=\(NSCoder.string(for: bounds)) from=\(NSCoder.string(for: webView.frame)) "
-                            + "to=\(NSCoder.string(for: target)) animating=\(UIView.inheritedAnimationDuration > 0)")
-        }
         // Layout often runs inside someone else's animation (a navigation push, the keyboard, a
-        // SwiftUI transaction). The page must not ride it from its last container's frame: only
-        // `setKeyboardBottomInset` animates the web view.
+        // SwiftUI transaction). The page must not ride it from its last container's frame.
         UIView.performWithoutAnimation {
             if webView.superview !== self {
                 // Leaving the window hierarchy resigns first responder, and the composer is often
                 // focused just before SwiftUI moves the shared page into the screen that asked for it
                 // (New Chat: Home's `onAppear` focuses, then Home's container takes the page). Keep it.
-                let hadFocus = webView.containsFirstResponder
+                let hadFocus = webView.composer?.isEditing == true
                 webView.removeFromSuperview()
                 webView.translatesAutoresizingMaskIntoConstraints = true
                 webView.autoresizingMask = []
                 webView.frame = target
-                addSubview(webView)
-                if hadFocus { webView.becomeFirstResponder() }
+                insertSubview(webView, at: 0)
+                adoptComposer(webView.composer)
+                // The page went to another screen (a chat switch, New Chat): the cursor stays in
+                // the composer but the software keyboard goes down, as WebKit's focus did.
+                if hadFocus { webView.composer?.focus(quiet: true) }
                 adopted = true
                 MotionProbe.shared.watch(webView)
-            } else if webView.frame != target {
+            } else if frameChanged {
                 webView.frame = target
+            }
+            if adopted || frameChanged, webView.scrollView.verticalScrollIndicatorInsets != .zero {
+                webView.scrollView.verticalScrollIndicatorInsets = .zero
             }
         }
         webView.onAttachToWindow?()
-#if !targetEnvironment(macCatalyst)
-        let sizeChanged = bounds.size != lastLayoutSize
-        let safeChanged = safeAreaInsets != lastSafeArea
-        if adopted || sizeChanged || safeChanged {
-            lastLayoutSize = bounds.size
-            lastSafeArea = safeAreaInsets
-            if notifyIfChanged || adopted {
-                webView.onLayoutChange?()
-            }
+        if adopted || frameChanged {
+            webView.onBoundsChange?(target.size)
         }
+        if adopted || notifyIfChanged {
+            webView.onLayoutChange?()
+        }
+    }
+
+    private func adoptComposer(_ next: ComposerView?) {
+        NSLayoutConstraint.deactivate(composerConstraints)
+        composerConstraints = []
+        composer = next
+        guard let next else { return }
+        // The composer moves between containers with its page (Home, then a chat). Its height
+        // constraint involves only the composer, so leaving the last container does not remove it:
+        // two heights fought and the composer kept the old one, its panel cut off at the foot.
+        NSLayoutConstraint.deactivate(next.hostConstraints)
+        next.removeFromSuperview()
+        next.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(next)
+        let height = next.heightAnchor.constraint(equalToConstant: composerTargetHeight)
+        let bottom = next.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -max(0, keyboardOverlap))
+        composerConstraints = [
+            next.leadingAnchor.constraint(equalTo: leadingAnchor),
+            next.trailingAnchor.constraint(equalTo: trailingAnchor),
+            bottom,
+            height,
+        ]
+        composerHeight = height
+        composerBottom = bottom
+        next.hostConstraints = composerConstraints
+        NSLayoutConstraint.activate(composerConstraints)
+        MotionProbe.shared.keyboardDock = next
+        next.keyboardUp = keyboardOverlap > 1
+        layoutIfNeeded()
+    }
+
+    private var composerTargetHeight: CGFloat {
+        guard let composer, !composer.isHidden else { return 0 }
+        return composer.contentHeight + composer.bottomPadding(safeBottom: window?.safeAreaInsets.bottom ?? safeAreaInsets.bottom)
+    }
+
+    /// How much of the page's foot the composer covers, with the keyboard under it: what the page keeps
+    /// its transcript clear of. Worked out from the keyboard's frame rather than read off the composer,
+    /// whose place moves inside the keyboard's own animation.
+    var composerCovers: CGFloat {
+        guard let composer, !composer.isHidden else { return 0 }
+        return composerTargetHeight + keyboardCovers
+    }
+
+    /// How much of the page's foot the docked keyboard covers.
+    var keyboardCovers: CGFloat { keyboardOverlap > 1 ? keyboardOverlap + footGap : 0 }
+
+    /// On iPhone SwiftUI takes the home indicator's strip off this container while a keyboard is up
+    /// (874 to 840 pt, at once, as the keyboard starts to rise). The page keeps reaching the window's
+    /// foot: a web view 34 pt shorter cut its pinned end short of the bottom, so the chat no longer
+    /// counted as pinned and stayed behind the rising composer.
+    private var footGap: CGFloat {
+#if targetEnvironment(macCatalyst)
+        return 0
 #else
-        _ = (adopted, notifyIfChanged)
+        guard UIDevice.current.userInterfaceIdiom == .phone, let window else { return 0 }
+        let gap = window.bounds.maxY - convert(bounds, to: window).maxY
+        return gap > 0.5 && gap <= window.safeAreaInsets.bottom + 0.5 ? gap : 0
 #endif
     }
 
+    /// The composer's height changed (a line more, a recording, an error): no animation.
+    func composerChanged() {
+        let h = composerTargetHeight
+        guard let composerHeight, abs(composerHeight.constant - h) > 0.25 else { return }
+        UIView.performWithoutAnimation {
+            composerHeight.constant = h
+            layoutIfNeeded()
+        }
+    }
+
+    /// The keyboard is coming up, going down or changing height: the composer rides on top of it in
+    /// the keyboard's own animation. (`keyboardLayoutGuide` reports no keyboard in this app's
+    /// windows, so the keyboard's frame comes from its notifications.)
+    func keyboardChanged(overlap: CGFloat, duration: Double, curveRaw: UInt) {
+        keyboardOverlap = overlap
+        guard let composer else { return }
+        let apply = {
+            composer.keyboardUp = overlap > 1
+            self.composerBottom?.constant = -max(0, overlap)
+            self.composerHeight?.constant = self.composerTargetHeight
+            self.layoutIfNeeded()
+        }
+        if duration > 0.01, window != nil {
+            UIView.animate(withDuration: duration, delay: 0, // design-lint: allow (the keyboard's own timing)
+                           options: UIView.AnimationOptions(rawValue: curveRaw << 16).union([.beginFromCurrentState, .allowUserInteraction]),
+                           animations: apply)
+        } else {
+            UIView.performWithoutAnimation(apply)
+        }
+    }
 
     override func didMoveToWindow() {
         super.didMoveToWindow()
@@ -2750,11 +2922,16 @@ final class HostContainerView: UIView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        adopt(notifyIfChanged: true)
+        adopt(notifyIfChanged: false)
+        // The composer's height follows its content in every pass, whoever changed it.
+        if let composerHeight, abs(composerHeight.constant - composerTargetHeight) > 0.25 {
+            composerHeight.constant = composerTargetHeight
+        }
     }
 
     override func safeAreaInsetsDidChange() {
         super.safeAreaInsetsDidChange()
+        composerChanged()
         adopt(notifyIfChanged: true)
     }
 }

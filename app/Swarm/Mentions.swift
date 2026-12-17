@@ -1,31 +1,39 @@
 import Foundation
 
-/// An agent on the board, as swarmd's `GET /api/agents` lists it (only what the `@` menu needs).
+/// An agent on the board, as swarmd's `GET /api/agents` lists it (flat model, no parent/archived).
 /// `API` decodes snake_case keys into camelCase.
 struct BoardAgent: Decodable, Sendable {
     var name: String
     var label: String
     var briefTitle: String
     var session: String?
-    /// The agent that started it: its group's lead. Nil for a lead.
-    var parent: String?
-    var archived: Bool
+    var spawnedBy: String?
+    var lastWork: Double?
+    var state: String?
+    /// `"toplevel"` | `"<host-id>"` | `"none"` (nil treated as `"none"`).
+    var pin: String?
     /// The conversations it left behind (a move to another engine, machine or directory), newest first.
     var retired: [String]
 
-    enum CodingKeys: String, CodingKey { case name, displayName, briefTitle, sessionId, parent, archived, retired }
+    enum CodingKeys: String, CodingKey { case name, displayName, briefTitle, sessionId, pin, retired, spawnedBy, lastWork, state }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        spawnedBy = try c.decodeIfPresent(String.self, forKey: .spawnedBy)
+        lastWork = try c.decodeIfPresent(Double.self, forKey: .lastWork)
+        state = try c.decodeIfPresent(String.self, forKey: .state)
         name = try c.decode(String.self, forKey: .name)
         let display = (try? c.decodeIfPresent(String.self, forKey: .displayName)) ?? nil
         label = display.flatMap { $0.isEmpty ? nil : $0 } ?? name
         briefTitle = ((try? c.decodeIfPresent(String.self, forKey: .briefTitle)) ?? nil) ?? ""
         session = ((try? c.decodeIfPresent(String.self, forKey: .sessionId)) ?? nil).flatMap { $0.isEmpty ? nil : $0 }
-        parent = ((try? c.decodeIfPresent(String.self, forKey: .parent)) ?? nil).flatMap { $0.isEmpty ? nil : $0 }
-        if let n = try? c.decodeIfPresent(Int.self, forKey: .archived) { archived = n != 0 }
-        else { archived = ((try? c.decodeIfPresent(Bool.self, forKey: .archived)) ?? nil) ?? false }
+        pin = ((try? c.decodeIfPresent(String.self, forKey: .pin)) ?? nil).flatMap { $0.isEmpty ? nil : $0 }
         retired = (((try? c.decodeIfPresent([String].self, forKey: .retired)) ?? nil) ?? []).filter { !$0.isEmpty }
+    }
+
+    var isPinned: Bool {
+        guard let pin else { return false }
+        return !pin.isEmpty && pin != "none"
     }
 }
 
@@ -51,50 +59,42 @@ struct AgentRef: Equatable {
     }
 }
 
-/// The composer's `@` menu: every agent on the board, ranked by `PaletteRank` (its own group first,
-/// then pinned, then the rest, with recent use). Served to the page at `/v1/complete/agents`.
+/// The composer's `@` menu, sharing its agent ranking with the command center's @ mode.
+/// Served to the page at `/v1/complete/agents`.
 @MainActor
 enum Mentions {
     private static var agents: [BoardAgent] = []
     private static var loadedAt = Date.distantPast
 
+    /// Cached board agents for instant lookup in Command Center (`⌘P` / `⌘O`).
+    static var cachedAgents: [BoardAgent] { agents }
+    /// Moves each time `cachedAgents` is loaded again.
+    private(set) static var loads = 0
+
     private static func load(_ model: AppModel) async {
         guard Date().timeIntervalSince(loadedAt) > 30,
               let list = try? await model.api.get("/api/agents", as: Lossy<BoardAgent>.self) else { return }
         agents = list.items
+        loads += 1
         loadedAt = Date()
         model.setBoardLabels(Dictionary(agents.map { ($0.name, BoardLabel(label: $0.label, session: $0.session)) },
                                         uniquingKeysWith: { a, _ in a }))
         model.setBoardRetired(Dictionary(agents.flatMap { a in a.retired.map { ($0, a.name) } },
                                          uniquingKeysWith: { a, _ in a }))
-        // A worker's mark is its place in its lead's swarm: load the swarms not loaded yet, so the
-        // menu and the page's chips draw the mark the chat list draws (`AppModel.look(of:)`).
-        let sessions = Dictionary(agents.compactMap { a in a.session.map { (a.name, $0) } }, uniquingKeysWith: { a, _ in a })
-        let leads = Set(agents.compactMap { a -> String? in
-            guard let s = a.session, a.parent != nil, model.member(for: s) == nil else { return nil }
-            var top = a
-            for _ in 0..<8 { guard let p = top.parent, let up = agents.first(where: { $0.name == p }) else { break }; top = up }
-            return sessions[top.name]
-        })
-        await withTaskGroup(of: Void.self) { group in
-            for lead in leads where model.swarms.peek(lead) == nil { group.addTask { await model.ensureSwarm(lead) } }
-        }
     }
 
-    /// The board list again (at most every 30 s), so `AppModel.agentRef` knows agents spawned since.
+    /// A new board identity or a completed turn can make cached ranking data obsolete.
+    static func invalidate() { loadedAt = .distantPast }
+
     static func refresh(_ model: AppModel) async { await load(model) }
 
-    /// What a composer's web view asks (`ChatWebHost.mentionProvider`).
-    static func provider(_ model: AppModel) -> (String?, String?) async -> Data {
-        { [model] session, query in
-            if let query { return await complete(session: session, query: query, model: model) }
-            return await labels(model: model)
-        }
+    /// What a page asks for its agent chips (`ChatWebHost.mentionProvider`, `/v1/agent-labels`).
+    static func provider(_ model: AppModel) -> () async -> Data {
+        { [model] in await labels(model: model) }
     }
 
     /// Every agent's name by its id, where they differ (a sent "@id" reads as "@name" in the
-    /// transcript), and every agent's mark by its id and by its conversation, so a chip for an agent
-    /// outside the page's own swarm draws the mark the chat list draws.
+    /// transcript), and every agent's mark by its id and by its conversation.
     static func labels(model: AppModel) async -> Data {
         await load(model)
         var labels: [String: String] = [:]
@@ -105,47 +105,72 @@ enum Mentions {
             var row = ["shape": look.shape, "face": look.face, "color": look.hex, "name": a.name, "label": a.label]
             if let s = a.session { row["conversation"] = s; looks[s] = row }
             looks[a.name] = row
-            // A conversation it left behind still names it in older messages (`[name](conversation://<id>)` the
-            // runner once wrote, or an agent's own link): the chip is this agent, and opens the conversation it
-            // has now, never the retired one (app-bugs#114).
+            // A conversation it left behind still names it in older messages: the chip resolves to
+            // this agent and opens its current conversation, never the retired one (app-bugs#114).
             for old in a.retired where looks[old] == nil { looks[old] = row }
         }
-        // A worker whose lead's swarm is still loading has no mark of its own yet (it would get its
-        // summary's round one): the page asks again shortly (the user 2026-12-01, a red disc for a blue hexagon).
-        let pending = agents.contains { a in
-            guard let s = a.session, a.parent != nil, !a.archived else { return false }
-            return model.member(for: s) == nil && !model.hasSavedLook(s)
-        }
-        return (try? JSONSerialization.data(withJSONObject: ["labels": labels, "looks": looks, "pending": pending])) ?? Data("{\"labels\":{}}".utf8)
+        return (try? JSONSerialization.data(withJSONObject: ["labels": labels, "looks": looks, "pending": false])) ?? Data("{\"labels\":{}}".utf8)
     }
 
-    /// The page's answer for the draft of conversation `session` (nil on Home) and the text after "@".
-    static func complete(session: String?, query: String, model: AppModel) async -> Data {
-        await load(model)
-        let me = session.flatMap { model.boardIDs[$0] }
-        let lead = me.flatMap { name in agents.first { $0.name == name } }.map { $0.parent ?? $0.name }
-        let pinnedSessions = Set(model.sessions.filter(\.isPinned).map(\.id) + model.pinnedWorkers.values.flatMap { $0.map(\.id) })
-        let term = query.trimmingCharacters(in: .whitespaces)
-        let candidates = agents.filter { $0.name != me && (!$0.archived || !term.isEmpty) }
-        let usage = RecentUse.all()
-        let now = Date().timeIntervalSince1970
-        let items = candidates.map { a in
-            let inGroup = lead != nil && (a.name == lead || a.parent == lead)
+    /// Snapshot the focused conversation once per query. A fresh peer may predate the board cache.
+    @MainActor
+    struct Ranking {
+        let me: String?
+        let peers: [String: PeerAgent]
+        let pinned: Set<String>
+        let model: AppModel
+        let now: Double
+        let usage: [String: [Double]]
+
+        init(session: String?, model: AppModel, now: Double, usage: [String: [Double]]) {
+            self.model = model
+            self.now = now
+            self.usage = usage
+            me = session.flatMap { id in model.boardIDs[id] ?? Mentions.cachedAgents.first { $0.session == id }?.name }
+            let rows = session.map { model.peers(for: $0) } ?? []
+            peers = Dictionary(rows.filter { !$0.isSubagent }.map { ($0.name, $0) }, uniquingKeysWith: { a, _ in a })
+            pinned = Set(model.sessions.filter(\.isPinned).map(\.id))
+        }
+
+        func item(name: String, session: String?, texts: [String], board: BoardAgent?) -> PaletteRank.Item {
+            let peer = peers[name]
+            let state = peer.map { model.agentState($0) } ?? board.flatMap { model.agentState($0) }
+                ?? session.flatMap { model.agentState($0) }
+            let isPinned = session.map(pinned.contains) ?? board?.isPinned ?? false
+            let brief = board?.briefTitle ?? peer?.brief ?? ""
+            let active = state?.isBusy == true || state == .asking
             return PaletteRank.Item(
-                texts: [a.label, a.name], extra: a.briefTitle.isEmpty ? [] : [a.briefTitle],
-                relation: PaletteRank.mentionRelation(inGroup: inGroup, pinned: a.session.map(pinnedSessions.contains) ?? false,
-                                                     archived: a.archived),
-                uses: PaletteRank.usePoints(usage[useKey(a.name, session: a.session)] ?? [], now: now))
+                texts: texts, extra: brief.isEmpty ? [] : [brief],
+                relation: me == name ? .target : PaletteRank.mentionRelation(isPeer: peer != nil, pinned: isPinned),
+                uses: PaletteRank.usePoints(usage[Mentions.useKey(name, session: session)] ?? [], now: now),
+                priority: AgentOrder.Priority(
+                    own: me != nil && (peer?.spawnedBy ?? board?.spawnedBy) == me,
+                    active: active && me != name,
+                    lastWork: me == name ? nil : max(peer?.lastWork ?? 0, board?.lastWork ?? 0), now: now))
         }
-        let rows: [[String: Any]] = PaletteRank.rank(items, query: term, limit: 30, table: PaletteRank.mentionPoints).map { i in
+    }
+
+    /// One row of the composer's `@` menu.
+    struct Row {
+        var name: String
+        var label: String
+        var detail: String
+        var session: String?
+        var look: Look
+    }
+
+    /// The composer's `@` menu for the draft of conversation `session` (nil on Home) and the text after "@".
+    static func rows(session: String?, query: String, model: AppModel) async -> [Row] {
+        await load(model)
+        let ranking = Ranking(session: session, model: model, now: Date().timeIntervalSince1970, usage: RecentUse.all())
+        let candidates = agents.filter { $0.name != ranking.me && (session == nil || $0.session != session) }
+        let items = candidates.map { a in
+            ranking.item(name: a.name, session: a.session, texts: [a.label, a.name], board: a)
+        }
+        return PaletteRank.rank(items, query: query, limit: 30, mentions: true).map { i in
             let a = candidates[i]
-            let look = look(a, model: model)
-            var row: [String: Any] = ["name": a.name, "label": a.label, "detail": a.briefTitle,
-                                      "shape": look.shape, "face": look.face, "color": look.hex]
-            if let s = a.session { row["session"] = s }
-            return row
+            return Row(name: a.name, label: a.label, detail: a.briefTitle, session: a.session, look: look(a, model: model))
         }
-        return (try? JSONSerialization.data(withJSONObject: ["items": rows])) ?? Data("{\"items\":[]}".utf8)
     }
 
     /// Picking an agent in the menu is a use of it, as opening it is.

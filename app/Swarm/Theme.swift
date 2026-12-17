@@ -91,6 +91,8 @@ enum Motion {
     /// The same two for UIKit (`PageTransition`).
     static let leaveTime: TimeInterval = 0.15
     static let arriveTime: TimeInterval = 0.2
+    /// `quick` for UIKit.
+    static let quickTime: TimeInterval = 0.15
     /// How long a placeholder (a spinner) waits before it shows: content that comes sooner never
     /// has one (`--t-wait`).
     static let wait: TimeInterval = 1

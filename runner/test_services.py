@@ -32,6 +32,33 @@ class SupervisorTest(unittest.TestCase):
             p.start()
         self.sup = services.Supervisor()
 
+    def test_link_calls_never_wait_for_a_slow_save(self):
+        # The link calls these on its event loop; an R2 save in tick() must not hold them (2026-12-15).
+        import threading
+        started, release = threading.Event(), threading.Event()
+
+        def slow(path):
+            started.set()
+            release.wait(10)
+            return False
+
+        with open(self.config, "w") as f:
+            json.dump({"services": [{"name": "beat", "command": "sleep 30", "state": "~/st"}]}, f)
+        self.sup.connected()
+        self.sup.up_since -= services.START_AFTER + 1
+        with mock.patch.object(services.state, "save_folder", slow):
+            t = threading.Thread(target=self.sup.tick)
+            t.start()
+            self.assertTrue(started.wait(5))
+            began = time.monotonic()
+            self.sup.disconnected()
+            self.sup.connected()
+            self.assertLess(time.monotonic() - began, 0.5)
+            self.assertTrue(self.sup.lock.acquire(timeout=0.5))
+            self.sup.lock.release()
+            release.set()
+            t.join(5)
+
     def tearDown(self):
         self.sup.halt()
         for p in reversed(self.patches):

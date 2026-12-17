@@ -12,21 +12,19 @@ import Foundation
 enum PaletteRank {
     /// What a row is to the place the command center was opened from.
     enum Relation {
-        /// A command on the agent at the left of the field (rename, pin, archive, stop, its board),
+        /// A command on the agent at the left of the field (rename, pin, archive, stop, details),
         /// or a page command while a web page or remote desktop is on screen.
         case action
         /// An agent pinned in the chat list.
         case pinned
-        /// An agent of the target's group: its lead, its siblings, its workers.
-        case group
+        /// An agent that interacted with the target agent.
+        case peer
         /// Any other command.
         case command
-        /// An agent of another group.
+        /// Any other agent.
         case other
         /// The target itself.
         case target
-        /// An archived agent.
-        case archived
     }
 
     /// The place table. Steps of 10; `usePoints` gives at most 15.
@@ -34,27 +32,24 @@ enum PaletteRank {
         switch relation {
         case .action: 40
         case .pinned: 30
-        case .group: 20
+        case .peer: 20
         case .command, .other: 10
         case .target: 0
-        case .archived: -20
         }
     }
 
-    /// The composer's `@` menu (the user, 2026-12-01): the agent's own group first, then the pinned
-    /// ones, then the rest. Same steps as `points`.
+    /// Fallback for @ menus after work priority: interacted peers first, then pinned
+    /// agents, then the rest. Same steps as `points`.
     static func mentionPoints(_ relation: Relation) -> Int {
         switch relation {
-        case .group: 40
+        case .peer: 40
         case .pinned: 30
-        case .archived: -20
         default: 10
         }
     }
 
-    static func mentionRelation(inGroup: Bool, pinned: Bool, archived: Bool) -> Relation {
-        if archived { return .archived }
-        if inGroup { return .group }
+    static func mentionRelation(isPeer: Bool, pinned: Bool) -> Relation {
+        if isPeer { return .peer }
         if pinned { return .pinned }
         return .other
     }
@@ -69,10 +64,10 @@ enum PaletteRank {
         }
     }
 
-    /// Commands that act on the target agent, or on its group.
+    /// Commands that act on the target agent or its peers.
     static let agentActions: Set<String> = [
-        "pin", "rename", "move", "archive", "avatar", "changeModel", "stop", "copyID", "details",
-        "coordinator", "goToMember", "nextMember", "previousMember", "overview", "board", "reel", "artifact",
+        "pin", "pinUnder", "rename", "avatar", "changeModel", "stop", "archive", "copyID",
+        "goToMember", "nextMember", "previousMember", "overview", "artifact",
     ]
     /// Commands about the pane's pages.
     static let pageActions: Set<String> = ["newTab", "desktop", "closeTab"]
@@ -81,10 +76,10 @@ enum PaletteRank {
     struct Place {
         /// The agent commands act on; nil on Home.
         var target: String?
-        /// Agents pinned in the chat list (chats and pinned workers).
+        /// Agents pinned in the chat list (top-level and nested).
         var pinned: Set<String> = []
-        /// The target's group: its lead and every member.
-        var group: Set<String> = []
+        /// Agents that interacted with the target.
+        var peers: Set<String> = []
         /// A web page or remote desktop is on screen in the pane.
         var pageOnScreen = false
     }
@@ -95,11 +90,10 @@ enum PaletteRank {
         return .command
     }
 
-    static func relation(agent id: String, archived: Bool, at place: Place) -> Relation {
-        if archived { return .archived }
+    static func relation(agent id: String, at place: Place) -> Relation {
         if id == place.target { return .target }
         if place.pinned.contains(id) { return .pinned }
-        if place.group.contains(id) { return .group }
+        if place.peers.contains(id) { return .peer }
         return .other
     }
 
@@ -120,26 +114,35 @@ enum PaletteRank {
         var extra: [String] = []
         var relation: Relation
         var uses = 0
+        var priority: AgentOrder.Priority = .init(now: 0)
     }
 
     /// The indices of the items to show, best first: those that match `query`, or all of them when
     /// it is empty.
     static func rank(_ items: [Item], query: String, limit: Int = 60,
-                     table: (Relation) -> Int = points) -> [Int] {
+                     mentions: Bool = false) -> [Int] {
         let term = query.trimmingCharacters(in: .whitespaces)
-        var scored: [(index: Int, total: Int, score: Int)] = []
+
+        var scored: [(index: Int, match: Int, total: Int, score: Int)] = []
         for (i, item) in items.enumerated() {
-            let place = table(item.relation) + item.uses
+            let place = (mentions ? mentionPoints(item.relation) : points(item.relation)) + item.uses
             if term.isEmpty {
-                scored.append((i, place, 0))
+                scored.append((i, 0, place, 0))
             } else if let score = Fuzzy.score(term, item.texts) {
                 let tight = [Fuzzy.tight(term, item.texts), Fuzzy.tight(term, item.extra)].compactMap { $0 }.max()
-                scored.append((i, matchPoints(tight) + place, score))
+                let literal = mentions && item.texts.contains { $0.caseInsensitiveCompare(term) == .orderedSame }
+                scored.append((i, literal ? 4 : tight?.rawValue ?? 0, matchPoints(tight) + place, score))
             } else if let tight = Fuzzy.tight(term, item.extra) {
-                scored.append((i, matchPoints(tight) + place, 0))
+                scored.append((i, tight.rawValue, matchPoints(tight) + place, 0))
             }
         }
         scored.sort { a, b in
+            // Only agent-only menus supply priority. Preserve the mixed command palette's scoring.
+            if mentions {
+                let (lhs, rhs) = (items[a.index].priority, items[b.index].priority)
+                if a.match != b.match { return a.match > b.match }
+                if lhs != rhs { return lhs < rhs }
+            }
             if a.total != b.total { return a.total > b.total }
             if a.score != b.score { return a.score > b.score }
             return a.index < b.index

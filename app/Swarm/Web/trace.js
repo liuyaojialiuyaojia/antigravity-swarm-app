@@ -146,6 +146,8 @@
   // busy Mac delivers a scroll event or a ResizeObserver entry up to 200 ms after what caused it.
   let giving = false;
   let easing = false;
+  let spacerHeight = () => 0;
+  let rootH = 0, contentH = 0; // the page's height, and the conversation's without the spacer
 
   // Scroll: sampled at most every 100 ms, and a jump nobody asked for --------------------------------
   let lastY = null, scrollQueued = false;
@@ -181,7 +183,6 @@
 
   function observe() {
     if (!window.ResizeObserver) return;
-    let rootH = 0;
     const ro = new ResizeObserver((entries) => {
       for (const entry of entries) {
         const el = entry.target, r = entry.contentRect;
@@ -190,14 +191,19 @@
           log("dock", { rect: rect(el), hidden: el.hidden || undefined });
         } else {
           const h = Math.round(r.height);
+          // What the conversation itself takes, without the spacer (read now, not from a flag that
+          // later work in the same frame may already have reset before this entry arrives).
+          const content = h - Math.round(spacerHeight());
           if (h !== rootH) {
             // The page getting shorter is one of the rules (DESIGN.md "The conversation never gets
             // shorter while a turn runs"); the spacer handing back room it was holding is the page
             // keeping that rule, and reads as `page_eased`.
-            const kind = h >= rootH ? "page_height" : giving ? "page_eased" : "page_shrink";
+            const spacerOnly = content >= contentH;
+            const kind = h >= rootH ? "page_height" : giving || spacerOnly ? "page_eased" : "page_shrink";
             log(kind, { from: rootH, to: h, el: describe(el) });
             rootH = h;
           }
+          contentH = content;
         }
       }
     });
@@ -289,7 +295,14 @@
     log,
     geom,
     /** The spacer under the transcript: handing room back, and easing away (app.js `setFloor`). */
-    spacer(isGiving, isEasing) { giving = Boolean(isGiving); easing = Boolean(isEasing); },
+    spacer(isGiving, isEasing, height) {
+      giving = Boolean(isGiving);
+      easing = Boolean(isEasing);
+      if (typeof height === "function" && height !== spacerHeight) {
+        spacerHeight = height;
+        contentH = rootH - Math.round(spacerHeight());
+      }
+    },
     /** The entries of the last `seconds`, oldest first, and the page as it is now, as JSON. */
     dump(seconds) {
       const from = Date.now() - seconds * 1000;

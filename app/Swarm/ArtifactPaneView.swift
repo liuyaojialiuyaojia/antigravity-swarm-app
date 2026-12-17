@@ -190,14 +190,11 @@ struct ArtifactPaneView: View {
                 nav.openWeb(url, in: scopeID)
             case .openArtifact(let sid, let targetPath, _):
                 nav.openArtifact(targetPath, in: sid?.isEmpty == false ? sid! : sessionID)
-            case .openSwarmPane(let target, let seq, let channel):
-                switch target {
-                case "reel": nav.openReel()
-                case "overview": nav.pane = .members
-                default: nav.openBoard(seq: seq, channel: channel)
+            case .openSwarmPane(let target, _, _, let focus):
+                if target == "overview" {
+                    let section = focus.flatMap(Nav.OverviewFocus.Section.init(rawValue:))
+                    nav.openOverview(for: sessionID, focus: section)
                 }
-            case .openReel(let frameId, _):
-                nav.openReel(frameID: frameId)
             case .copyText(let text):
                 UIPasteboard.general.string = text
             case .openFileLink(let path, let lineStart, let lineEnd, _):
@@ -368,6 +365,7 @@ struct PhoneArtifactPage: View {
     let sessionID: String
     let relPath: String
     let scopeID: String?
+    let windowTopInset: CGFloat
 
     @State private var reloadTrigger = 0
 
@@ -381,10 +379,13 @@ struct PhoneArtifactPage: View {
                 sessionID: sessionID,
                 relPath: relPath,
                 scopeID: scopeID ?? sessionID,
-                topPadding: PaneSafariBar.barHeight + 4,
+                topPadding: MembersView.topBarHeight + 6,
+                minTopClearance: windowTopInset + MembersView.topBarHeight + 6,
                 reloadTrigger: reloadTrigger
             )
-            .ignoresSafeArea(.container, edges: .bottom)
+            .ignoresSafeArea(.container, edges: [.top, .bottom])
+
+            TopEdgeBlur(depth: MembersView.topBarBlurDepth)
 
             HStack(spacing: 8) {
                 Button {

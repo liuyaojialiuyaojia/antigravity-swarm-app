@@ -93,6 +93,11 @@ button { font: inherit; color: inherit; border: 0; background: none; cursor: poi
 .node .nm { position: absolute; left: 0; translate: -50% 0; font-size: var(--font-node); line-height: 1.2; color: var(--ink2); white-space: nowrap; max-width: 110px; overflow: hidden; text-overflow: ellipsis; transition: opacity var(--t-standard); }
 .node.out { opacity: .18; }
 .node.out .nm { opacity: 0; }
+/* Only a few names show at any zoom, picked in channels.js `pickNames` (#272): the rest fade out in place. */
+.node.nm-hide .nm { opacity: 0; pointer-events: none; }
+/* A lit or hovered agent's name may sit over a neighbour's mark: draw that node above the rest. */
+.node.lit { z-index: 1; }
+.node:hover { z-index: 2; }
 .node.in .nm { color: var(--ink); font-weight: 500; text-shadow: 0 0 3px var(--card-bg), 0 0 3px var(--card-bg); }
 .node.lit .mk { scale: 1.18; }
 .node.lit .nm { color: var(--ink); font-weight: 600; }
@@ -117,6 +122,9 @@ button { font: inherit; color: inherit; border: 0; background: none; cursor: poi
 .post .hd .chn { margin-left: auto; color: var(--ink3); }
 .post .hd svg.arr { flex: none; color: var(--ink3); }
 .post .tt { margin-top: 4px; font-size: var(--font-title); font-weight: 600; }
+.post .post-cite { margin-top: 5px; padding: 4px 10px; border-radius: var(--r-row); background: var(--sel);
+  color: var(--ink); font-size: var(--font-body); line-height: 1.45; box-shadow: inset 2px 0 var(--accent);
+  -webkit-user-select: text; user-select: text; overflow-wrap: anywhere; }
 .post .bd { margin-top: 3px; font-size: var(--font-body); line-height: 1.5; -webkit-user-select: text; user-select: text; overflow-wrap: anywhere; }
 .bd p, .bd ul, .bd ol, .bd pre, .bd blockquote, .bd table { margin: 0 0 6px; }
 .bd > :last-child { margin-bottom: 0; }

@@ -41,11 +41,11 @@ struct ChatView: View {
     /// when the stack hands it a different `sharedHost`, so this must not depend on the first one.
     @State private var own = OwnHost()
 
-    @State private var showInfo = UserDefaults.standard.bool(forKey: "info")
+    // Paging depth belongs to this visit. A switch always lands at the tail.
     @State private var shown = 80
     @State private var selectedStep: Item?
+    @State private var reasoningTurn: ReasoningTurn?
     @State private var selectedBoard: BoardMessage?
-    @State private var reasoningFrom: ReasoningTurn?
     @State private var markdown: MarkdownSource?
     @State private var previewImages: PreviewRequest?
     @State private var showPhotos = false
@@ -56,7 +56,6 @@ struct ChatView: View {
     @State private var lastSessionID: String?
     @State private var lastHadDetail = false
     @State private var lastDetailSnapshotVersion = 0
-    @State private var lastFirstItemID: String?
     @State private var lastItems: [String: Item] = [:]
     @State private var lastSnapshot: SessionSnapshot?
     /// Tracks which session ID this view currently holds in `model.visibleSessionIDs`.
@@ -74,20 +73,15 @@ struct ChatView: View {
     private var detail: SessionDetail? { model.details[sessionID] }
     private var state: SessionState? { detail?.state }
     private var summary: SessionSummary? { model.summary(sessionID) }
-    private var swarm: SwarmDetail? { model.swarm(for: sessionID) }
-    private var member: Member? {
-        swarm?.members.first(where: { $0.conversation == sessionID })
-            ?? model.member(for: sessionID)?.member
-    }
-    /// The same name the chat list, the Overview and the worker capsule show: a worker's label, a
-    /// top-level conversation's title (`model.summary`, which carries the list's).
+    private var peers: [PeerAgent] { model.peers(for: sessionID) }
+    private var peer: PeerAgent? { model.peer(for: sessionID) }
+    /// The same name the chat list, the Overview and the peer capsule show.
     private var title: String {
-        if let m = member, m.name != "coordinator", !m.label.isEmpty { return m.label }
         if let t = summary?.title, !t.isEmpty { return plain(t) }
-        return member?.label ?? ""
+        return peer?.label ?? ""
     }
     private func resolvedModel(in models: [ModelInfo]) -> String? {
-        for raw in [detail?.state.model, summary?.model, member?.model] {
+        for raw in [detail?.state.model, summary?.model] {
             if let canonical = model.canonicalModelID(raw, in: models) {
                 return canonical
             }
@@ -105,18 +99,19 @@ struct ChatView: View {
         var readOnlyText: String
         var model: String?
         var models: [ModelInfo]
-        var members: [Member]
-        /// Each member's state from `AppModel.agentState`, by conversation.
-        var memberStates: [String: AgentState]
-        /// Each member's mark from `AppModel.looks(of:)`, by member name.
-        var memberLooks: [String: Look]
+        var chip: ModelChip?
+        var peers: [PeerAgent]
+        /// Each peer's state from `AppModel.agentState`, by peer id.
+        var peerStates: [String: AgentState]
+        /// Each peer's mark from `AppModel.looks(of:)`, by peer name.
+        var peerLooks: [String: Look]
         var artifacts: [ArtifactSummary]
         var progress: WorkProgress?
         var liveSummary: LiveSummary?
         var hasOlder: Bool
         var refreshing: Bool
         var connection: String
-        var look: Look
+        var look: Look?
         var lookState: AgentState?
         var nextWake: Double?
         var nextWakeTitle: String?
@@ -139,21 +134,23 @@ struct ChatView: View {
         h.combine(model.artifacts(for: sessionID))
         h.combine(model.progress(for: sessionID))
         h.combine(model.liveSummary(for: sessionID))
-        h.combine(swarm?.members)
-        h.combine(swarm?.members.map { model.agentState($0) })
-        h.combine(member?.model)
+        let currentPeers = peers
+        h.combine(currentPeers)
+        h.combine(currentPeers.map { model.agentState($0) })
         h.combine(title)
         h.combine(summary?.model)
         h.combine(model.meta?.models)
+        h.combine(model.pickerUsage)
+        h.combine(model.meta?.engines)
         h.combine(model.connected)
         h.combine(model.reconnecting)
         h.combine(model.connectionTrouble)
         h.combine(model.loadedOnce)
         h.combine(model.failed[sessionID])
         h.combine(model.lastError)
-        h.combine(look.shape)
-        h.combine(look.face)
-        h.combine(look.hex)
+        h.combine(look?.shape)
+        h.combine(look?.face)
+        h.combine(look?.hex)
         h.combine(headerState)
         return h.finalize()
     }
@@ -202,8 +199,9 @@ struct ChatView: View {
     private let headerRoom: Double = 6
 
     /// The same look the chat list draws for this conversation: a worker's comes from its swarm's
-    /// member looks (unique icons and colors), not from its own title.
-    private var look: Look { model.look(of: sessionID) }
+    /// member looks (unique icons and colors), not from its own title. Nil while `POST /v1/sessions`
+    /// is still in flight so the web view shows a neutral placeholder instead of a random Bloub.
+    private var look: Look? { AppModel.isPendingNew(sessionID) ? nil : model.look(of: sessionID) }
 
     /// What the live area's avatar shows, as in the chat list and the swarm's views.
     private var headerState: AgentState? { model.agentState(sessionID) }
@@ -221,7 +219,7 @@ struct ChatView: View {
             .padding(.top, -ChatHeader.lift)
             .frame(maxWidth: .infinity)
             // A chat list tap opens the chat inside the drawer's animation: without this the old and
-            // new names cross-fade for a few frames ("Team" over "Iris").
+            // new names cross-fade for a few frames ("ProjectA" over "Iris").
             .transaction(value: sessionID) { $0.animation = nil }
     }
 #endif
@@ -233,17 +231,12 @@ struct ChatView: View {
     private var chat: some View {
         ChatWebView(host: host)
             .background(Color.paper.ignoresSafeArea())
-            .sheet(isPresented: $showInfo) {
-                InfoView(sessionID: sessionID).environment(model).environment(nav).sheetSize()
-            }
             .sheet(item: $selectedStep) { item in
                 StepDetail(item: item, sessionID: sessionID).environment(model)
             }
-            .sheet(item: $reasoningFrom) { turn in
+            .sheet(item: $reasoningTurn) { turn in
                 NavigationStack { ReasoningView(fromID: turn.id, sessionID: sessionID) }
                     .environment(model)
-                    .presentationDetents([.medium, .large])
-                    .presentationDragIndicator(.visible)
             }
             .sheet(item: $selectedBoard) { message in
                 BoardMessageDetail(message: message)
@@ -277,9 +270,10 @@ struct ChatView: View {
             }
             .onAppear {
                 updateVisibleSession(to: sessionID)
-                shown = model.shownItems[sessionID] ?? 80
+                shown = 80
                 host.claimOwner(hostOwnerID)
                 bindHost()
+                Task { await model.refreshPickerUsage() }
                 host.setTheme(colorScheme == .dark ? "dark" : "light")
                 syncHost(forceFull: true)
                 nav.syncPaneHostVisibility()
@@ -294,13 +288,16 @@ struct ChatView: View {
                 host.setTheme(next == .dark ? "dark" : "light")
             }
             .onDisappear {
+                host.suspendVoiceInput()
                 host.releaseOwner(hostOwnerID, hide: inPane)
                 updateVisibleSession(to: nil)
                 if inPane { nav.keys.paneFocused = false }
             }
-            .onChange(of: sessionID) { _, newID in
+            .onChange(of: sessionID) { oldID, newID in
+                let promoted = AppModel.isPendingNew(oldID) && model.createdNew[oldID] == newID
+                if !promoted { host.suspendVoiceInput() }
                 updateVisibleSession(to: newID)
-                shown = model.shownItems[newID] ?? 80
+                shown = 80
                 host.claimOwner(hostOwnerID)
                 bindHost()
                 syncHost(forceFull: true)
@@ -314,12 +311,6 @@ struct ChatView: View {
                 }
             }
             .task(id: sessionID) {
-                updateVisibleSession(to: sessionID)
-                host.claimOwner(hostOwnerID)
-                bindHost()
-                // `onAppear` or the change of `sessionID` above already sent this chat whole; a
-                // second whole send here made the page draw every switch twice.
-                syncHost(forceFull: false)
                 // Opening a chat puts the cursor in the composer wherever typing needs no on-screen
                 // keyboard (Mac, iPad or iPhone with a keyboard attached); on touch alone the keyboard
                 // would cover the transcript, so it waits for a tap.
@@ -327,15 +318,18 @@ struct ChatView: View {
                     host.sendCommand("focus")
                 }
                 await model.load(sessionID)
+                guard !Task.isCancelled, trackedVisibleID == sessionID else { return }
                 syncHost(forceFull: false)
                 // Launch argument for screenshots: -step <item id> opens that step's detail.
                 if !inPane, !launchStepShown, let step = UserDefaults.standard.string(forKey: "step") {
                     launchStepShown = true
                     handleWebAction(.openStep(itemId: step))
                 }
-                if let sw = swarm {
-                    model.prefetchWorkers(for: sw.id, excluding: sessionID)
-                }
+                await model.loadPeers(sessionID)
+                // Fast switches cancel speculative work before it competes with the next chat.
+                try? await Task.sleep(for: .seconds(Motion.arriveTime))
+                guard !Task.isCancelled else { return }
+                await model.prefetchPeers(for: sessionID)
             }
     }
 
@@ -351,6 +345,7 @@ struct ChatView: View {
     private func bindHost() {
         host.apiProvider = { [model] in model.api }
         host.mentionProvider = Mentions.provider(model)
+        host.composer?.agentRows = { [model] session, query in await Mentions.rows(session: session, query: query, model: model) }
         host.onAction = { action in
             handleWebAction(action)
         }
@@ -374,32 +369,87 @@ struct ChatView: View {
         return ("loading", nil)
     }
 
-    /// "claude" when the conversation's model is one of Claude Code's, else "chat" (Antigravity).
-    private static func engine(of modelID: String?, claudeModels: [ModelInfo]) -> String {
-        guard let modelID, claudeModels.contains(where: { $0.id == modelID }) else { return "chat" }
-        return "claude"
+    /// "claude" / "codex" / "chat" (Antigravity) from the session source or model catalog.
+    private static func engine(of modelID: String?, source: String?, claudeModels: [ModelInfo], codexModels: [ModelInfo]) -> String {
+        if source == "codex" { return "codex" }
+        if source == "claude" { return "claude" }
+        if let modelID {
+            if codexModels.contains(where: { $0.id == modelID }) || modelID.lowercased().hasPrefix("gpt-") { return "codex" }
+            if claudeModels.contains(where: { $0.id == modelID }) { return "claude" }
+        }
+        return "chat"
     }
 
     private static func filteredTransientItems(_ transient: [Item], against committed: [Item]) -> [Item] {
         guard !transient.isEmpty else { return [] }
-        let liveTail = transient.filter { $0.local == nil && $0.live == true && ($0.kind == "agent" || $0.kind == "thought") }
-        let committedByKind: [String: [String]] = {
-            guard !liveTail.isEmpty else { return [:] }
-            var map: [String: [String]] = [:]
-            for item in committed where item.kind == "agent" || item.kind == "thought" {
-                let text = item.body.trimmingCharacters(in: .whitespacesAndNewlines)
-                if text.count >= 24 {
-                    map[item.kind, default: []].append(text)
+        // An unphased streaming chunk may be saved as either commentary or
+        // the final answer. Match both against the same assistant stream.
+        func streamKind(_ item: Item) -> String? {
+            switch item.kind {
+            case "agent", "commentary": return "agent"
+            case "thought": return "thought"
+            default: return nil
+            }
+        }
+        guard transient.contains(where: { $0.local == nil && $0.live == true && streamKind($0) != nil }) else { return transient }
+        let hasPendingUserTurn = transient.contains {
+            $0.kind == "user" || $0.kind == "inbox" || $0.kind == "wake"
+        }
+        let waveFloor: Double = committed
+            .filter { streamKind($0) == nil }
+            .map(\.ord)
+            .max() ?? -.infinity
+        let turnFloor: Double = committed
+            .filter { $0.kind == "user" || $0.kind == "inbox" || $0.kind == "wake" }
+            .map(\.ord)
+            .max() ?? -.infinity
+        var committedByKind: [String: [String]] = [:]
+        var waveByKind: [String: [String]] = [:]
+        var turnLastByKind: [String: (ord: Double, text: String)] = [:]
+        for item in committed {
+            guard let kind = streamKind(item) else { continue }
+            let text = item.body.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { continue }
+            if text.count >= 24 {
+                committedByKind[kind, default: []].append(text)
+            }
+            if !hasPendingUserTurn && item.ord > waveFloor {
+                waveByKind[kind, default: []].append(text)
+            }
+            if !hasPendingUserTurn && item.ord > turnFloor {
+                if let prev = turnLastByKind[kind] {
+                    if item.ord >= prev.ord {
+                        turnLastByKind[kind] = (item.ord, text)
+                    }
+                } else {
+                    turnLastByKind[kind] = (item.ord, text)
                 }
             }
-            return map
-        }()
+        }
         return transient.filter { item in
-            guard item.local == nil && item.live == true && (item.kind == "agent" || item.kind == "thought") else {
+            guard item.local == nil && item.live == true, let kind = streamKind(item) else {
                 return true
             }
             let text = item.body.trimmingCharacters(in: .whitespacesAndNewlines)
-            if text.count >= 24, let existing = committedByKind[item.kind],
+            if let waveTexts = waveByKind[kind] {
+                if text.isEmpty {
+                    return false
+                }
+                if waveTexts.contains(where: { existing in
+                    existing == text
+                        || (text.count >= 8 && existing.hasSuffix(text))
+                        || (text.count >= 12 && (existing.hasPrefix(text) || existing.contains(text)))
+                        || (existing.count >= 40 && (text.hasPrefix(existing) || text.hasSuffix(existing) || text.contains(existing)))
+                }) {
+                    return false
+                }
+            } else if let last = turnLastByKind[kind]?.text {
+                if (text.count >= 8 && last.count > text.count && last.hasSuffix(text))
+                    || (text.count >= 16 && (last == text || last.hasPrefix(text) || last.contains(text))) {
+                    return false
+                }
+            }
+            if text.count >= 24, let existing = committedByKind[kind],
                existing.contains(where: { $0.hasPrefix(text) || ($0.count >= 80 && text.hasPrefix($0)) }) {
                 return false
             }
@@ -408,6 +458,8 @@ struct ChatView: View {
     }
 
     private func syncHost(forceFull: Bool) {
+        // Watch may fire before onChange binds the new session and resets its paging depth.
+        guard trackedVisibleID == sessionID else { return }
         Perf.time("ChatView.syncHost") { runSyncHost(forceFull: forceFull) }
     }
 
@@ -429,11 +481,13 @@ struct ChatView: View {
         let readOnlyText = detail?.state.offline == true ? "Machine offline"
             : detail?.state.subagent == true ? "Subagent of \(detail?.state.swarm.flatMap { model.summary($0)?.title } ?? "another agent")"
             : "Read only: from the Antigravity app"
-        let models = (detail?.state.models?.isEmpty == false ? detail?.state.models : nil) ?? model.meta?.models ?? []
+        let source = detail?.state.source ?? model.summary(sessionID)?.source
+        let models = (detail?.state.models?.isEmpty == false ? detail?.state.models : nil)
+            ?? model.meta?.fallbackModels(for: source) ?? []
         let currentModel = resolvedModel(in: models)
-        let members = swarm?.members ?? []
-        let memberStates = Dictionary(members.map { ($0.id, model.agentState($0)) }, uniquingKeysWith: { a, _ in a })
-        let memberLooks = swarm.map { model.looks(of: $0) } ?? [:]
+        let currentPeers = peers
+        let peerStates = Dictionary(currentPeers.map { ($0.id, model.agentState($0)) }, uniquingKeysWith: { a, _ in a })
+        let peerLooks = model.looks(of: currentPeers, parentID: sessionID)
         let artifacts = model.artifacts(for: sessionID)
 
         let snapshot = SessionSnapshot(
@@ -446,9 +500,14 @@ struct ChatView: View {
             readOnlyText: readOnlyText,
             model: currentModel,
             models: models,
-            members: members,
-            memberStates: memberStates,
-            memberLooks: memberLooks,
+            chip: readOnly ? nil : model.chip(model.chatSelection(sessionID).map { sel in
+                var s = sel
+                if let currentModel { s.model = currentModel }
+                return s
+            }, models: models),
+            peers: currentPeers,
+            peerStates: peerStates,
+            peerLooks: peerLooks,
             artifacts: artifacts,
             progress: model.progress(for: sessionID),
             liveSummary: model.liveSummary(for: sessionID),
@@ -463,25 +522,24 @@ struct ChatView: View {
         )
 
         let hasDetail = detail != nil
-        let firstID = visibleCommitted.first?.id
         let snapVersion = model.detailSnapshotVersion[sessionID] ?? 0
         let refreshedSnapshot = lastSessionID == sessionID && lastHadDetail && hasDetail
             && snapVersion != lastDetailSnapshotVersion
-        let prependedOlder = lastSessionID == sessionID && lastHadDetail && hasDetail
-            && lastFirstItemID != nil && firstID != nil && firstID != lastFirstItemID
-            // Only committed items added above the old first one; transient local/live sends never
-            // shift the committed window and never trigger a full setSession resync.
-            && visibleCommitted.contains { $0.id == lastFirstItemID }
+        // The web patch path anchors prepends above the reader, even during momentum.
         let needsFull = forceFull
             || !host.isReady
             || lastSessionID != sessionID
-            || prependedOlder
             || refreshedSnapshot
             || (!lastHadDetail && hasDetail)
 
         if needsFull {
-            let isWorker = (summary?.isWorker ?? false) || member != nil
-            let placeholder = isWorker && !title.isEmpty ? "Message \(title)" : "Reply"
+            let placeholder = inPane && !title.isEmpty ? "Message \(title)" : "Reply"
+            let promotedFrom: String? = {
+                if let prev = lastSessionID, AppModel.isPendingNew(prev), model.createdNew[prev] == sessionID {
+                    return prev
+                }
+                return model.createdNew.first(where: { $0.value == sessionID && AppModel.isPendingNew($0.key) })?.key
+            }()
             host.setSession(
                 sessionId: sessionID,
                 title: title,
@@ -493,14 +551,20 @@ struct ChatView: View {
                 error: errorText,
                 readOnly: readOnly,
                 readOnlyText: readOnlyText,
-                isWorker: isWorker,
+                isWorker: false,
                 model: currentModel,
                 models: models,
-                engine: Self.engine(of: currentModel, claudeModels: model.meta?.claudeEngines?.flatMap(\.models) ?? []),
+                engine: Self.engine(
+                    of: currentModel,
+                    source: detail?.state.source ?? summary?.source,
+                    claudeModels: model.meta?.resolvedClaudeEngines.flatMap(\.models) ?? [],
+                    codexModels: model.meta?.resolvedCodexEngines.flatMap(\.models) ?? []
+                ),
+                chip: snapshot.chip,
                 items: visible,
-                members: members,
-                memberStates: memberStates,
-                memberLooks: memberLooks,
+                peers: currentPeers,
+                peerStates: peerStates,
+                peerLookFor: { peerLooks[$0.name] ?? model.look(of: $0.id) },
                 artifacts: artifacts,
                 progress: snapshot.progress,
                 liveSummary: snapshot.liveSummary,
@@ -508,15 +572,15 @@ struct ChatView: View {
                 refreshing: snapshot.refreshing,
                 connection: snapshot.connection,
                 draft: model.drafts[sessionID] ?? "",
-                look: ChatWebHost.serializeLook(snapshot.look, state: snapshot.lookState),
+                look: snapshot.look.map { ChatWebHost.serializeLook($0, state: snapshot.lookState) } ?? ChatWebHost.pendingLook,
                 nextWake: snapshot.nextWake,
                 nextWakeTitle: snapshot.nextWakeTitle,
-                backgroundTasks: snapshot.backgroundTasks
+                backgroundTasks: snapshot.backgroundTasks,
+                promotedFrom: promotedFrom
             )
             lastSessionID = sessionID
             lastHadDetail = hasDetail
             lastDetailSnapshotVersion = snapVersion
-            lastFirstItemID = firstID
             lastItems = Dictionary(visible.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
             lastSnapshot = snapshot
             return
@@ -541,9 +605,11 @@ struct ChatView: View {
             if prev.models != snapshot.models {
                 fields["models"] = snapshot.models.map { ["id": $0.id, "name": $0.label] }
             }
-            if prev.members != snapshot.members || prev.memberStates != snapshot.memberStates || prev.memberLooks != snapshot.memberLooks {
-                let states = snapshot.memberStates
-                fields["members"] = ChatWebHost.serializeMembers(snapshot.members, looks: snapshot.memberLooks) { states[$0.id] ?? .idle }
+            if prev.chip != snapshot.chip { fields["chip"] = snapshot.chip?.json ?? NSNull() }
+            if prev.peers != snapshot.peers || prev.peerStates != snapshot.peerStates || prev.peerLooks != snapshot.peerLooks {
+                let states = snapshot.peerStates
+                let looks = snapshot.peerLooks
+                fields["members"] = ChatWebHost.serializePeers(snapshot.peers, lookFor: { looks[$0.name] ?? model.look(of: $0.id) }) { states[$0.id] ?? .idle }
             }
             if prev.artifacts != snapshot.artifacts {
                 fields["artifacts"] = ChatWebHost.serializeArtifacts(snapshot.artifacts)
@@ -554,7 +620,7 @@ struct ChatView: View {
             if prev.refreshing != snapshot.refreshing { fields["refreshing"] = snapshot.refreshing }
             if prev.connection != snapshot.connection { fields["connection"] = snapshot.connection }
             if prev.look != snapshot.look || prev.lookState != snapshot.lookState {
-                fields["look"] = ChatWebHost.serializeLook(snapshot.look, state: snapshot.lookState)
+                fields["look"] = snapshot.look.map { ChatWebHost.serializeLook($0, state: snapshot.lookState) } ?? ChatWebHost.pendingLook
             }
             if prev.nextWake != snapshot.nextWake {
                 fields["nextWake"] = snapshot.nextWake ?? NSNull()
@@ -575,7 +641,6 @@ struct ChatView: View {
             host.enqueuePatch(sessionId: sessionID, fields: fields, upsert: upsert, remove: remove)
             lastItems = currentByID
             lastSnapshot = snapshot
-            lastFirstItemID = firstID
         }
     }
 
@@ -610,7 +675,6 @@ struct ChatView: View {
 
         case .loadOlder:
             shown += 80
-            model.shownItems[sessionID] = shown
             if let d = detail, d.hasOlder, d.items.count < shown {
                 Task { await model.loadOlder(sessionID) }
             }
@@ -644,7 +708,7 @@ struct ChatView: View {
             UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
             withAnimation(Motion.quick) { nav.step = StepRef(turnFrom: fromId, sessionID: sessionID) }
 #else
-            reasoningFrom = ReasoningTurn(id: fromId)
+            reasoningTurn = ReasoningTurn(id: fromId)
 #endif
 
         case .openBoardMessage(let message):
@@ -656,8 +720,12 @@ struct ChatView: View {
 #endif
 
         case .openMember(let sid):
-            guard !sid.isEmpty, sid != sessionID else { return }
-            nav.openMember(sid)
+            guard !sid.isEmpty else { return }
+            if inPane {
+                nav.open(sid)
+            } else if sid != sessionID {
+                nav.openBeside(sid)
+            }
 
         case .pickPhotos:
             showPhotos = true
@@ -691,30 +759,11 @@ struct ChatView: View {
             let targetSession = (sid?.isEmpty == false ? sid! : sessionID)
             nav.openArtifact(relPath, in: targetSession)
 
-        case .openSwarmPane(let target, let seq, let channel):
-            switch target {
-            case "reel":
-                nav.openReel()
-            case "overview":
-                if nav.split {
-                    nav.pane = .members
-                    nav.showPane = true
-                } else {
-                    dismissKeyboard()
-                    nav.pane = .members
-                    withAnimation(Nav.slide) { nav.drawer = .swarm }
-                }
-            default:
-                nav.openBoard(seq: seq, channel: channel)
+        case .openSwarmPane(let target, _, _, let focus):
+            if target == "overview" {
+                let section = focus.flatMap(Nav.OverviewFocus.Section.init(rawValue:))
+                nav.openOverview(for: sessionID, focus: section)
             }
-
-        case .openReel(let frameId, let seq):
-            let resolvedID: String? = {
-                if let frameId, !frameId.isEmpty { return frameId }
-                if let seq, let hit = swarm?.frames?.first(where: { $0.seq == seq }) { return hit.id }
-                return nil
-            }()
-            nav.openReel(frameID: resolvedID)
 
         case .openFileLink(let path, let lineStart, let lineEnd, _):
             if let range = path.range(of: "/brain/") {
@@ -730,6 +779,9 @@ struct ChatView: View {
         case .openAgentMenu(let sid, let rect):
             let target = (sid?.isEmpty == false ? sid! : sessionID)
             AgentMenu.present(id: target, in: host.webView, rect: rect, model: model, nav: nav)
+
+        case .openModelPicker(let rect):
+            ModelPickerPresenter.present(from: host.webView, rect: rect, model: model, target: .chat(sessionID))
 
         case .fileState, .loadFileChunk, .openArchiveMember:
             break
@@ -776,8 +828,11 @@ struct ChatView: View {
                 Button { toggleMembers() } label: {
                     RoundIcon(glyph: .pane)
                         .overlay(alignment: .topTrailing) {
-                            if let swarm, model.hasAskingWorker(in: swarm.id) || swarm.members.contains(where: { model.agentState($0).isBusy }) {
-                                Circle().fill(model.hasAskingWorker(in: swarm.id) ? Color.orange : .green)
+                            let currentPeers = peers
+                            let anyAsking = currentPeers.contains(where: { model.agentState($0) == .asking })
+                            let anyBusy = currentPeers.contains(where: { model.agentState($0).isBusy })
+                            if anyAsking || anyBusy {
+                                Circle().fill(anyAsking ? Color.orange : .green)
                                     .frame(width: 8, height: 8)
                                     .offset(x: 4, y: -4)
                             }
@@ -798,11 +853,11 @@ struct ChatView: View {
     private func handle(_ command: ChatCommand) {
         switch command {
         case .members: toggleMembers()
-        case .details: showInfo.toggle()
         case .focus: host.sendCommand("focus")
         case .attach: showFiles = true
         case .queue: host.sendCommand("submitQueue")
         case .stop: host.sendCommand("stop")  // through the page, which shows it at once
+        case .voice: host.sendCommand("toggleVoice")
         }
     }
 }

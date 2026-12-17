@@ -84,6 +84,52 @@ export interface ArtifactSummary {
   approved: boolean;
   approvedAt: number | null;
   url: string;
+  path?: string;
+}
+
+const EXCLUDED_SEGMENTS = new Set([".git", "node_modules", "scratch", ".system_generated"]);
+const TRANSCRIPT_PATH_RE = /(?:\[[^\]]*\]\(file:\/\/([^)\s]+)\)|~\/artifacts\/([A-Za-z0-9._/-]+)|\/(?:home|Users)\/[^/\s"'`<>)]+\/artifacts\/([A-Za-z0-9._/-]+))/g;
+
+/** Extracts candidate `artifacts/<scope>/<rel>` keys mentioned in mirrored transcript items. */
+export function extractArtifactKeysFromItems(items: Row[]): { scope: string; rel: string; rawPath: string }[] {
+  const out: { scope: string; rel: string; rawPath: string }[] = [];
+  const seen = new Set<string>();
+  const addArtifactPath = (raw: string) => {
+    const cleaned = raw.trim().replace(/^file:\/\//i, "").split("#")[0].split("?")[0];
+    const m = /(?:^~\/|^\/(?:home|Users)\/[^/]+\/)artifacts\/([A-Za-z0-9._-]+)\/(.+)$/.exec(cleaned);
+    if (!m) return;
+    const scope = m[1];
+    const rel = m[2].replace(/^\/+/, "").replace(/\/+$/, "");
+    if (!validScope(scope) || !rel || rel.endsWith(".metadata.json")) return;
+    const segs = rel.split("/");
+    if (segs.some((s) => !s || s === "." || s === ".." || s.startsWith(".") || EXCLUDED_SEGMENTS.has(s))) return;
+    if (!ALLOWED_EXT[extOf(rel)]) return;
+    const key = `${scope}/${rel}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push({ scope, rel, rawPath: `~/artifacts/${scope}/${rel}` });
+  };
+  for (const it of items) {
+    if (!it || typeof it !== "object") continue;
+    if (it.kind === "tool") {
+      const tool = it.tool ?? {};
+      const tname = String(tool.name ?? "");
+      if (tname === "write_file" || tname === "edit_file" || tname === "Write" || tname === "Edit") {
+        const candidates = [tool.path, tool.summary, tool.detail, tool.artifact?.relPath];
+        for (const c of candidates) {
+          if (typeof c === "string") {
+            addArtifactPath(c);
+            for (const m of c.matchAll(TRANSCRIPT_PATH_RE)) addArtifactPath(m[1] ? m[1] : m[2] ? `~/artifacts/${m[2]}` : `~/artifacts/${m[3]}`);
+          }
+        }
+      }
+    } else if (it.kind === "agent" && typeof it.text === "string") {
+      for (const m of it.text.matchAll(TRANSCRIPT_PATH_RE)) {
+        addArtifactPath(m[1] ? m[1] : m[2] ? `~/artifacts/${m[2]}` : `~/artifacts/${m[3]}`);
+      }
+    }
+  }
+  return out;
 }
 
 interface ParsedMeta {
@@ -286,9 +332,9 @@ export class Artifacts {
     };
   }
 
-  async listArtifacts(session: string, keys: string[]): Promise<ArtifactSummary[]> {
+  async listArtifacts(session: string, keys: string[], mirrorItems?: Row[]): Promise<ArtifactSummary[]> {
     if (!this.bucket) return [];
-    const seen = new Map<string, { fullKey: string; meta: { size: number; mtime: number; sha256: string } }>();
+    const seen = new Map<string, { fullKey: string; meta: { size: number; mtime: number; sha256: string }; path?: string }>();
     const metaKeys = new Set<string>();
 
     for (const root of ["artifacts", "durable"]) {
@@ -306,15 +352,30 @@ export class Artifacts {
               continue;
             }
             const segs = rel.split("/");
-            if (segs.some((s) => !s || s === "." || s === ".." || s.startsWith("."))) continue;
+            if (segs.some((s) => !s || s === "." || s === ".." || s.startsWith(".") || EXCLUDED_SEGMENTS.has(s))) continue;
             const ext = extOf(rel);
             if (!ALLOWED_EXT[ext]) continue;
             const meta = this.objectMeta(o);
             if (meta.size > PREVIEW_MAX_BYTES) continue;
-            if (!seen.has(rel)) seen.set(rel, { fullKey: o.key, meta });
+            if (!seen.has(rel)) seen.set(rel, { fullKey: o.key, meta, path: `~/artifacts/${scope}/${rel}` });
           }
           cursor = page.truncated ? page.cursor : undefined;
         } while (cursor);
+      }
+    }
+
+    // Also resolve any `~/artifacts/<other_scope>/<rel>` files referenced in mirrored transcript items (e.g. ~/artifacts/shared/...).
+    if (mirrorItems?.length) {
+      for (const ref of extractArtifactKeysFromItems(mirrorItems)) {
+        const displayRel = keys.includes(ref.scope) ? ref.rel : `${ref.scope}/${ref.rel}`;
+        if (seen.has(displayRel) || seen.has(ref.rel)) continue;
+        const fullKey = `artifacts/${ref.scope}/${ref.rel}`;
+        const head = typeof this.bucket.head === "function" ? await this.bucket.head(fullKey) : await this.bucket.get(fullKey);
+        if (!head) continue;
+        if ("body" in head) await (head.body as any)?.cancel?.();
+        const meta = this.objectMeta(head);
+        if (meta.size > PREVIEW_MAX_BYTES) continue;
+        seen.set(displayRel, { fullKey, meta, path: ref.rawPath });
       }
     }
 
@@ -323,14 +384,16 @@ export class Artifacts {
       const fileMeta = metaKeys.has(`${entry.fullKey}.metadata.json`)
         ? await this.readCompanionMeta(entry.fullKey)
         : {};
-      out.push(this.buildSummary(session, rel, entry.meta, fileMeta));
+      const summary = this.buildSummary(session, rel, entry.meta, fileMeta);
+      if (entry.path) summary.path = entry.path;
+      out.push(summary);
     }
     out.sort((a, b) => (b.mtime - a.mtime) || a.relPath.localeCompare(b.relPath));
-    return out.slice(0, ARTIFACTS_MAX_FILES);
+    return out.slice(0, 50);
   }
 
-  async listResponse(session: string, keys: string[], boot: string, seq: number): Promise<Response> {
-    const artifacts = await this.listArtifacts(session, keys);
+  async listResponse(session: string, keys: string[], boot: string, seq: number, mirrorItems?: Row[]): Promise<Response> {
+    const artifacts = await this.listArtifacts(session, keys, mirrorItems);
     return Response.json({ boot, seq, session, artifacts });
   }
 

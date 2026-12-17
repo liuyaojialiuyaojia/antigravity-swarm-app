@@ -7,7 +7,7 @@
 // - Per-machine archives: /state/<machine>/ (LIST) and /state/<machine>/(conv|files)/<key>, plus
 //   /state/<machine>/org, the chat list's organization (blobs with monotonic X-State-Version).
 
-export interface StateEnv { STATE?: R2Bucket }
+export interface StateEnv { STATE: R2Bucket }
 
 export const ARTIFACT_MAX_BYTES = 50 * 1024 * 1024;
 const TRASH_RETENTION_SECONDS = 30 * 86400;
@@ -34,7 +34,7 @@ async function sha256Hex(buf: ArrayBuffer): Promise<string> {
   return [...new Uint8Array(hash)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-async function artifactsRoute(request: Request, env: { STATE: R2Bucket }, path: string): Promise<Response> {
+async function artifactsRoute(request: Request, env: StateEnv, path: string): Promise<Response> {
   const list = ARTIFACTS_LIST.exec(path);
   if (list) {
     if (request.method !== "GET") return new Response("method not allowed\n", { status: 405 });
@@ -161,11 +161,9 @@ async function artifactsRoute(request: Request, env: { STATE: R2Bucket }, path: 
 }
 
 export async function state(request: Request, env: StateEnv, path: string): Promise<Response> {
-  if (!env.STATE) return new Response("R2 STATE bucket not configured\n", { status: 503 });
-  const r2Env = { STATE: env.STATE };
   if (path === "/state/artifacts" || path.startsWith("/state/artifacts/")
       || path === "/state/durable" || path.startsWith("/state/durable/")) {
-    return artifactsRoute(request, r2Env, path);
+    return artifactsRoute(request, env, path);
   }
   const list = MACHINE_LIST.exec(path);
   if (list && request.method === "GET") {

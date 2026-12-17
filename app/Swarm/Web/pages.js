@@ -1,4 +1,4 @@
-// The Wiki and Environment pages (Environment's sections: Plugins, Repositories, Settings). The app hosts this page under its native header and talks to it
+// The Wiki and Runtime pages (Runtime's sections: Usage, Plugins, Processes, Settings). The app hosts this page under its native header and talks to it
 // through `window.Page` (init, setTheme, setTab, command, reply) and the `page` message handler:
 // {op: "api"} proxies one the runner request, {op: "detail"} tells the header a detail was pushed
 // (narrow windows), {op: "copy"} copies text.
@@ -55,14 +55,18 @@
     pushed: false,
     launch: {},
     // wiki
-    tl: null, born: {}, tlTimer: 0, files: null, instr: {}, drafts: {}, memError: null,
+    tl: null, born: {}, tlTimer: 0, files: null, rules: [], instr: {}, drafts: {}, memError: null,
     status: null, statusError: null, statusTimer: 0, dreamTriggering: false,
     range: null, pick: null, open: new Set(), query: "", searching: false,
-    newFile: null,
+    newFile: null, newRule: null,
     // plugins
-    plugins: null, plugError: null, plugin: null, details: {}, calls: {}, callTool: null, openCall: null, checking: new Set(),
+    plugins: null, plugError: null, plugin: null, details: {}, checking: new Set(),
     // environment (the Repositories and Settings sections; Plugins is the above)
-    tab: "plugins", env: null, envStatus: null, envError: null, repo: null, adding: null, field: null, secretsEdit: false,
+    tab: "usage", env: null, envStatus: null, envError: null, repo: null, adding: null, field: null, secretsEdit: false,
+    // usage: the accounts' limits (`/v1/usage`) and each agent's share over `usageDays` (`/v1/usage/agents`)
+    usage: null, usageError: null, usageDays: 7, agentUse: {}, agentsAll: false, agentUseError: null, reposEdit: false,
+    // processes: each machine's memory, CPU and disk, and its processes by kind (`/v1/processes`)
+    procs: null, procsError: null, procMachine: null, procOpen: new Set(),
   };
 
   // ---- Bridge -----------------------------------------------------------------------------------
@@ -129,13 +133,13 @@
   const rangeName = ([a, b]) => (a === b ? dayName(a) : `${dayName(a)} – ${dayName(b)}`);
 
   // ---- Wiki model -------------------------------------------------------------------------------
-  // The three instruction files, under Changes in the tree; each is the runner's /v1/instructions target.
-  const INSTR = [
-    { key: "agentix", name: "Instructions for Agentix", file: "~/AGENTS.md", sub: "Loaded into every Claude and Gemini conversation" },
-    { key: "gemini", name: "Instructions for Gemini", file: "~/.gemini/AGENTS.md", sub: "Loaded into every Gemini conversation" },
-    { key: "claude", name: "Instructions for Claude", file: "~/.claude/CLAUDE.md", sub: "Loaded into every Claude conversation" },
+  // Ground-truth rules loaded by Claude Code, Codex and Antigravity (fallback to legacy slots for older runners).
+  const FALLBACK_RULES = [
+    { key: "agentix", title: "AGENTS.md", path: "~/AGENTS.md", engines: ["claude", "codex", "gemini"], mounts: ["~/AGENTS.md"], max: 24000, editable: true, deletable: false },
+    { key: "gemini", title: ".gemini/AGENTS.md", path: "~/.gemini/AGENTS.md", engines: ["gemini"], mounts: ["~/.gemini/AGENTS.md"], max: 24000, editable: true, deletable: false },
+    { key: "claude", title: "CLAUDE.md", path: "~/.claude/CLAUDE.md", engines: ["claude"], mounts: ["~/.claude/CLAUDE.md"], max: null, editable: true, deletable: false },
   ];
-  const instrOf = (k) => INSTR.find((x) => x.key === k);
+  const ruleOf = (k) => S.rules.find((x) => x.key === k) || null;
   const CHANGES = "changes"; // the tree's first row: what changed in the picked days
   const SIDECAR = "sidecar"; // the tree's second row: live sidecar runner and weekly dream status
   const counted = (p) => p.endsWith(".md") && p !== "SPEC.md" && p !== "README.md";
@@ -216,38 +220,13 @@
     }
   }
 
-  async function loadInstructions() {
-    try {
-      const g = await get("/v1/instructions");
-      setInstructions(g);
-      S.memError = null;
-      if (!S.pick || !instrOf(S.pick)) S.pick = INSTR[0].key;
-    } catch (e) { S.memError = e.message; }
-    render();
-  }
-  function renderInstructionsList() {
-    if (!Object.keys(S.instr).length) return S.memError ? empty("Instructions Unavailable", S.memError) : loading();
-    const sel = (v) => (S.pick === v && !S.narrow ? " on" : "");
-    const rows = INSTR.map((x) => {
-      const it = S.instr[x.key] || {};
-      const text = it.draft ?? it.text ?? "";
-      return `<div class="frow${sel(x.key)}" data-act="pick" data-v="${esc(x.key)}"><span class="tw"></span>${instrIcon(x.key)}<span class="n">${esc(x.name)}</span>${it.error ? "" : tokens(utf8(text))}${chevRow()}</div>`;
-    }).join("");
-    return `<div class="list-inner tree-card"><div class="tree grp">${rows}</div></div>`;
-  }
-  function renderInstructionsDetail() {
-    if (!Object.keys(S.instr).length) return S.narrow ? "" : S.memError ? "" : loading();
-    return instrHtml(instrOf(S.pick) ? S.pick : INSTR[0].key);
-  }
-
   async function loadMemory() {
     try {
       const [f, t, g, st] = await Promise.all([
         get("/v1/memory/files"),
-        // Without the timeline (an older runner) the files still show, with today alone in the strip.
         get("/v1/memory/timeline?days=60").catch(() => ({ days: [{ day: todayKey(), size: 0, commits: 0, added: 0, changed: 0 }], items: [], born: {}, pending: 0 })),
         get("/v1/instructions").catch((e) => ({ error: e.message })),
-        get("/v1/memory/status").catch((e) => ({ __err: e.status === 404 ? "Runner update required" : e.message })),
+        get("/v1/memory/status").catch((e) => ({ __err: e.message })),
       ]);
       S.files = (f.files || []).filter((x) => counted(x.path)).sort((a, b) => a.path.localeCompare(b.path));
       setInstructions(g);
@@ -276,8 +255,7 @@
   }
   async function reloadTimeline() {
     try { setTimeline(await get("/v1/memory/timeline?days=60")); } catch (_) { /* keep the old one */ }
-    const activeId = document.activeElement && document.activeElement.id;
-    if (activeId === "mdtext" || activeId === "instrtext") renderList();
+    if (editor && editor.view.hasFocus) { renderList(); editor.refresh(); }
     else render();
   }
   const inRange = (k) => !!S.range && k >= S.range[0] && k <= S.range[1];
@@ -364,31 +342,73 @@
     render();
   }
 
-  // Instructions: all three come with GET /v1/instructions (`items`). A runner from before the three
-  // targets answers with Gemini's file alone and would write any target there, so the other two stay
-  // unavailable (no editor) until it is updated.
+  // Rules & global instructions: ground-truth deduplicated list from GET /v1/instructions (`list`),
+  // falling back smoothly to legacy 3-target `items` when talking to an older runner.
   const MAX = 24000;
-  function setInstructions(g) {
-    const items = g && g.items ? g.items : g && !g.error ? { gemini: { target: "gemini", ...g } } : {};
-    for (const x of INSTR) {
-      const it = items[x.key], cur = S.instr[x.key];
-      if (cur && cur.draft != null) continue; // never drop what is being typed
-      S.instr[x.key] = it
-        ? { text: it.text || "", max: it.max || MAX, draft: null, state: "", error: null }
-        : { text: "", max: MAX, draft: null, state: "", error: (g && g.error) || "This runner cannot open this file yet." };
+  function normalizeRule(raw, fb) {
+    const key = raw.key || raw.target || (fb && fb.key) || "";
+    const engines = Array.isArray(raw.engines) ? raw.engines : (fb ? fb.engines : []);
+    const max = raw.max === null ? null : (typeof raw.max === "number" ? raw.max : (fb ? fb.max : (engines.includes("gemini") ? MAX : null)));
+    return {
+      key,
+      title: raw.title || (fb && fb.title) || key,
+      path: raw.path || (fb && fb.path) || key,
+      engines,
+      mounts: Array.isArray(raw.mounts) ? raw.mounts : [raw.path || (fb && fb.path) || key],
+      max,
+      editable: raw.editable !== false,
+      deletable: !!raw.deletable,
+      trigger: raw.trigger || "",
+    };
+  }
+  function applyRuleList(list) {
+    const nextRules = [];
+    for (const raw of list) {
+      const fb = FALLBACK_RULES.find((x) => x.key === (raw.key || raw.target));
+      const meta = normalizeRule(raw, fb);
+      nextRules.push(meta);
+      const cur = S.instr[meta.key];
+      if (cur && cur.draft != null) {
+        S.instr[meta.key] = { ...cur, max: meta.max, editable: meta.editable, deletable: meta.deletable };
+        continue;
+      }
+      S.instr[meta.key] = { text: raw.text || "", max: meta.max, editable: meta.editable, deletable: meta.deletable, draft: null, state: "", error: null };
     }
+    S.rules = nextRules;
+  }
+  function setInstructions(g) {
+    if (g && Array.isArray(g.list) && g.list.length) {
+      applyRuleList(g.list);
+      return;
+    }
+    const items = (g && g.items) || {};
+    const nextRules = [];
+    for (const fb of FALLBACK_RULES) {
+      nextRules.push({ ...fb });
+      const it = items[fb.key], cur = S.instr[fb.key];
+      if (cur && cur.draft != null) continue; // never drop what is being typed
+      S.instr[fb.key] = it
+        ? { text: it.text || "", max: it.max === null ? null : (it.max || fb.max), editable: true, deletable: false, draft: null, state: "", error: null }
+        : { text: "", max: fb.max, editable: true, deletable: false, draft: null, state: "", error: (g && g.error) || "This runner cannot open this file yet." };
+    }
+    S.rules = nextRules;
   }
   // Opening one reads it again, so an edit made elsewhere (shared.py, an agent) shows.
   async function refreshInstr(key) {
     const x = S.instr[key];
     if (!x || x.draft != null || x.state === "saving") return;
     try {
-      const r = await get(`/v1/instructions?target=${key}`);
-      if (!r || r.target !== key) return;
+      const r = await get(`/v1/instructions?target=${encodeURIComponent(key)}`);
+      const rKey = r && (r.key || r.target);
+      if (!r || rKey !== key) return;
       const now = S.instr[key];
-      if (now.draft != null || now.state === "saving") return;
+      if (!now || now.draft != null || now.state === "saving") return;
+      const fb = FALLBACK_RULES.find((item) => item.key === key);
+      const meta = normalizeRule(r, fb);
+      const idx = S.rules.findIndex((item) => item.key === key);
+      if (idx >= 0) S.rules[idx] = meta;
       const changed = now.text !== (r.text || "") || !!now.error;
-      S.instr[key] = { ...now, text: r.text || "", max: r.max || MAX, error: null };
+      S.instr[key] = { ...now, text: r.text || "", max: meta.max, editable: meta.editable, deletable: meta.deletable, error: null };
       if (changed && S.pick === key) render();
     } catch (_) { /* keep what is shown */ }
   }
@@ -396,23 +416,24 @@
   const saveTimers = {};
   function scheduleSave(key, text) {
     const x = S.instr[key];
-    if (!x || x.error) return;
+    if (!x || x.error || x.editable === false) return;
     x.draft = text;
     clearTimeout(saveTimers[key]);
-    if (utf8(text) > x.max) x.state = `error:Longer than ${kfmt(x.max)} bytes`;
+    if (x.max && utf8(text) > x.max) x.state = `error:Longer than ${kfmt(x.max)} bytes`;
     else if (!text.trim()) x.state = "editing"; // emptying a file would delete it: never on its own
     else { x.state = "editing"; saveTimers[key] = setTimeout(() => saveInstr(key), 700); }
     updateFoot();
   }
   async function saveInstr(key) {
     const x = S.instr[key];
-    const text = x.draft;
-    if (text == null) return;
+    const text = x && x.draft;
+    if (!x || text == null || x.editable === false) return;
     x.state = "saving";
     updateFoot();
     try {
-      const r = await api("POST", `/v1/instructions?target=${key}`, { target: key, text });
-      if (r && r.target && r.target !== key) throw new Error("Saved to the wrong file");
+      const r = await api("POST", `/v1/instructions?target=${encodeURIComponent(key)}`, { target: key, text });
+      const rKey = r && (r.key || r.target);
+      if (rKey && rKey !== key) throw new Error("Saved to the wrong file");
       x.text = r && typeof r.text === "string" ? r.text : text;
       if (x.draft === text) { x.draft = null; x.state = "saved"; } else x.state = "editing";
     } catch (e) { if (x.draft === text) x.state = "error:" + e.message; }
@@ -427,6 +448,34 @@
     render();
     refreshInstr(key);
   }
+  async function createRule() {
+    const nr = S.newRule;
+    const raw = ($("#newrule")?.value || (nr && nr.name) || "").trim();
+    if (!raw) return;
+    const engines = (nr && nr.engines && nr.engines.length) ? nr.engines : ["claude", "codex", "gemini"];
+    try {
+      const r = await api("POST", "/v1/instructions", { action: "create", name: raw, engines });
+      if (r && Array.isArray(r.list)) applyRuleList(r.list);
+      S.newRule = null;
+      const createdKey = r && r.item && (r.item.key || r.item.target);
+      if (createdKey) { pick(createdKey); focusEditor(true); }
+      else render();
+    } catch (e) {
+      toast(e.message);
+    }
+  }
+  async function deleteRuleItem(key) {
+    try {
+      const r = await api("DELETE", `/v1/instructions?target=${encodeURIComponent(key)}`);
+      delete S.instr[key];
+      if (r && Array.isArray(r.list)) applyRuleList(r.list);
+      else S.rules = S.rules.filter((x) => x.key !== key);
+      if (S.pick === key) { S.pick = null; popDetail(); }
+      render();
+    } catch (e) {
+      toast(e.message);
+    }
+  }
 
   // ---- Tools model (the agy plugins) -----------------------------------------------------------
   // Every change patches only what it touched (one tile, the detail), never a whole reload: the page
@@ -434,38 +483,24 @@
   const pluginPath = (name) => "/v1/plugins/" + encodeURIComponent(name);
   const failing = (p) => p.enabled && p.check && !p.check.ok;
   const pluginOf = (name) => (S.plugins || []).find((x) => x.name === name);
-  const callsKey = (name, tool) => `${name}|${tool || ""}`;
   async function loadPlugins() {
     try {
       S.plugins = (await get("/v1/plugins/overview")).plugins || [];
       S.plugError = null;
       applyEnvPlugins();
     } catch (e) { S.plugError = e.message; }
-    // Wide windows always show a detail, as Settings does: the first tile (a failing one, if any).
-    if (!S.plugin && !S.narrow && S.plugins && S.plugins.length) S.plugin = (S.plugins.find(failing) || S.plugins.find((p) => p.enabled && p.server) || S.plugins[0]).name;
     render();
     if (S.plugin) loadPlugin(S.plugin, true);
   }
   async function loadPlugin(name, quiet) {
     try {
-      const [d] = await Promise.all([get(`${pluginPath(name)}?days=7`), loadCalls(name, S.callTool)]);
-      S.details[name] = d;
+      S.details[name] = await get(`${pluginPath(name)}?days=7`);
     } catch (e) { if (!quiet) toast(e.message); }
-    if (S.plugin === name) renderDetail();
-  }
-  // Calls are kept per plugin and tool; until a new filter's calls arrive the ones shown stay.
-  async function loadCalls(name, tool) {
-    try {
-      const q = `?limit=30${tool ? "&tool=" + encodeURIComponent(tool) : ""}`;
-      S.calls[callsKey(name, tool)] = (await get(`${pluginPath(name)}/calls${q}`)).calls || [];
-    } catch (e) { toast(e.message); }
-    if (S.plugin === name && S.callTool === tool) renderDetail();
+    if (S.plugin === name) { if (S.narrow) renderDetail(); else { renderList(); bindIcons(); } }
   }
   function patchPlugin(name) {
-    const p = pluginOf(name);
-    const el = listEl.querySelector(`[data-act="plugin"][data-v="${CSS.escape(name)}"]`);
-    if (p && el) { el.outerHTML = tileHtml(p); bindIcons(); }
-    if (S.plugin === name) renderDetail();
+    renderList(); bindIcons();
+    if (S.plugin === name && S.narrow) renderDetail();
   }
   async function runCheck(name) {
     S.checking.add(name);
@@ -587,8 +622,27 @@
     agentix: '<path d="M19 4.5 4.5 9.6l6 2.9 2.9 6Z" fill="#fff" stroke="#fff" stroke-width="1.6" stroke-linejoin="round"/>',
     gemini: '<path d="M12 3.5 13.8 10 20.5 12l-6.7 2L12 20.5 10.2 14 3.5 12l6.7-2Z" fill="none" stroke="#fff" stroke-width="2.4" stroke-linejoin="round"/>',
     claude: '<path d="M12 3.5v17M3.5 12h17M6 6l12 12M18 6 6 18" stroke="#fff" stroke-width="2.6" stroke-linecap="round"/>',
+    codex: '<path d="M5.5 8 10.5 12 5.5 16M12.5 16h6" fill="none" stroke="#fff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>',
   };
   const instrIcon = (k) => `<span class="imark ${k}"><svg aria-hidden="true" width="10" height="10" viewBox="0 0 24 24">${MARK[k]}</svg></span>`;
+  function ruleIcon(r) {
+    const eng = (r && r.engines) || [];
+    if (eng.length >= 2) return instrIcon("agentix");
+    if (eng.includes("gemini")) return instrIcon("gemini");
+    if (eng.includes("claude")) return instrIcon("claude");
+    if (eng.includes("codex")) return instrIcon("codex");
+    return docIcon();
+  }
+  function engineChipsHtml(r) {
+    const eng = (r && r.engines) || [];
+    const pills = [];
+    if (eng.includes("claude")) pills.push(`<span class="chip claude">Claude</span>`);
+    if (eng.includes("codex")) pills.push(`<span class="chip codex">Codex</span>`);
+    if (eng.includes("gemini")) pills.push(`<span class="chip gemini">Gemini</span>`);
+    if (r && r.editable === false) pills.push(`<span class="chip grey">Read-only</span>`);
+    if (r && r.trigger && r.trigger !== "always_on") pills.push(`<span class="chip grey">${esc(r.trigger)}</span>`);
+    return pills.join("");
+  }
   const FOLDER_ICON = '<svg aria-hidden="true" class="fold" width="18" height="14" viewBox="0 0 30 24"><path d="M2 5a3 3 0 0 1 3-3h6.5l2.5 3h11a3 3 0 0 1 3 3v12a3 3 0 0 1-3 3H5a3 3 0 0 1-3-3Z" fill="#5ac8fa"/><path d="M2 9h26v11a3 3 0 0 1-3 3H5a3 3 0 0 1-3-3Z" fill="#32ade6"/></svg>';
   const docIcon = () => ic("doc", S.narrow ? 18 : 15, "var(--ink3)", 1.6);
   const chevRow = () => ic("chev", 13, "var(--chev)", 2.2).replace("<svg", '<svg class="chev"');
@@ -650,22 +704,38 @@
         : sc.label ? `<span class="v num${sc.bad ? " bad" : ""}">${esc(sc.label)}</span>` : "";
       html += row("pick", SIDECAR, scIcon, "Sidecar", scRight, 0, null);
     }
-    for (const x of INSTR) {
-      const it = S.instr[x.key] || {};
+    const matchedRules = S.rules.filter((r) => {
+      const it = S.instr[r.key] || {};
       const text = it.draft ?? it.text ?? "";
-      if (!q || x.name.toLowerCase().includes(q) || x.file.toLowerCase().includes(q) || text.toLowerCase().includes(q)) html += row("pick", x.key, instrIcon(x.key), x.name, it.error ? "" : tokens(utf8(text)), 0, null);
+      if (!q) return true;
+      return `${r.title} ${r.path} ${(r.mounts || []).join(" ")} ${(r.engines || []).join(" ")} ${text}`.toLowerCase().includes(q);
+    });
+    if (!q || matchedRules.length || S.newRule) {
+      html += `<div class="tree-sec"><span>Rules</span><button class="tree-add" data-act="new-rule" aria-label="New Rule">${ic("plus", 12, "currentColor", 2.2)}</button></div>`;
+      if (S.newRule) {
+        const eng = S.newRule.engines || ["claude", "codex", "gemini"];
+        const mode = eng.length >= 2 ? "all" : eng[0];
+        const seg = (id, label) => `<button class="seg${mode === id ? " on" : ""}" data-act="rule-eng" data-v="${id}">${label}</button>`;
+        html += `<div class="newrule"><input id="newrule" placeholder="rule-name.md" value="${esc(S.newRule.name || "")}" autocapitalize="off" autocomplete="off" spellcheck="false"><div class="newrule-bar"><div class="newrule-eng">${seg("all", "All")}${seg("gemini", "Gemini")}${seg("claude", "Claude")}${seg("codex", "Codex")}</div><button class="pbtn small primary" data-act="create-rule">Create</button><button class="pbtn small" data-act="cancel-new-rule">Cancel</button></div></div>`;
+      }
+      for (const r of matchedRules) {
+        const it = S.instr[r.key] || {};
+        const text = it.draft ?? it.text ?? "";
+        html += row("pick", r.key, ruleIcon(r), r.title, it.error ? "" : tokens(utf8(text)), 0, null);
+      }
     }
     const fileRow = (f, lvl) => row("pick", f.path, docIcon(), prettyName(f.path), badge(by.get(f.path)) || tokens(utf8(f.content)), lvl, null);
     const top = S.files.filter((f) => !f.path.includes("/") && match(f));
     const first = ["profile.md", "preferences.md"];
     top.sort((a, b) => ((first.indexOf(a.path) + 1 || 9) - (first.indexOf(b.path) + 1 || 9)) || a.path.localeCompare(b.path));
-    html += top.map((f) => fileRow(f, 0)).join("");
     const folders = new Map();
     for (const f of S.files) if (f.path.includes("/") && match(f)) {
       const k = f.path.slice(0, f.path.indexOf("/"));
       if (!folders.has(k)) folders.set(k, []);
       folders.get(k).push(f);
     }
+    if (top.length || folders.size) html += `<div class="tree-sec"><span>Memory</span></div>`;
+    html += top.map((f) => fileRow(f, 0)).join("");
     for (const [k, list] of [...folders.entries()].sort()) {
       const open = !!q || S.open.has(k);
       const sum = { n: 0, c: 0 };
@@ -734,7 +804,27 @@
     return `<div class="scroll"><div class="pane-body"><div class="c-head"><div class="c-title">${esc(rangeName(S.range))}</div><div class="c-sub num">${n} new, ${c} changed in ${files} ${files === 1 ? "file" : "files"}</div></div>${body || `<div class="empty" style="padding:60px 0">No Changes</div>`}</div></div>`;
   }
 
-  // ---- Syntax-highlighted Markdown source editor (shared by Wiki files & Instructions) ----------
+  // ---- Single-layer CodeMirror 6 Markdown source editor (shared by Wiki files & Instructions) ---
+  const CM = window.WikiCM;
+  const refreshDecoEffect = CM ? CM.StateEffect.define() : null;
+  const lineDecos = new Map();
+  const lineDeco = (cls) => {
+    let d = lineDecos.get(cls);
+    if (!d) { d = CM.Decoration.line({ class: cls }); lineDecos.set(cls, d); }
+    return d;
+  };
+  const MARK_MK = CM ? CM.Decoration.mark({ class: "tok-mk" }) : null;
+  const MARK_FMK = CM ? CM.Decoration.mark({ class: "tok-fmk" }) : null;
+  const MARK_H = CM ? CM.Decoration.mark({ class: "tok-h" }) : null;
+  const MARK_CODE = CM ? CM.Decoration.mark({ class: "tok-code" }) : null;
+  const MARK_WLINK = CM ? CM.Decoration.mark({ class: "tok-wlink" }) : null;
+  const MARK_STATED = CM ? CM.Decoration.mark({ class: "tok-stated" }) : null;
+  const MARK_OBS = CM ? CM.Decoration.mark({ class: "tok-obs" }) : null;
+  const MARK_INF = CM ? CM.Decoration.mark({ class: "tok-inf" }) : null;
+  const MARK_DATE = CM ? CM.Decoration.mark({ class: "tok-date" }) : null;
+
+  let editor = null; // { kind: "file" | "instr", key, id, view, host, linksSig, refresh }
+
   function slugOf(path) { return path.replace(/^.*\//, "").replace(/\.md$/, ""); }
   function resolveSlug(slug) {
     const lower = String(slug || "").toLowerCase();
@@ -751,53 +841,243 @@
     const needle = `[[${slug}]]`;
     return (S.files || []).filter((f) => f.path !== path && f.content.includes(needle));
   }
-  function highlightInline(line) {
-    let s = esc(line);
-    s = s.replace(/`([^`]+)`/g, '<span class="tok-mk">`</span><span class="tok-code">$1</span><span class="tok-mk">`</span>');
-    s = s.replace(/\[\[([^\]]+)\]\]/g, '<span class="tok-mk">[[</span><span class="tok-wlink">$1</span><span class="tok-mk">]]</span>');
-    s = s.replace(/\[stated\]/g, '<span class="tok-stated">[stated]</span>');
-    s = s.replace(/\[observed\]/g, '<span class="tok-obs">[observed]</span>');
-    s = s.replace(/\[inferred\]/g, '<span class="tok-inf">[inferred]</span>');
-    s = s.replace(/（(20\d{2}[^）]*)）/g, '<span class="tok-date">（$1）</span>');
-    s = s.replace(/\((20\d{2}[^)]*)\)/g, '<span class="tok-date">($1)</span>');
-    return s;
+  function addInlineMarks(ranges, base, str) {
+    const codeSpans = [];
+    let m;
+    const codeRe = /`([^`]+)`/g;
+    while ((m = codeRe.exec(str))) {
+      const s = m.index, e = s + m[0].length;
+      codeSpans.push([s, e]);
+      ranges.push(MARK_MK.range(base + s, base + s + 1));
+      ranges.push(MARK_CODE.range(base + s + 1, base + e - 1));
+      ranges.push(MARK_MK.range(base + e - 1, base + e));
+    }
+    const inCode = (s, e) => codeSpans.some(([a, b]) => s < b && e > a);
+    const linkRe = /\[\[([^\]]+)\]\]/g;
+    while ((m = linkRe.exec(str))) {
+      const s = m.index, e = s + m[0].length;
+      if (inCode(s, e)) continue;
+      ranges.push(MARK_MK.range(base + s, base + s + 2));
+      ranges.push(MARK_WLINK.range(base + s + 2, base + e - 2));
+      ranges.push(MARK_MK.range(base + e - 2, base + e));
+    }
+    const tagRe = /\[(stated|observed|inferred)\]/g;
+    while ((m = tagRe.exec(str))) {
+      const s = m.index, e = s + m[0].length;
+      if (inCode(s, e)) continue;
+      ranges.push((m[1] === "stated" ? MARK_STATED : m[1] === "observed" ? MARK_OBS : MARK_INF).range(base + s, base + e));
+    }
+    const dateRe = /（20\d{2}[^）]*）|\(20\d{2}[^)]*\)/g;
+    while ((m = dateRe.exec(str))) {
+      const s = m.index, e = s + m[0].length;
+      if (inCode(s, e)) continue;
+      ranges.push(MARK_DATE.range(base + s, base + e));
+    }
   }
-  function fileChangeSets(f, text) {
-    const newLines = new Set(), chgLines = new Set();
-    if (!f) return { newLines, chgLines };
-    const bornMap = S.born[f.path];
-    const edited = new Set(rangeItems().filter((it) => it.path === f.path && it.kind === "edit").map((it) => it.text));
-    (text || "").split("\n").forEach((line, idx) => {
-      if (!isEntry(line)) return;
-      if (edited.has(entryText(line))) { chgLines.add(idx); return; }
-      const born = bornMap && bornMap.get(line);
-      if (born && inRange(born)) newLines.add(idx);
-    });
-    return { newLines, chgLines };
-  }
-  function highlightMarkdown(text, opts = {}) {
-    const lines = String(text || "").split("\n");
-    const newLines = opts.newLines || new Set();
-    const chgLines = opts.chgLines || new Set();
-    let inFm = !!opts.frontmatter && lines[0] === "---";
-    return lines.map((line, idx) => {
-      const cls = ["mline"];
-      if (newLines.has(idx)) cls.push("ln-new");
-      else if (chgLines.has(idx)) cls.push("ln-chg");
-      if (inFm) {
-        cls.push("ln-fm");
-        if (idx === 0) return `<span class="${cls.join(" ")}"><span class="tok-mk">---</span></span>`;
-        if (line === "---") { inFm = false; return `<span class="${cls.join(" ")}"><span class="tok-mk">---</span></span>`; }
-        const m = /^([\w-]+:)(.*)$/.exec(line);
-        if (m) return `<span class="${cls.join(" ")}"><span class="tok-fmk">${esc(m[1])}</span>${esc(m[2])}</span>`;
-        return `<span class="${cls.join(" ")}">${esc(line) || "&nbsp;"}</span>`;
+  function buildWikiDecorations(view, opts) {
+    const doc = view.state.doc;
+    let fmEnd = 0;
+    if (opts.frontmatter && doc.lines >= 1 && doc.line(1).text === "---") {
+      fmEnd = doc.lines;
+      for (let i = 2; i <= doc.lines; i++) {
+        if (doc.line(i).text === "---") { fmEnd = i; break; }
       }
-      const hm = /^(#{1,6}\s+)(.*)$/.exec(line);
-      if (hm) return `<span class="${cls.join(" ")}"><span class="tok-mk">${esc(hm[1])}</span><span class="tok-h">${highlightInline(hm[2])}</span></span>`;
-      const bm = /^(\s*[-*]\s+)(.*)$/.exec(line);
-      if (bm) return `<span class="${cls.join(" ")}"><span class="tok-mk">${esc(bm[1])}</span>${highlightInline(bm[2])}</span>`;
-      return `<span class="${cls.join(" ")}">${highlightInline(line) || "\u200b"}</span>`;
-    }).join("");
+    }
+    const f = opts.kind === "file" ? fileAt(opts.key) : null;
+    const bornMap = f ? S.born[f.path] : null;
+    const edited = f ? new Set(rangeItems().filter((it) => it.path === f.path && it.kind === "edit").map((it) => it.text)) : null;
+    const ranges = [];
+    const seen = new Set();
+    for (const { from, to } of view.visibleRanges) {
+      let pos = from;
+      while (pos <= to) {
+        const line = doc.lineAt(pos);
+        if (!seen.has(line.number)) {
+          seen.add(line.number);
+          const text = line.text;
+          const isFm = fmEnd > 0 && line.number <= fmEnd;
+          let cls = "mline";
+          if (f && isEntry(text)) {
+            if (edited.has(entryText(text))) cls += " ln-chg";
+            else {
+              const born = bornMap && bornMap.get(text);
+              if (born && inRange(born)) cls += " ln-new";
+            }
+          }
+          if (isFm) cls += " ln-fm";
+          ranges.push(lineDeco(cls).range(line.from));
+          if (isFm) {
+            if (line.number === 1 || (line.number === fmEnd && text === "---")) {
+              if (line.from < line.to) ranges.push(MARK_MK.range(line.from, line.to));
+            } else {
+              const fm = /^([\w-]+:)/.exec(text);
+              if (fm) ranges.push(MARK_FMK.range(line.from, line.from + fm[1].length));
+            }
+          } else {
+            const hm = /^(#{1,6}\s+)(.*)$/.exec(text);
+            if (hm) {
+              ranges.push(MARK_MK.range(line.from, line.from + hm[1].length));
+              if (hm[2].length) {
+                const start = line.from + hm[1].length;
+                ranges.push(MARK_H.range(start, line.to));
+                addInlineMarks(ranges, start, hm[2]);
+              }
+            } else {
+              const bm = /^(\s*[-*]\s+)(.*)$/.exec(text);
+              if (bm) {
+                ranges.push(MARK_MK.range(line.from, line.from + bm[1].length));
+                if (bm[2].length) addInlineMarks(ranges, line.from + bm[1].length, bm[2]);
+              } else if (text.length) {
+                addInlineMarks(ranges, line.from, text);
+              }
+            }
+          }
+        }
+        if (line.to >= to) break;
+        pos = line.to + 1;
+      }
+    }
+    return CM.Decoration.set(ranges, true);
+  }
+  function wikiHighlighter(opts) {
+    return CM.ViewPlugin.fromClass(class {
+      constructor(view) { this.decorations = buildWikiDecorations(view, opts); }
+      update(u) {
+        if (u.docChanged || u.viewportChanged || u.transactions.some((tr) => tr.effects.some((e) => e.is(refreshDecoEffect)))) {
+          this.decorations = buildWikiDecorations(u.view, opts);
+        }
+      }
+    }, { decorations: (v) => v.decorations });
+  }
+  function saveEditorNow() {
+    if (!editor) return false;
+    if (editor.kind === "file") {
+      clearTimeout(fileSaveTimers[editor.key]);
+      saveFileDraft(editor.key);
+      return true;
+    }
+    clearTimeout(saveTimers[editor.key]);
+    saveInstr(editor.key);
+    return true;
+  }
+  function destroyEditor() {
+    if (!editor) return;
+    editor.view.destroy();
+    editor = null;
+  }
+  function focusEditor(toEnd) {
+    if (!editor) return;
+    const view = editor.view;
+    if (toEnd) view.dispatch({ selection: { anchor: view.state.doc.length } });
+    view.focus();
+  }
+  function currentEditorSpec() {
+    if (S.page !== "memory" || !S.tl || !S.files) return null;
+    const r = ruleOf(S.pick);
+    if (r) {
+      const x = S.instr[S.pick];
+      if (!x || x.error) return null;
+      return { kind: "instr", key: S.pick, id: "instrtext", label: r.title, text: x.draft ?? x.text, frontmatter: true, readOnly: x.editable === false };
+    }
+    if (S.pick && S.pick !== CHANGES && S.pick !== SIDECAR) {
+      const f = fileAt(S.pick);
+      if (!f) return null;
+      const d = fileDraft(f.path);
+      return { kind: "file", key: f.path, id: "mdtext", label: prettyName(f.path), text: d.text ?? f.content, frontmatter: true, readOnly: false };
+    }
+    return null;
+  }
+  function mountEditorIfNeeded() {
+    const spec = currentEditorSpec();
+    if (!spec || !CM) return;
+    const host = $("#mdhost");
+    if (!host) return;
+    const state = CM.EditorState.create({
+      doc: spec.text || "",
+      extensions: [
+        CM.EditorView.lineWrapping,
+        ...(spec.readOnly ? [CM.EditorState.readOnly.of(true)] : []),
+        CM.EditorView.theme({ "&.cm-focused": { outline: "none" } }),
+        CM.EditorView.contentAttributes.of({
+          id: spec.id,
+          "data-v": spec.key,
+          "aria-label": spec.label,
+          spellcheck: "false",
+          autocapitalize: "off",
+          autocorrect: "off",
+        }),
+        CM.Prec.highest(CM.keymap.of([
+          { key: "Mod-s", run: () => saveEditorNow() },
+        ])),
+        CM.history(),
+        CM.keymap.of([...CM.historyKeymap, ...CM.defaultKeymap]),
+        wikiHighlighter(spec),
+        CM.EditorView.updateListener.of((u) => {
+          if (!u.docChanged) return;
+          if (u.transactions.every((tr) => tr.isUserEvent("external.sync"))) return;
+          const next = u.state.doc.toString();
+          if (spec.kind === "file") {
+            scheduleFileSave(spec.key, next);
+            const sig = outgoingLinks(next).join("\0");
+            if (editor && editor.linksSig !== sig) {
+              editor.linksSig = sig;
+              const slot = $("#mdlinks-slot");
+              if (slot) slot.innerHTML = linksBarHtml(next);
+            }
+          } else {
+            scheduleSave(spec.key, next);
+          }
+        }),
+      ],
+    });
+    const view = new CM.EditorView({ state, parent: host });
+    Object.defineProperty(view.contentDOM, "value", { get: () => view.state.doc.toString(), configurable: true });
+    editor = {
+      kind: spec.kind,
+      key: spec.key,
+      id: spec.id,
+      view,
+      host,
+      linksSig: spec.kind === "file" ? outgoingLinks(spec.text).join("\0") : "",
+      refresh() { view.dispatch({ effects: refreshDecoEffect.of(null) }); },
+    };
+  }
+  function syncActiveEditor() {
+    const spec = currentEditorSpec();
+    if (!spec || !editor || editor.kind !== spec.kind || editor.key !== spec.key || !detailEl.contains(editor.host)) return false;
+    const view = editor.view;
+    const cur = view.state.doc.toString();
+    const desired = spec.text || "";
+    if (cur !== desired) {
+      view.dispatch({
+        changes: { from: 0, to: cur.length, insert: desired },
+        annotations: [CM.Transaction.userEvent.of("external.sync"), CM.Transaction.addToHistory.of(false)],
+      });
+    }
+    editor.refresh();
+    if (spec.kind === "file") {
+      const sig = outgoingLinks(desired).join("\0");
+      if (editor.linksSig !== sig) {
+        editor.linksSig = sig;
+        const slot = $("#mdlinks-slot");
+        if (slot) slot.innerHTML = linksBarHtml(desired);
+      }
+      updateFileFoot(spec.key);
+    } else {
+      updateFoot();
+    }
+    lastDetailKey = detailKey();
+    return true;
+  }
+  function linksBarHtml(text) {
+    const links = outgoingLinks(text);
+    if (!links.length) return "";
+    return `<div class="md-links"><span class="lbl">Links</span>${links.map((slug) => {
+      const target = resolveSlug(slug);
+      return target
+        ? `<button class="wchip" data-act="pick" data-v="${esc(target.path)}">${esc(slug)}</button>`
+        : `<span class="wchip missing">${esc(slug)}</span>`;
+    }).join("")}</div>`;
   }
   function fileFootState(path) {
     const f = fileAt(path);
@@ -818,19 +1098,11 @@
     const text = d.text ?? f.content;
     const btns = `<div class="c-btns">${rbtn("more", "More", "file-more")}</div>`;
     const head = `<div class="c-head instr-head"><div class="c-title">${esc(prettyName(f.path))}</div></div>`;
-    const sets = fileChangeSets(f, text);
-    const links = outgoingLinks(text);
     const backlinks = backlinksOf(f.path);
-    const linksBar = links.length ? `<div class="md-links"><span class="lbl">Links</span>${links.map((slug) => {
-      const target = resolveSlug(slug);
-      return target
-        ? `<button class="wchip" data-act="pick" data-v="${esc(target.path)}">${esc(slug)}</button>`
-        : `<span class="wchip missing">${esc(slug)}</span>`;
-    }).join("")}</div>` : "";
     const backBtn = backlinks.length ? `<button class="wchip back num" data-act="backlinks">${backlinks.length} ${backlinks.length === 1 ? "backlink" : "backlinks"}</button>` : "";
     return `<div class="c-top">${btns}</div>${head}
-<div class="mdedit"><div class="md-stage"><div class="md-backdrop" id="mdbackdrop">${highlightMarkdown(text, { ...sets, frontmatter: true })}</div><textarea class="md-ta" id="mdtext" data-v="${esc(f.path)}" spellcheck="false" autocapitalize="off">${esc(text)}</textarea></div></div>
-${linksBar}
+<div class="mdedit" id="mdhost"></div>
+<div id="mdlinks-slot">${linksBarHtml(text)}</div>
 <div class="pane-foot"><span class="mono">${esc(f.path)}</span><span class="foot-r">${backBtn}<span id="filesavestate" class="num">${fileFootState(f.path)}</span></span></div>`;
   }
 
@@ -901,34 +1173,37 @@ ${linksBar}
   function footState() {
     const x = S.instr[S.pick];
     if (!x) return "";
+    const bytes = utf8(x.draft ?? x.text);
+    const sizeText = x.max ? `${kfmt(tokensOf(bytes))} tokens, ${(bytes / 1000).toFixed(1)} / ${Math.round(x.max / 1000)} KB` : `${kfmt(tokensOf(bytes))} tokens`;
+    if (x.editable === false) return `Read-only, ${sizeText}`;
     const st = x.state;
     if (st === "editing") return "Edited";
     if (st === "saving") return "Saving…";
     if (st.startsWith("error:")) return `<span class="err">${esc(st.slice(6))}</span><button class="pbtn small" data-act="instr-revert">Revert</button>`;
-    return `${ic("check", 12, "var(--green)", 2.4)}${st === "saved" ? "Saved" : "Loaded"} ${kfmt(tokensOf(utf8(x.draft ?? x.text)))} tokens`;
+    return `${ic("check", 12, "var(--green)", 2.4)}${st === "saved" ? "Saved" : "Loaded"} ${sizeText}`;
   }
   function updateFoot() { const el = $("#savestate"); if (el) el.innerHTML = footState(); }
   function instrHtml(key) {
-    const meta = instrOf(key), x = S.instr[key];
-    if (!x) return loading();
-    const head = `<div class="c-head instr-head"><div class="c-title">${esc(meta.name)}</div><div class="c-sub">${esc(meta.sub)}</div></div>`;
-    if (x.error) return `${head}${empty("Instructions Unavailable", x.error)}`;
-    const text = x.draft ?? x.text;
-    return `${head}
-<div class="mdedit"><div class="md-stage"><div class="md-backdrop" id="instrbackdrop">${highlightMarkdown(text, { frontmatter: false })}</div><textarea class="md-ta" id="instrtext" data-v="${key}" spellcheck="false" autocapitalize="off">${esc(text)}</textarea></div></div>
-<div class="pane-foot"><span class="mono">${esc(meta.file)}</span><span id="savestate">${footState()}</span></div>`;
+    const meta = ruleOf(key), x = S.instr[key];
+    if (!meta || !x) return loading();
+    const btns = `<div class="c-btns">${rbtn("more", "More", "rule-more")}</div>`;
+    const head = `<div class="c-head instr-head"><div class="c-title">${esc(meta.title)}</div><div class="rule-meta"><div class="chips">${engineChipsHtml(meta)}</div></div></div>`;
+    if (x.error) return `<div class="c-top">${btns}</div>${head}${empty("Rules Unavailable", x.error)}`;
+    return `<div class="c-top">${btns}</div>${head}
+<div class="mdedit" id="mdhost"></div>
+<div class="pane-foot"><span class="mono">${esc(meta.path)}</span><span id="savestate" class="num">${footState()}</span></div>`;
   }
   function renderMemoryDetail() {
     if (!S.tl || !S.files) return S.narrow ? "" : S.memError ? "" : loading();
     if (S.pick === SIDECAR) return sidecarHtml();
-    if (instrOf(S.pick)) return instrHtml(S.pick);
+    if (ruleOf(S.pick)) return instrHtml(S.pick);
     if (S.pick && S.pick !== CHANGES) return fileHtml();
     return changesHtml();
   }
 
   // ---- Render: Tools ----------------------------------------------------------------------------
   // Tiles, two across on the phone and as many as fit on wider windows, each with its switch; the
-  // detail is a card beside them (wide) or pushed (narrow).
+  // detail is a card beside them (wide) or pushed (narrow). the user picked the tiles (C), 2026-12-03.
   const iconSrc = {};
   const iconLoads = {};
   function appIcon(p, size) {
@@ -962,38 +1237,58 @@ ${linksBar}
     return e.length > 24 ? e.slice(0, 22) + "…" : e;
   }
   const sw = (on, act, v) => `<span class="sw${on ? " on" : ""}" role="switch" aria-checked="${on}" aria-label="Enabled" data-act="${act}"${v ? ` data-v="${esc(v)}"` : ""}></span>`;
-  function tileStatus(p) {
-    if (!p.enabled) return "Off";
-    if (S.checking.has(p.name)) return `<span class="spinner sm"></span>Checking`;
-    if (failing(p)) return `<span class="bad">${esc(errorShort(p.check.error))}</span>`;
-    if (!p.server) return "Local";
-    return p.calls ? `${p.calls} ${p.calls === 1 ? "call" : "calls"} this week` : "No calls this week";
+  // Runtime > Plugins (the user, 2026-12-15): what each plugin did this week, every plugin in call order so
+  // nothing is picked out for him; calls per day, the share that failed as a bar, and the last day's checks.
+  // Switches live in Settings. A row opens its check and tools under it (wide) or pushes them (phone).
+  const DAYS7 = 7;
+  function sparkHtml(daily) {
+    const d = (daily || []).slice(-DAYS7);
+    if (!d.length) return "";
+    const m = Math.max(1, ...d);
+    return `<span class="spark" aria-hidden="true">${d.map((x) => `<i style="height:${x ? Math.max(2, Math.round(x / m * 16)) : 1}px"></i>`).join("")}</span>`;
   }
-  function tileHtml(p) {
-    const cls = ["tile"];
-    if (failing(p)) cls.push("bad");
-    if (!p.enabled) cls.push("off");
-    if (S.plugin === p.name && !S.narrow) cls.push("on");
-    return `<div class="${cls.join(" ")}" data-act="plugin" data-v="${esc(p.name)}"><div class="tile-top">${appIcon(p, S.narrow ? 40 : 32)}${sw(p.enabled, "toggle-tile", p.name)}</div><div class="tile-text"><span class="n">${esc(p.display)}</span><span class="s">${tileStatus(p)}</span></div></div>`;
+  // A failure share as a bar (doubled, so 50% fills it) and its figure.
+  const failBar = (x) => `<span class="fbar"><i style="width:${Math.min(100, x * 200).toFixed(1)}%"></i></span><span class="fpct">${share(x)}</span>`;
+  function checkStrip(p, n = 24) {
+    const r = (p.recent || []).slice(-n);
+    return `<span class="strip mini" aria-label="Checks">${Array.from({ length: n }, (_, i) => { const c = r[i - (n - r.length)]; return `<span class="${c === undefined ? "none" : c ? "" : "bad"}"></span>`; }).join("")}</span>`;
+  }
+  function pluginState(p) {
+    if (!p.enabled) return "Off";
+    if (!p.server) return "Local";
+    if (S.checking.has(p.name)) return `<span class="spinner sm"></span>`;
+    return (p.recent || []).length ? checkStrip(p) : "Not checked";
+  }
+  function pluginOrder() {
+    const q = S.query.trim().toLowerCase();
+    const list = (S.plugins || []).filter((p) => !q || `${p.display} ${p.name} ${(p.skills || []).map((s) => s.name).join(" ")}`.toLowerCase().includes(q));
+    return [...list.filter((p) => p.enabled && p.server).sort((a, b) => (b.calls || 0) - (a.calls || 0)),
+      ...list.filter((p) => p.enabled && !p.server), ...list.filter((p) => !p.enabled)];
+  }
+  function pluginRowWide(p) {
+    const open = S.plugin === p.name;
+    const calls = p.server ? (p.calls || 0) : null;
+    const row = `<tr class="prow${open ? " open" : ""}${p.enabled ? "" : " off"}" data-act="plugin" data-v="${esc(p.name)}"><td><span class="pcell">${appIcon(p, 20)}<span class="pn">${esc(p.display)}</span></span></td><td>${calls != null ? `${sparkHtml(p.daily)}<span class="pcalls">${calls.toLocaleString("en")}</span>` : ""}</td><td>${calls ? failBar((p.fails || 0) / calls) : ""}</td><td class="pstate">${pluginState(p)}</td></tr>`;
+    if (!open) return row;
+    const d = Object.assign({}, p, S.details[p.name] || {});
+    const body = S.details[p.name] ? `${statusCard(p, d)}${p.server ? toolsCard(d) : ""}${contentsCard(p)}` : `<div class="tnote waits"><span class="spinner sm"></span></div>`;
+    return `${row}<tr class="pexp"><td colspan="4"><div class="pexp-in">${body}</div></td></tr>`;
+  }
+  function pluginRowNarrow(p) {
+    const calls = p.server ? (p.calls || 0) : null;
+    const sub = !p.enabled ? "Off" : calls == null ? "Local" : calls ? `${calls.toLocaleString("en")} ${calls === 1 ? "call" : "calls"}` : "No calls";
+    return `<div class="erow tap" data-act="plugin" data-v="${esc(p.name)}">${appIcon(p, 29)}<div class="eb"><span class="en">${esc(p.display)}</span><span class="es">${sub}</span></div>${calls ? `<span class="pfail">${failBar((p.fails || 0) / calls)}</span>` : ""}${ic("chev", 13, "var(--ink4)", 2.4)}</div>`;
   }
   function renderPlugins() {
-    if (!S.plugins) return S.plugError ? empty("Tools Unavailable", S.plugError) : loading();
-    const q = S.query.trim().toLowerCase();
-    const list = S.plugins.filter((p) => !q || `${p.display} ${p.name} ${(p.skills || []).map((s) => s.name).join(" ")}`.toLowerCase().includes(q));
-    const order = [...list.filter(failing), ...list.filter((p) => !failing(p) && p.enabled && p.server),
-      ...list.filter((p) => p.enabled && !p.server), ...list.filter((p) => !p.enabled)];
-    const search = S.searching ? `<label class="search">${ic("search", 14)}<input id="q" type="search" placeholder="Search tools" value="${esc(S.query)}" autocomplete="off" autocapitalize="off" spellcheck="false"></label>` : "";
-    return `<div class="tiles-wrap">${search}<div class="tiles">${order.map(tileHtml).join("")}</div></div>`;
+    if (!S.plugins) return S.plugError ? empty("Plugins Unavailable", S.plugError) : loading();
+    const order = pluginOrder();
+    const search = S.searching ? `<label class="search">${ic("search", 14)}<input id="q" type="search" placeholder="Search plugins" value="${esc(S.query)}" autocomplete="off" autocapitalize="off" spellcheck="false"></label>` : "";
+    if (S.narrow) return `<div class="elist plugins">${search}${group("This Week", order.map(pluginRowNarrow).join(""))}</div>`;
+    const table = `<table class="ptab"><thead><tr><th>Plugin</th><th>Calls this week</th><th>Failed</th><th>Checks</th></tr></thead><tbody>${order.map(pluginRowWide).join("")}</tbody></table>`;
+    return `<div class="elist plugins">${search}<div class="ecard">${table}</div></div>`;
   }
-  function argsText(a) {
-    if (!a) return "";
-    try {
-      const o = JSON.parse(a);
-      if (o && typeof o === "object") return Object.entries(o).map(([k, v]) => `${k}: ${JSON.stringify(v)}`).join(", ");
-    } catch (_) { /* not JSON */ }
-    return a;
-  }
-  const hot = (v, is) => (is ? `<span class="hot">${esc(v)}</span>` : esc(v));
+  // Figures are shown as they are; none is colored for crossing a line (the user, 2026-12-15: signals, not verdicts).
+  const hot = (v) => esc(v);
   function commonPrefix(names) {
     if (names.length < 2) return "";
     let p = names[0];
@@ -1012,38 +1307,17 @@ ${linksBar}
         const sub = t.calls
           ? `${hot(`${ok}% OK`, ok < 95 && t.calls >= 3)}, p95 ${hot(secs(t.p95), t.p95 >= 8)}, ${hot(kfmt(t.tokens), t.tokens >= 8000)} tokens`
           : (t.last ? "Not called in 7 days" : "Never called");
-        return `<div class="trow${S.callTool === t.name ? " on" : ""}${t.calls ? "" : " unused"}" data-act="tool" data-v="${esc(t.name)}"><div class="tb"><span class="mono tn">${esc(t.name.slice(prefix.length))}</span><span class="ts num">${sub}</span></div><span class="tv num">${t.calls || ""}</span></div>`;
+        return `<div class="trow${t.calls ? "" : " unused"}"><div class="tb"><span class="mono tn">${esc(t.name.slice(prefix.length))}</span><span class="ts num">${sub}</span></div><span class="tv num">${t.calls || ""}</span></div>`;
       }).join("");
       return `<div class="tcard flush">${head}${rows}</div>`;
     }
     const rows = tools.map((t) => {
       const nm = esc(t.name.slice(prefix.length));
-      const on = S.callTool === t.name ? " on" : "";
-      if (!t.calls) return `<tr class="unused${on}" data-act="tool" data-v="${esc(t.name)}"><td>${nm}</td><td colspan="5">${t.last ? "Not called in 7 days" : "Never called"}</td></tr>`;
+      if (!t.calls) return `<tr class="unused"><td>${nm}</td><td colspan="5">${t.last ? "Not called in 7 days" : "Never called"}</td></tr>`;
       const ok = Math.round(((t.calls - t.fails) / t.calls) * 100);
-      return `<tr class="${on.trim()}" data-act="tool" data-v="${esc(t.name)}"><td>${nm}</td><td>${t.calls}</td><td>${hot(ok + "%", ok < 95 && t.calls >= 3)}</td><td>${esc(secs(t.p50))}</td><td>${hot(secs(t.p95), t.p95 >= 8)}</td><td>${hot(kfmt(t.tokens), t.tokens >= 8000)}</td></tr>`;
+      return `<tr><td>${nm}</td><td>${t.calls}</td><td>${hot(ok + "%", ok < 95 && t.calls >= 3)}</td><td>${esc(secs(t.p50))}</td><td>${hot(secs(t.p95), t.p95 >= 8)}</td><td>${hot(kfmt(t.tokens), t.tokens >= 8000)}</td></tr>`;
     }).join("");
     return `<div class="tcard">${head}<table class="tools"><thead><tr><th>Tool</th><th>Calls</th><th>OK</th><th>p50</th><th>p95</th><th>Tokens</th></tr></thead><tbody>${rows}</tbody></table></div>`;
-  }
-  function callsCard(name, d) {
-    const calls = S.calls[callsKey(name, S.callTool)] || S.calls[callsKey(name, S.shownTool)];
-    if (calls && S.calls[callsKey(name, S.callTool)]) S.shownTool = S.callTool;
-    const prefix = commonPrefix((d.tools || []).map((t) => t.name));
-    const title = S.callTool ? `Calls of ${esc(S.callTool.slice(prefix.length))}` : "Recent Calls";
-    const head = `<div class="tcard-h"><b>${title}</b>${S.callTool ? `<button class="link" data-act="tool" data-v="${esc(S.callTool)}">All Tools</button>` : ""}</div>`;
-    let body;
-    if (!calls) body = `<div class="tnote waits"><span class="spinner sm"></span></div>`;
-    else if (!calls.length) body = `<div class="tnote">No calls yet</div>`;
-    else body = calls.map((c) => {
-      const id = `${c.conv}/${c.ts}/${c.tool}`;
-      const open = S.openCall === id;
-      const st = c.ok ? ic("check", 12, "var(--green)", 2.6) : ic("warn", 12, "var(--red-icon)", 2.2);
-      const out = open ? (c.ok
-        ? `<div class="out">${esc(c.text || "")}${c.tokens ? `\n<span class="more">${kfmt(c.tokens)} tokens returned</span>` : ""}</div>`
-        : `<div class="out err">${esc(c.error || "Failed")}</div>`) : "";
-      return `<div class="call"><div class="head" data-act="call" data-v="${esc(id)}">${st}<span class="tm">${esc(short(c.ts))}</span><span class="fn">${esc(c.tool.slice(prefix.length))}<i>(${esc(argsText(c.args))})</i></span><span class="v">${esc(secs(c.secs))}</span>${ic(open ? "chevd" : "chev", 11, "var(--ink4)", 2.2)}</div>${out}</div>`;
-    }).join("");
-    return `<div class="tcard">${head}${body}</div>`;
   }
   function statusCard(p, d) {
     if (!p.server || !p.checkable) {
@@ -1077,9 +1351,9 @@ ${linksBar}
     const d = Object.assign({}, p, S.details[p.name] || {}, { enabled: p.enabled });
     const loaded = !!S.details[p.name];
     return `<div class="scroll"><div class="tdetail">
-<div class="thead">${appIcon(p, S.narrow ? 56 : 44)}<div class="tb"><div class="tt">${esc(p.display)}</div><div class="tsub">${esc(p.name)} ${esc(p.version)}</div></div>${sw(p.enabled, "toggle-plugin")}</div>
+<div class="thead">${appIcon(p, S.narrow ? 56 : 44)}<div class="tb"><div class="tt">${esc(p.display)}</div><div class="tsub">${esc(p.name)} ${esc(p.version)}</div></div></div>
 ${statusCard(p, d)}
-${p.server ? (loaded ? toolsCard(d) : `<div class="tcard"><div class="tcard-h"><b>MCP Tools</b></div><div class="tnote waits"><span class="spinner sm"></span></div></div>`) + callsCard(p.name, d) : ""}
+${p.server ? (loaded ? toolsCard(d) : `<div class="tcard"><div class="tcard-h"><b>MCP Tools</b></div><div class="tnote waits"><span class="spinner sm"></span></div></div>`) : ""}
 ${contentsCard(p)}
 </div></div>`;
   }
@@ -1117,8 +1391,6 @@ ${contentsCard(p)}
       const key = all[named] ? named : Object.keys(all).sort((a, b) => (all[b].reported_at || 0) - (all[a].reported_at || 0))[0];
       S.envStatus = key ? Object.assign({ machine: key }, all[key]) : null;
     } catch (_) { /* no container has reported yet */ }
-    const repos = envBody().repos || [];
-    if (!S.narrow && (!S.repo || !repoOf(S.repo)) && repos.length) S.repo = repoName(repos.find(failedClone) || repos[0]);
     applyEnvPlugins();
     if (S.tab !== "plugins") render();
     else if (S.plugins) { renderList(); bindIcons(); }
@@ -1161,18 +1433,12 @@ ${contentsCard(p)}
     if (!r) return;
     if (repoOf(r.name)) { toast(`${r.name} is already listed`); return; }
     S.adding = null;
-    S.repo = r.name;
     await saveEnv((b) => { b.repos = [...(b.repos || []), r]; });
   }
   function removeRepo(name) {
     const r = repoOf(name);
     if (!r) return;
     confirmDlg(`Remove ${name}?`, `${repoPath(r)} stays on the machine.`, "Remove", true, () => {
-      const repos = envBody().repos || [];
-      const i = repos.findIndex((x) => repoName(x) === name);
-      const next = repos[i + 1] || repos[i - 1];
-      S.repo = S.narrow ? null : next ? repoName(next) : null;
-      if (S.narrow && S.pushed) popDetail();
       saveEnv((b) => { b.repos = (b.repos || []).filter((x) => repoName(x) !== name); });
     });
   }
@@ -1221,45 +1487,28 @@ ${contentsCard(p)}
     const wt = (c.worktrees || []).length;
     return { sub: `${esc(r.branch || c.branch || "main")}${wt ? `, ${wt} ${wt === 1 ? "worktree" : "worktrees"}` : ""}`, trail: c.head ? `<span class="mono sha">${esc(String(c.head).slice(0, 7))}</span>` : "" };
   }
+  // Settings > Repositories: each clone as the container reported it, removed in Edit, added in place.
   function repoRow(r) {
     const w = cloneWords(r);
-    const on = !S.narrow && S.repo === repoName(r) ? " on" : "";
-    const bar = S.narrow && w.bar != null ? `<span class="ebar"><i style="width:${Math.round(w.bar * 100)}%"></i></span>` : "";
-    return `<div class="erow tap${on}" data-act="repo" data-v="${esc(repoName(r))}">${sqIcon("branch", failedClone(r) ? "var(--red-icon)" : "#3a3a3c", rowSize())}<div class="eb"><span class="en">${esc(repoName(r))}</span><span class="es">${w.sub}</span>${bar}</div>${w.trail}${S.narrow ? ic("chev", 13, "var(--ink4)", 2.4) : ""}</div>`;
+    const bar = w.bar != null ? `<span class="ebar"><i style="width:${Math.round(w.bar * 100)}%"></i></span>` : "";
+    const del = S.reposEdit ? `<button class="edel" data-act="del-repo" data-v="${esc(repoName(r))}" aria-label="Remove ${esc(repoName(r))}">${ic("minusc", S.narrow ? 22 : 16, "var(--red-icon)", 1.8)}</button>` : "";
+    return `<div class="erow">${del}${sqIcon("branch", failedClone(r) ? "var(--red-icon)" : "#3a3a3c", rowSize())}<div class="eb"><span class="en">${esc(repoName(r))}</span><span class="es">${w.sub}</span>${bar}</div>${w.trail}</div>`;
   }
-  function renderRepos() {
-    if (!S.env) return S.envError ? empty("Environment Unavailable", S.envError) : loading();
+  function reposGroup() {
     const repos = envBody().repos || [];
-    const adding = S.adding != null ? `<div class="ecard"><div class="erow">${sqIcon("plus", "var(--blue)", rowSize())}<input id="repoin" class="ein" type="url" placeholder="github.com/owner/repo" value="${esc(S.adding)}" autocomplete="off" autocapitalize="off" spellcheck="false"></div></div>` : "";
-    const list = repos.length ? `<div class="ecard">${repos.map(repoRow).join("")}</div><div class="efoot">Cloned into ~/projects when the environment starts.</div>`
-      : S.adding == null ? empty("No Repositories") : "";
-    return `<div class="elist">${envLine()}${adding}${list}</div>`;
+    const add = S.adding != null
+      ? `<div class="erow">${sqIcon("plus", "var(--blue)", rowSize())}<input id="repoin" class="ein" type="url" placeholder="github.com/owner/repo" value="${esc(S.adding)}" autocomplete="off" autocapitalize="off" spellcheck="false"></div>`
+      : `<div class="erow tap" data-act="add-repo">${sqIcon("plus", "var(--blue)", rowSize())}<span class="en grow blue">Add Repository</span></div>`;
+    const edit = repos.length ? `<button class="link" data-act="repos-edit">${S.reposEdit ? "Done" : "Edit"}</button>` : "";
+    return group("Repositories", repos.map(repoRow).join("") + add, edit, "Cloned into ~/projects when the environment starts.");
   }
-  function renderRepo() {
-    const r = S.repo && repoOf(S.repo);
-    if (!r) return empty("No Repository Selected");
-    const c = cloneOf(r);
-    const big = S.narrow ? 56 : 44;
-    const kv = (k, v) => `<div class="kv"><span class="k">${esc(k)}</span><span class="v">${v}</span></div>`;
-    const state = !c ? `<span class="dot quiet"></span>Not reported`
-      : c.state === "cloned" ? `<span class="dot"></span>Up to date`
-      : c.state === "cloning" ? `<span class="spinner sm"></span>Cloning${c.progress != null ? `, ${Math.round(c.progress * 100)}%` : ""}`
-      : c.state === "missing" ? `<span class="dot quiet"></span>Not cloned yet`
-      : `<span class="dot bad"></span><span class="bad">Failed</span>`;
-    const rows = [kv("Path", `<span class="mono">${esc(repoPath(r))}</span>`)];
-    if (r.branch) rows.push(kv("Branch", esc(r.branch)));
-    rows.push(kv("Clone", state));
-    if (c && c.head) rows.push(kv("Commit", `<span class="mono">${esc(String(c.head).slice(0, 7))}</span>`));
-    if (c && c.fetched_at) rows.push(kv("Fetched", esc(short(c.fetched_at))));
-    const err = c && c.state === "error" && c.error ? `<div class="tcard"><div class="eterm sel-text">${esc(c.error)}</div></div>` : "";
-    const wts = c && c.worktrees && c.worktrees.length
-      ? `<div class="tcard"><div class="tcard-h"><b>Worktrees</b></div>${c.worktrees.map((w) => `<div class="kv"><span class="k mono">${esc(w.path)}</span><span class="v">${w.agent ? "@" + esc(w.agent) : ""}</span></div>`).join("")}</div>` : "";
-    return `<div class="scroll"><div class="tdetail">
-<div class="thead">${sqIcon("branch", c && c.state === "error" ? "var(--red-icon)" : "#3a3a3c", big)}<div class="tb"><div class="tt">${esc(repoName(r))}</div><div class="tsub">${esc(String(r.url).replace(/^https?:\/\//, ""))}</div></div><button class="pbtn small red" data-act="del-repo">Remove</button></div>
-<div class="tcard">${rows.join("")}</div>${err}${wts}
-</div></div>`;
+  // Settings > Plugins: the switches (the environment's for the plugins it lists, the runner's for the rest).
+  function pluginsGroup() {
+    if (!S.plugins) return "";
+    const rows = [...S.plugins].sort((a, b) => a.display.localeCompare(b.display)).map((p) => `<div class="erow">${appIcon(p, rowSize())}<span class="en grow">${esc(p.display)}</span>${sw(p.enabled, "toggle-tile", p.name)}</div>`).join("");
+    return group("Plugins", `<div class="egrid">${rows}</div>`);
   }
-  const RUNTIME = { claude_code: "Claude Code", agy: "Antigravity", node: "Node" };
+  const RUNTIME = { claude_code: "Claude Code", agy: "Antigravity", codex: "Codex", node: "Node" };
   function fieldRow(key, label, icon, bg) {
     const v = fieldGet(key);
     const editing = S.field === key;
@@ -1282,9 +1531,9 @@ ${contentsCard(p)}
   function renderSettings() {
     if (!S.env) return S.envError ? empty("Environment Unavailable", S.envError) : loading();
     const b = envBody();
-    const rt = Object.assign({ claude_code: "", agy: "", node: "" }, b.runtime || {});
+    const rt = Object.assign({ claude_code: "", agy: "", codex: "", node: "" }, b.runtime || {});
     const runtime = Object.keys(rt).map((k) => fieldRow(`runtime.${k}`, RUNTIME[k] || k, "box", "#8e8e93")).join("");
-    // Exits are secret-store items ("Agentix Egress <name>"), the first preferred.
+    // Exits are configured secret item names, the first preferred.
     const outs = (b.egress && b.egress.outbounds) || [];
     const exits = outs.map((name, i) => {
       const e = S.envStatus && S.envStatus.egress && S.envStatus.egress[name];
@@ -1299,36 +1548,184 @@ ${contentsCard(p)}
       return `<div class="erow">${del}${sqIcon("key", "#f5b400", rowSize())}<div class="eb"><span class="en">${esc(sc.item)}</span>${bad ? `<span class="es"><span class="bad">${esc(secretError(got.error))}</span></span>` : to ? `<span class="es${sc.file || typeof sc.env === "string" ? " mono" : ""}">${esc(to)}</span>` : ""}</div></div>`;
     }).join("");
     const addSecret = S.secretsEdit ? `<div class="erow">${sqIcon("plus", "var(--blue)", rowSize())}<input id="secretin" class="ein" placeholder="1Password item" autocomplete="off" autocapitalize="off" spellcheck="false"></div>` : "";
-    // Claude accounts sign in with a setup-token kept in 1Password (cloud-move#25).
-    const accounts = (b.claude_accounts || []).map((a) => {
-      const got = ((S.envStatus && S.envStatus.secrets) || {})[`claude:${a.id}`];
-      const sub = got && got.state === "error" ? `<span class="bad">${esc(secretError(got.error))}</span>` : esc(a.email || a.item || "");
-      return `<div class="erow">${sqIcon("spark", "#d97757", rowSize())}<div class="eb"><span class="en">${esc(a.name || a.id)}</span>${sub ? `<span class="es">${sub}</span>` : ""}</div></div>`;
+    // Unified `accounts` array across engines, with fallback to legacy `agy_accounts` + `claude_accounts`.
+    const rawAccounts = Array.isArray(b.accounts) && b.accounts.length
+      ? b.accounts
+      : [
+          ...(b.agy_accounts || []).map((a) => ({
+            id: a.id, slot: a.id, engine: "antigravity", label: a.usage_name || a.name || a.id,
+            ui_name: a.name || a.id, email: a.email || "", auth: { op_item: a.item || "" },
+          })),
+          ...(b.claude_accounts || []).map((a) => ({
+            id: a.id, slot: a.id, engine: "claude-code", label: a.usage_name || a.name || a.id,
+            ui_name: a.name || a.id, email: a.email || "", auth: { op_item: a.item || "" },
+          })),
+        ];
+    const accounts = rawAccounts.map((a) => {
+      const isAgy = a.engine === "antigravity" || a.engine === "agy";
+      const isCodex = a.engine === "codex" || a.engine === "openai";
+      const slot = a.slot || a.id;
+      const prefix = isAgy ? "agy" : (isCodex ? "codex" : "claude");
+      const got = ((S.envStatus && S.envStatus.secrets) || {})[`${prefix}:${slot}`];
+      const item = (a.auth && a.auth.op_item) || a.item || "";
+      const sub = got && got.state === "error"
+        ? `<span class="bad">${esc(secretError(got.error))}</span>`
+        : esc(a.email || item || "");
+      const color = isAgy ? "var(--blue)" : (isCodex ? "#10a37f" : "#d97757");
+      return `<div class="erow">${sqIcon("spark", color, rowSize())}<div class="eb"><span class="en">${esc(a.ui_name || a.name || a.label || slot)}</span>${sub ? `<span class="es">${sub}</span>` : ""}</div></div>`;
     }).join("");
     const edit = `<button class="link" data-act="secrets-edit">${S.secretsEdit ? "Done" : "Edit"}</button>`;
     const when = S.env.updated ? `Version ${S.env.version}, edited ${esc(short(S.env.updated / 1000))}${S.env.by ? ` by ${esc(S.env.by)}` : ""}` : "";
     return `<div class="elist settings">${envLine()}
 ${group("General", fieldRow("machine", "Machine Name", "cpu", "#5856d6") + fieldRow("timezone", "Time Zone", "clock", "#ff9500"))}
+${accounts ? group("Accounts", accounts) : ""}
+${reposGroup()}
+${pluginsGroup()}
 ${group("Git", fieldRow("git.name", "Name", "person", "#34c759") + fieldRow("git.email", "Email", "chat", "#34c759"))}
 ${group("Runtime", runtime)}
-${accounts ? group("Claude Accounts", accounts) : ""}
 ${group("Network", exits)}
 ${group("Secrets", (secrets || (S.secretsEdit ? "" : `<div class="erow"><span class="ev none">None</span></div>`)) + addSecret, edit, "Read from 1Password when the environment starts.")}
 ${when ? `<div class="efoot center">${when}</div>` : ""}
 </div>`;
   }
 
+
+  // ---- Render: Usage ----------------------------------------------------------------------------
+  // Runtime > Usage (the user, 2026-12-15): each account's limit as a tile, and what each agent used over a day
+  // or a week, split by engine, with the plugins it called. The numbers are drawn, nothing is picked out.
+  // An agent's share is what its model calls would cost on the metered API, so a long conversation's cache
+  // reads do not outweigh everything else and the three engines add up.
+  const ENGINES = { claude: ["Claude", "#d97757"], codex: ["Codex", "#10a37f"], antigravity: ["Antigravity", "var(--blue)"] };
+  const engineOf = (e) => ENGINES[e] || [e || "Other", "var(--ink4)"];
+  const share = (x) => (x >= 0.995 ? "100%" : x > 0 && x < 0.01 ? "<1%" : `${Math.round(x * 100)}%`);
+  const quotaTint = (r) => (r < 0.15 ? "var(--red-icon)" : r < 0.4 ? "var(--orange)" : "var(--blue)");
+  const WEEKDAY = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+  const resetWords = (t) => { if (!t) return ""; const d = toDate(t); return `Resets ${daysAgo(d) === 0 ? "today" : WEEKDAY[d.getDay()]} ${hm(d)}`; };
+  const AGENT_ROWS = 12;
+  async function loadUsage() {
+    const days = S.usageDays;
+    const accounts = get("/v1/usage").then((u) => { S.usage = u; S.usageError = null; }, (e) => { if (!S.usage) S.usageError = e.message; });
+    const agents = get(`/v1/usage/agents?days=${days}`).then((u) => { S.agentUse[days] = u; S.agentUseError = null; }, (e) => { if (!S.agentUse[days]) S.agentUseError = e.message; });
+    await Promise.all([accounts.then(() => S.tab === "usage" && render()), agents.then(() => S.tab === "usage" && render())]);
+  }
+  // One tile per account: the limit with the least left, large, and the others in a line under it.
+  function accountTile(a) {
+    const lims = (a.limits || []).filter((l) => l.key && !l.disabled);
+    if (a.error || !lims.length) return `<div class="atile"><div class="an"><span class="en">${esc(a.name)}</span></div><div class="ae">${esc(a.error || "No limits")}</div></div>`;
+    const low = lims.reduce((m, l) => (l.remaining < m.remaining ? l : m));
+    const left = Math.max(0, Math.min(1, low.remaining));
+    const others = lims.filter((l) => l !== low).map((l) => `${esc(l.title)} ${share(Math.max(0, l.remaining))}`).join(", ");
+    return `<div class="atile${a.stale ? " stale" : ""}"><div class="an"><span class="en">${esc(a.name)}</span><span class="al">${esc(low.title)}</span></div><div class="av">${share(left)}<small>left</small></div><span class="ebar"><i style="width:${(left * 100).toFixed(1)}%;background:${quotaTint(left)}"></i></span><div class="as">${esc(resetWords(low.reset) || a.plan || "")}</div>${others ? `<div class="as">${others}</div>` : ""}</div>`;
+  }
+  function usageAccounts() {
+    const u = S.usage;
+    const body = u ? ((u.accounts || []).map(accountTile).join("") || `<div class="atile"><div class="ae">No accounts</div></div>`)
+      : `<div class="atile">${S.usageError ? `<div class="ae">${esc(S.usageError)}</div>` : `<span class="spinner sm"></span>`}</div>`;
+    return `<div class="egroup"><div class="ehead"><span>Accounts</span></div><div class="atiles">${body}</div></div>`;
+  }
+  function agentPlugins(a) {
+    const pl = (a.plugins || []).slice(0, 3);
+    return pl.length ? `<span class="apl">${pl.map(([name]) => appIcon(pluginOf(name) || { name }, S.narrow ? 18 : 16)).join("")}</span>` : "";
+  }
+  function usageAgents() {
+    const seg = (d, label) => `<button class="seg${S.usageDays === d ? " on" : ""}" data-act="usage-days" data-v="${d}">${label}</button>`;
+    const period = `<span class="useg">${seg(1, "Today")}${seg(7, "7 Days")}</span>`;
+    const u = S.agentUse[S.usageDays];
+    const head = `<div class="ehead"><span>Agents</span>${period}</div>`;
+    if (!u) return `<div class="egroup">${head}<div class="ecard"><div class="erow">${S.agentUseError ? `<span class="ev bad">${esc(S.agentUseError)}</span>` : `<span class="spinner sm"></span>`}</div></div></div>`;
+    const list = (u.agents || []).filter((a) => a.cost > 0).sort((a, b) => b.cost - a.cost);
+    const total = list.reduce((t, a) => t + a.cost, 0);
+    if (!total) return `<div class="egroup">${head}<div class="ecard"><div class="erow"><span class="ev none">No usage</span></div></div></div>`;
+    const byEngine = {};
+    for (const a of list) byEngine[a.engine] = (byEngine[a.engine] || 0) + a.cost;
+    const engines = Object.entries(byEngine).sort((a, b) => b[1] - a[1]);
+    const split = `<div class="ecard usplit"><div class="ustack">${engines.map(([e, c]) => `<i style="flex:${c};background:${engineOf(e)[1]}"></i>`).join("")}</div><div class="ulegend">${engines.map(([e, c]) => `<span><i style="background:${engineOf(e)[1]}"></i>${esc(engineOf(e)[0])} ${share(c / total)}</span>`).join("")}</div></div>`;
+    // The long tail folds into one row that opens in place; its share is not a peer of the bars above.
+    const top = S.agentsAll ? list : list.slice(0, AGENT_ROWS), rest = S.agentsAll ? [] : list.slice(AGENT_ROWS);
+    const max = top[0].cost;
+    const bar = (a) => `<span class="ebar"><i style="width:${Math.max(1, a.cost / max * 100).toFixed(1)}%;background:${engineOf(a.engine)[1]}"></i></span>`;
+    const restCost = rest.reduce((t, a) => t + a.cost, 0);
+    const restLabel = `${rest.length} other ${rest.length === 1 ? "agent" : "agents"}`;
+    let rows;
+    if (S.narrow) {
+      rows = top.map((a) => `<div class="uq agent"><span class="k">${esc(a.name || a.id)}</span><span class="p">${share(a.cost / total)}</span>${bar(a)}</div>`).join("")
+        + (rest.length ? `<div class="uq agent rest tap" data-act="usage-all"><span class="k">${restLabel}</span><span class="p">${share(restCost / total)}</span></div>` : "");
+      return `<div class="egroup">${head}${split}<div class="ecard ulist">${rows}</div></div>`;
+    }
+    rows = top.map((a) => `<tr><td><span class="pcell"><i class="edot" style="background:${engineOf(a.engine)[1]}"></i><span class="pn">${esc(a.name || a.id)}</span></span></td><td class="ushare">${bar(a)}<span class="fpct">${share(a.cost / total)}</span></td><td>${agentPlugins(a)}<span class="pcalls">${a.calls ? a.calls.toLocaleString("en") : ""}</span></td></tr>`).join("")
+      + (rest.length ? `<tr class="rest" data-act="usage-all"><td>${restLabel}</td><td class="ushare"><span class="ebar gap"></span><span class="fpct">${share(restCost / total)}</span></td><td></td></tr>` : "");
+    return `<div class="egroup">${head}${split}<div class="ecard"><table class="ptab utab"><thead><tr><th>Agent</th><th>Share</th><th>Plugin calls</th></tr></thead><tbody>${rows}</tbody></table></div></div>`;
+  }
+  function renderUsage() {
+    return `<div class="elist usage">${usageAccounts()}${usageAgents()}</div>`;
+  }
+
+  // ---- Render: Processes ------------------------------------------------------------------------
+  // Runtime > Processes (the user, 2026-12-15: "后台运行的，后端内存用量"): what runs on each machine and what it
+  // holds. The machine's memory, swap, load and disk as tiles; memory split by kind of process (the runner,
+  // each engine's hosts, the plugin servers they start, the commands agents run, the environment's services);
+  // a kind opens to its processes. Drawn as measured, nothing marked.
+  const PROC_KINDS = {
+    runner: ["Agentix runner", "var(--ink3)"], antigravity: ["Antigravity", "var(--blue)"], claude: ["Claude Code", "#d97757"],
+    codex: ["Codex", "#10a37f"], mcp: ["Plugin servers", "var(--purple)"], task: ["Agent commands", "var(--orange)"],
+    service: ["Services", "var(--green)"], drive: ["Drive", "#5ac8fa"], other: ["Other", "var(--ink4)"],
+  };
+  const procKind = (k) => PROC_KINDS[k] || [k, "var(--ink4)"];
+  const gb = (b) => (b >= 100 * (1 << 30) ? `${Math.round(b / (1 << 30))} GB` : b >= 1 << 30 ? `${(b / (1 << 30)).toFixed(1)} GB` : `${Math.max(0, Math.round(b / (1 << 20)))} MB`);
+  const ago = (s) => (s < 3600 ? `${Math.max(1, Math.round(s / 60))} min` : s < 86400 ? `${Math.round(s / 3600)} h` : `${Math.round(s / 86400)} d`);
+  async function loadProcs() {
+    try { S.procs = await get("/v1/processes"); S.procsError = null; } catch (e) { if (!S.procs) S.procsError = e.message; }
+    if (S.tab === "processes") render();
+  }
+  function machineTile(name, big, small, frac, sub) {
+    return `<div class="atile"><div class="an"><span class="en">${esc(name)}</span></div><div class="av">${esc(big)}<small>${esc(small)}</small></div>${frac != null ? `<span class="ebar"><i style="width:${(Math.max(0, Math.min(1, frac)) * 100).toFixed(1)}%"></i></span>` : ""}${sub ? `<div class="as">${esc(sub)}</div>` : ""}</div>`;
+  }
+  function procItems(g) {
+    return g.items.map((i) => `<div class="pitem"><span class="pn">${esc(i.name)}${i.count > 1 ? ` <span class="pcount">×${i.count}</span>` : ""}</span><span class="pd">${esc(i.detail || "")}</span><span class="pm">${gb(i.rss)}</span><span class="pc">${i.cpu ? `${Math.round(i.cpu)}%` : ""}</span><span class="pa">${ago(i.age)}</span></div>`).join("");
+  }
+  function renderProcesses() {
+    if (!S.procs) return S.procsError ? empty("Processes Unavailable", S.procsError) : loading();
+    const ms = S.procs.machines || [];
+    if (!ms.length) return empty("No Machines");
+    const m = ms.find((x) => x.machine === S.procMachine) || ms[0];
+    const pick = ms.length > 1 ? `<span class="useg">${ms.map((x) => `<button class="seg${x === m ? " on" : ""}" data-act="proc-machine" data-v="${esc(x.machine)}">${esc(x.machine)}</button>`).join("")}</span>` : "";
+    const mem = m.memory || {}, used = (mem.total || 0) - (mem.available || 0), swapUsed = (mem.swap_total || 0) - (mem.swap_free || 0);
+    const tiles = [
+      machineTile("Memory", gb(used).split(" ")[0], ` ${gb(used).split(" ")[1]} of ${gb(mem.total || 0)}`, mem.total ? used / mem.total : null, ""),
+      mem.swap_total ? machineTile("Swap", gb(swapUsed).split(" ")[0], ` ${gb(swapUsed).split(" ")[1]} of ${gb(mem.swap_total)}`, swapUsed / mem.swap_total, "") : "",
+      machineTile("Load", (m.load || [0])[0].toFixed(1), ` on ${m.cpus} cores`, m.cpus ? (m.load || [0])[0] / m.cpus : null, m.load && !S.narrow ? `${m.load[1].toFixed(1)} over 5 min, ${m.load[2].toFixed(1)} over 15` : ""),
+      m.disk ? machineTile("Disk", gb(m.disk.used).split(" ")[0], ` ${gb(m.disk.used).split(" ")[1]} of ${gb(m.disk.total)}`, m.disk.used / m.disk.total, "") : "",
+    ].join("");
+    const groups = (m.groups || []).filter((g) => g.rss > 0).sort((a, b) => b.rss - a.rss);
+    const total = groups.reduce((t, g) => t + g.rss, 0) || 1;
+    const max = groups.length ? groups[0].rss : 1;
+    const split = `<div class="ecard usplit"><div class="ustack">${groups.map((g) => `<i style="flex:${g.rss};background:${procKind(g.kind)[1]}"></i>`).join("")}</div><div class="ulegend">${groups.map((g) => `<span><i style="background:${procKind(g.kind)[1]}"></i>${esc(procKind(g.kind)[0])} ${gb(g.rss)}</span>`).join("")}</div></div>`;
+    const bar = (g) => `<span class="ebar"><i style="width:${Math.max(1, g.rss / max * 100).toFixed(1)}%;background:${procKind(g.kind)[1]}"></i></span>`;
+    let list;
+    if (S.narrow) {
+      list = `<div class="ecard ulist">${groups.map((g) => { const open = S.procOpen.has(g.kind); return `<div class="uq agent tap" data-act="proc-group" data-v="${esc(g.kind)}"><span class="k">${esc(procKind(g.kind)[0])} <span class="pcount">×${g.count}</span></span><span class="p">${gb(g.rss)}</span>${bar(g)}</div>${open ? `<div class="pitems">${procItems(g)}</div>` : ""}`; }).join("")}</div>`;
+    } else {
+      list = `<div class="ecard"><table class="ptab utab"><thead><tr><th>Kind</th><th>Memory</th><th>CPU</th><th>Processes</th></tr></thead><tbody>${groups.map((g) => {
+        const open = S.procOpen.has(g.kind);
+        const row = `<tr class="prow${open ? " open" : ""}" data-act="proc-group" data-v="${esc(g.kind)}"><td><span class="pcell"><i class="edot" style="background:${procKind(g.kind)[1]}"></i><span class="pn">${esc(procKind(g.kind)[0])}</span></span></td><td class="ushare">${bar(g)}<span class="fpct wide">${gb(g.rss)}</span></td><td>${g.cpu ? `${Math.round(g.cpu)}%` : ""}</td><td>${g.count}</td></tr>`;
+        return open ? `${row}<tr class="pexp"><td colspan="4"><div class="pitems">${procItems(g)}</div></td></tr>` : row;
+      }).join("")}</tbody></table></div>`;
+    }
+    return `<div class="elist usage">
+<div class="egroup"><div class="ehead"><span>${esc(m.machine)}</span>${pick}</div><div class="atiles">${tiles}</div></div>
+<div class="egroup"><div class="ehead"><span>Memory by Kind</span></div>${split}${list}</div>
+</div>`;
+  }
+
   // ---- Render orchestration ---------------------------------------------------------------------
   const topEl = $("#top");
   function listHtml() {
-    if (S.page === "instructions") return renderInstructionsList();
     if (S.page !== "plugins") return renderMemoryList();
-    return S.tab === "repos" ? renderRepos() : S.tab === "settings" ? renderSettings() : renderPlugins();
+    return S.tab === "settings" ? renderSettings() : S.tab === "usage" ? renderUsage() : S.tab === "processes" ? renderProcesses() : renderPlugins();
   }
   function detailHtml() {
-    if (S.page === "instructions") return renderInstructionsDetail();
     if (S.page !== "plugins") return renderMemoryDetail();
-    return S.tab === "repos" ? renderRepo() : S.tab === "settings" ? "" : renderPlugin();
+    return S.tab === "plugins" && S.narrow ? renderPlugin() : "";
   }
   // Re-rendering keeps focus and caret in the field being typed into.
   function keepFocus(fn) {
@@ -1358,22 +1755,25 @@ ${when ? `<div class="efoot center">${when}</div>` : ""}
     if (s2) s2.scrollLeft = stripLeft == null ? s2.scrollWidth : stripLeft;
   }
   function renderDetail() {
+    if (syncActiveEditor()) return;
     const sc = detailEl.querySelector(".scroll");
     const top = sc ? sc.scrollTop : 0;
     const key = detailKey();
+    destroyEditor();
     put(detailEl, detailHtml());
+    mountEditorIfNeeded();
     const sc2 = detailEl.querySelector(".scroll");
     if (sc2 && key === lastDetailKey) sc2.scrollTop = top;
     lastDetailKey = key;
   }
   let lastDetailKey = "";
-  const detailKey = () => `${S.page}/${S.tab}/${S.pick}/${S.plugin}/${S.repo}`;
+  const detailKey = () => `${S.page}/${S.tab}/${S.pick}/${S.plugin}`;
   function render() {
     document.body.classList.toggle("narrow", S.narrow);
     document.body.classList.toggle("tools", S.page === "plugins");
-    document.body.classList.toggle("mem", S.page === "memory" || S.page === "instructions");
-    // Settings, and Repositories with none listed, are one column without a detail.
-    document.body.classList.toggle("env-settings", S.page === "plugins" && (S.tab === "settings" || (S.tab === "repos" && !!S.env && !(envBody().repos || []).length)));
+    document.body.classList.toggle("mem", S.page === "memory");
+    // Runtime is one column; only the phone's Plugins pushes a detail.
+    document.body.classList.toggle("env-settings", S.page === "plugins" && !(S.tab === "plugins" && S.narrow));
     listEl.style.width = S.narrow || S.page === "plugins" ? "" : "clamp(260px, 32%, 320px)";
     renderList();
     renderDetail();
@@ -1383,12 +1783,12 @@ ${when ? `<div class="efoot center">${when}</div>` : ""}
   // ---- Events -----------------------------------------------------------------------------------
   function pick(v) {
     S.pick = v;
-    const instr = instrOf(v);
-    if (instr && S.instr[v] && S.instr[v].state === "saved") S.instr[v].state = "";
+    const rule = ruleOf(v);
+    if (rule && S.instr[v] && S.instr[v].state === "saved") S.instr[v].state = "";
     if (S.drafts[v] && S.drafts[v].state === "saved") S.drafts[v].state = "";
     render();
-    pushDetail(instr ? instr.name : v === SIDECAR ? "Sidecar" : v === CHANGES ? rangeName(S.range) : prettyName(v));
-    if (instr) refreshInstr(v);
+    pushDetail(rule ? rule.title : v === SIDECAR ? "Sidecar" : v === CHANGES ? rangeName(S.range) : prettyName(v));
+    if (rule) refreshInstr(v);
     else if (v === SIDECAR) refreshStatus();
   }
   function setRange(a, b) {
@@ -1461,13 +1861,54 @@ ${when ? `<div class="efoot center">${when}</div>` : ""}
         ]);
         break;
       }
+      case "rule-more": {
+        const r = ruleOf(S.pick);
+        if (!r) break;
+        const items = [{ label: "Copy Path", icon: "copy", run: () => post({ op: "copy", text: r.path }) }];
+        if (r.deletable) {
+          items.push("-", { label: "Delete Rule…", icon: "trash", danger: true, run: () => confirmDlg(`Delete ${r.title}?`, r.path, "Delete Rule", true, () => deleteRuleItem(r.key)) });
+        }
+        menu(t, items);
+        break;
+      }
+      case "new-rule":
+        S.newRule = S.newRule || { name: "", engines: ["claude", "codex", "gemini"] };
+        render();
+        $("#newrule")?.focus();
+        break;
+      case "usage-days":
+        S.usageDays = Number(v) || 7;
+        render();
+        loadUsage();
+        break;
+      case "proc-group":
+        if (S.procOpen.has(v)) S.procOpen.delete(v); else S.procOpen.add(v);
+        render();
+        break;
+      case "proc-machine": S.procMachine = v; render(); break;
+      case "usage-all":
+        S.agentsAll = true;
+        render();
+        break;
+      case "rule-eng":
+        if (S.newRule) {
+          S.newRule.engines = (v === "all" || v === "both") ? ["claude", "codex", "gemini"] : [v];
+          render();
+          $("#newrule")?.focus();
+        }
+        break;
+      case "create-rule": createRule(); break;
+      case "cancel-new-rule": S.newRule = null; render(); break;
       case "create-file": createFile(); break;
       case "cancel-new": S.newFile = null; render(); break;
       case "plugin": {
-        if (S.plugin !== v) { S.callTool = null; S.shownTool = null; S.openCall = null; }
+        if (!S.narrow) {
+          S.plugin = S.plugin === v ? null : v;
+          renderList(); bindIcons();
+          if (S.plugin) loadPlugin(v);
+          break;
+        }
         S.plugin = v;
-        listEl.querySelectorAll(".tile.on").forEach((el) => el.classList.remove("on"));
-        if (!S.narrow) t.classList.add("on");
         renderDetail(); bindIcons();
         pushDetail((pluginOf(v) || {}).display || v);
         loadPlugin(v);
@@ -1475,20 +1916,9 @@ ${when ? `<div class="efoot center">${when}</div>` : ""}
       }
       case "toggle-tile": { e.stopPropagation(); const p = pluginOf(v); if (p) setEnabled(p.name, !p.enabled); break; }
       case "run-check": runCheck(S.plugin); break;
-      case "toggle-plugin": { const p = pluginOf(S.plugin); if (p) setEnabled(p.name, !p.enabled); break; }
-      case "tool":
-        S.callTool = S.callTool === v ? null : v; S.openCall = null;
-        renderDetail(); loadCalls(S.plugin, S.callTool);
-        break;
-      case "call": S.openCall = S.openCall === v ? null : v; renderDetail(); break;
-      case "repo":
-        S.repo = v;
-        listEl.querySelectorAll(".erow.on").forEach((el) => el.classList.remove("on"));
-        if (!S.narrow) t.classList.add("on");
-        renderDetail();
-        pushDetail(v);
-        break;
-      case "del-repo": removeRepo(S.repo); break;
+      case "add-repo": S.adding = ""; render(); $("#repoin")?.focus(); break;
+      case "repos-edit": S.reposEdit = !S.reposEdit; render(); break;
+      case "del-repo": removeRepo(v); break;
       case "field":
         S.field = v; render();
         { const el = $("#fieldin"); if (el) { el.focus(); el.setSelectionRange(el.value.length, el.value.length); } }
@@ -1516,23 +1946,14 @@ ${when ? `<div class="efoot center">${when}</div>` : ""}
       searchTimer = setTimeout(() => { searchTimer = 0; renderList(); }, 100);
     }
     else if (t.id === "newfile") S.newFile = t.value;
+    else if (t.id === "newrule" && S.newRule) S.newRule.name = t.value;
     else if (t.id === "repoin") S.adding = t.value;
-    else if (t.id === "mdtext") {
-      const f = fileAt(t.dataset.v);
-      const bd = $("#mdbackdrop");
-      if (bd) bd.innerHTML = highlightMarkdown(t.value, { ...fileChangeSets(f, t.value), frontmatter: true });
-      scheduleFileSave(t.dataset.v, t.value);
-    }
-    else if (t.id === "instrtext") {
-      const bd = $("#instrbackdrop");
-      if (bd) bd.innerHTML = highlightMarkdown(t.value, { frontmatter: false });
-      scheduleSave(t.dataset.v, t.value);
-    }
   });
   document.addEventListener("keydown", (e) => {
     const t = e.target;
     if (e.key === "Escape") {
-      if (S.newFile != null) { S.newFile = null; render(); }
+      if (S.newRule != null) { S.newRule = null; render(); }
+      else if (S.newFile != null) { S.newFile = null; render(); }
       else if (t.id === "repoin") { S.adding = null; render(); }
       else if (t.id === "fieldin") { S.field = null; render(); }
       else if (t.id === "secretin") { t.value = ""; t.blur(); }
@@ -1540,7 +1961,8 @@ ${when ? `<div class="efoot center">${when}</div>` : ""}
       return;
     }
     if (e.key === "Enter" && !e.shiftKey) {
-      if (t.id === "newfile") createFile();
+      if (t.id === "newrule") createRule();
+      else if (t.id === "newfile") createFile();
       else if (t.id === "repoin") { e.preventDefault(); addRepo(t.value); }
       else if (t.id === "fieldin") { e.preventDefault(); fieldSet(t.dataset.key, t.value.trim()); }
       else if (t.id === "secretin" && t.value.trim()) {
@@ -1550,8 +1972,7 @@ ${when ? `<div class="efoot center">${when}</div>` : ""}
       }
     }
     if ((e.metaKey || e.ctrlKey) && e.key === "s") {
-      if (t.id === "mdtext") { e.preventDefault(); clearTimeout(fileSaveTimers[t.dataset.v]); saveFileDraft(t.dataset.v); }
-      else if (t.id === "instrtext") { e.preventDefault(); clearTimeout(saveTimers[t.dataset.v]); saveInstr(t.dataset.v); }
+      if (editor && editor.view.hasFocus) { e.preventDefault(); saveEditorNow(); }
     }
   });
 
@@ -1566,7 +1987,7 @@ ${when ? `<div class="efoot center">${when}</div>` : ""}
       if (!ok) return;
       if (path.includes("/")) S.open.add(path.split("/")[0]);
       pick(path);
-      $("#mdtext")?.focus();
+      focusEditor(true);
     });
   }
 
@@ -1586,7 +2007,8 @@ ${when ? `<div class="efoot center">${when}</div>` : ""}
     reply,
     init(o) {
       S.page = o.page || "memory";
-      if (S.page === "plugins" && ["plugins", "repos", "settings"].includes(o.tab)) S.tab = o.tab;
+      if (S.page === "plugins" && ["plugins", "usage", "processes", "settings"].includes(o.tab)) S.tab = o.tab;
+      else if (S.page === "plugins" && o.tab === "repos") S.tab = "settings";
       S.platform = o.platform || "ios";
       S.launch = o.launch || {};
       document.documentElement.dataset.platform = S.platform;
@@ -1595,13 +2017,11 @@ ${when ? `<div class="efoot center">${when}</div>` : ""}
       render();
       const l = S.launch;
       if (S.page === "plugins") {
+        if (S.tab === "usage") loadUsage();
+        if (S.tab === "processes") loadProcs();
         loadEnv();
         loadPlugins().then(() => {
           if (l.plugin) { const p = S.plugins && S.plugins.find((x) => x.name === l.plugin); if (p) $(`[data-act="plugin"][data-v="${CSS.escape(p.name)}"]`)?.click(); }
-        });
-      } else if (S.page === "instructions") {
-        loadInstructions().then(() => {
-          if (l.file && instrOf(l.file)) pick(l.file);
         });
       } else {
         loadMemory().then(() => {
@@ -1617,9 +2037,11 @@ ${when ? `<div class="efoot center">${when}</div>` : ""}
     setTab(v) {
       if (S.page !== "plugins" || S.tab === v) return;
       if (S.pushed) popDetail();
-      S.tab = v; S.searching = false; S.query = ""; S.adding = null; S.field = null; S.secretsEdit = false;
+      S.tab = v; S.searching = false; S.query = ""; S.adding = null; S.field = null; S.secretsEdit = false; S.reposEdit = false;
       render();
-      if (v !== "plugins") loadEnv();
+      if (v === "usage") loadUsage();
+      else if (v === "processes") loadProcs();
+      else if (v !== "plugins") loadEnv();
     },
     command(name) {
       switch (name) {
@@ -1632,13 +2054,16 @@ ${when ? `<div class="efoot center">${when}</div>` : ""}
           if (S.searching) $("#q")?.focus();
           break;
         case "new":
-          if (S.page === "plugins" && S.tab === "repos") {
-            if (S.pushed) popDetail();
+          if (S.page === "plugins" && S.tab === "settings") {
             S.adding = S.adding ?? ""; render(); $("#repoin")?.focus();
           } else if (S.page === "memory") {
             S.newFile = "topics/"; render();
             const el = $("#newfile"); if (el) { el.focus(); el.setSelectionRange(el.value.length, el.value.length); }
           }
+          break;
+        case "refresh":
+          if (S.tab === "usage") loadUsage();
+          else if (S.tab === "processes") loadProcs();
           break;
         case "checkAll":
           for (const p of S.plugins || []) if (p.enabled && p.checkable) runCheck(p.name);

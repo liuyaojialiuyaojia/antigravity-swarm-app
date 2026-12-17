@@ -2,7 +2,8 @@ import os
 import SwiftUI
 import UIKit
 
-// Self-contained mark renderer so it can be shared without reaching app-only types.
+// Compiled into the app and into the notification service extension (NotificationExtension/), which
+// draws the sender's mark on a pushed message. Nothing here may reach app-only types.
 
 /// The marks of agents and conversations: bloubs (github.com/jeremy-prt/bloub, MIT), a filled shape
 /// with two solid white eyes on it. `Web/bloub-data.js` holds one resting frame of bloub's engine per shape
@@ -103,12 +104,11 @@ enum Bloub {
     // Motion (the user, 2026-11-28, after Grok Bot's own design): at rest the eyes look up and to the
     // right and stay still, without blinking. Working, the head turns unhurriedly to look about,
     // overshoots a touch and settles, keeps drifting while it holds, leans the body toward where it looks and gives
-    // a small bob, often blinking as it turns. Watching a background task, it looks down at it and
-    // follows it slowly. Speaking, the bloub becomes three dots that hop like a typing indicator.
+    // a small bob, often blinking as it turns. Speaking, the bloub becomes three dots that hop like a typing indicator.
     // The eyes never stay closed; their shapes change with what the agent does (`Eye`).
-    /// `asking` holds still with its wide face; `stopped` (archived) rests like `still` with a green check badge.
-    enum Motion { case still, asking, stopped, speaking, working, watching
-        var moves: Bool { self == .speaking || self == .working || self == .watching }
+    /// `asking` holds still with its wide face.
+    enum Motion { case still, asking, speaking, working
+        var moves: Bool { self == .speaking || self == .working }
     }
 
     // Eye shapes (the user, after Grok Bot: plain capsule eyes that keep changing shape, like the lenses
@@ -130,7 +130,6 @@ enum Bloub {
     private static let focusFace = both(Eye(top: 0.28, tilt: 0.34, wx: 1.3))       // brows down at the nose
     private static let thinkFace = both(Eye(wx: 1.35, hy: 0.42))                  // a squint
     private static let curiousFace = [Eye(wx: 1.15, hy: 1.12), Eye(top: 0.4, tilt: -0.22, wx: 1.3)]
-    private static let peerFace = both(Eye(bot: 0.34, wx: 1.35, hy: 0.8))          // watching: lower lids up
     private static let happyFace = both(Eye(arc: 0.55, wx: 1.6, hy: 0.7))          // just finished
     private static let askFace = both(Eye(top: 0.04, tilt: -0.24, wx: 1.2, hy: 1.12)) // waiting on you
     private static func mixed(_ a: Face, _ b: Face, _ q: CGFloat) -> Face { zip(a, b).map { $0.mixed(to: $1, q) } }
@@ -141,15 +140,6 @@ enum Bloub {
         if r < 0.79 { return focusFace }
         if r < 0.915 { return thinkFace }
         return rnd(seed, i, 21) < 0.5 ? curiousFace : curiousFace.reversed()
-    }
-    /// Watching (eyes down on a background task) mostly keeps plain eyes, now and then another face.
-    private static func watchingFace(_ seed: UInt32, _ i: Int) -> Face {
-        let r = rnd(seed, i, 22)
-        if r < 0.8 { return plainFace }
-        if r < 0.875 { return peerFace }
-        if r < 0.935 { return thinkFace }
-        if r < 0.99 { return rnd(seed, i, 21) < 0.5 ? curiousFace : curiousFace.reversed() }
-        return focusFace
     }
     /// Seconds of the happy face after a turn ends, before it eases back to plain over 0.4 s.
     static let cheer = 1.6
@@ -206,7 +196,6 @@ enum Bloub {
     /// that overshoot by `back` (0: none), and a drift of `drift` while holding.
     private struct Saccades { let hold: Double, spread: Double, turn: Double, back: Double, drift: Double }
     private static let working = Saccades(hold: 0.9, spread: 1.4, turn: 0.65, back: 0.6, drift: 1)
-    private static let watching = Saccades(hold: 2.2, spread: 1.4, turn: 0.8, back: 0, drift: 0.5)
 
     /// A stable small seed for a mark, so marks side by side don't move in step.
     static func seed(_ key: String) -> UInt32 {
@@ -239,36 +228,24 @@ enum Bloub {
     private static func lid(_ q: Double) -> CGFloat {
         q < 0 || q > 1 ? 1 : CGFloat(q < 0.45 ? 1 - q / 0.45 : (q - 0.45) / 0.55)
     }
-    private static let watchingBlinkSlot = 4.6
-
-    private static func blink(_ motion: Motion, seed: UInt32, at t: Double) -> CGFloat {
-        if motion == .working {
-            // most turns blink, in the first lane after the turn starts (which can fall in the next hold)
-            let (i, _, s0) = slot(working, seed: seed, at: t)
-            var out: CGFloat = rnd(seed, i, 11) < 0.6 ? lid((t - inLane(seed, s0)) / blinkTime) : 1
-            let p0 = slot(working, seed: seed, at: s0 - 0.01).start
-            if rnd(seed, i - 1, 11) < 0.6 { out = min(out, lid((t - inLane(seed, p0)) / blinkTime)) }
-            return out
-        }
-        // watching: one blink in most slots
-        let len = watchingBlinkSlot
-        let i = Int(floor(t / len))
-        guard rnd(seed, i, 12) <= 0.85 else { return 1 }
-        return lid((t - inLane(seed, Double(i) * len + 0.2 + rnd(seed, i, 13) * (len - 3.8))) / blinkTime)
+    private static func blink(_ seed: UInt32, at t: Double) -> CGFloat {
+        // most turns blink, in the first lane after the turn starts (which can fall in the next hold)
+        let (i, _, s0) = slot(working, seed: seed, at: t)
+        var out: CGFloat = rnd(seed, i, 11) < 0.6 ? lid((t - inLane(seed, s0)) / blinkTime) : 1
+        let p0 = slot(working, seed: seed, at: s0 - 0.01).start
+        if rnd(seed, i - 1, 11) < 0.6 { out = min(out, lid((t - inLane(seed, p0)) / blinkTime)) }
+        return out
     }
 
     /// The mark at time `t`. `safe` pulls a gaze back until the eyes fit inside the face.
     static func pose(_ motion: Motion, seed: UInt32, at t: Double, safe: (CGPoint) -> CGPoint) -> Pose {
-        let s: Saccades
         switch motion {
-        case .working: s = working
-        case .watching: s = watching
+        case .working: break
         case .asking: return Pose(face: askFace)
-        case .stopped: return Pose()
         default: return Pose()
         }
+        let s = working
         let target = { (i: Int) -> CGPoint in
-            if motion == .watching { return i % 2 != 0 ? CGPoint(x: -14, y: -28) : CGPoint(x: 14, y: -26) }
             // anywhere on the face, but no further from straight ahead than the resting look (40 degrees)
             var p = CGPoint(x: -38 + rnd(seed, i, 6) * 76, y: -30 + rnd(seed, i, 7) * 68)
             let r = hypot(p.x, p.y)
@@ -283,34 +260,31 @@ enum Bloub {
         let dYaw = CGFloat((3.5 * sin(t * 1.64 + ph) + 1.5 * sin(t * 3.9 + ph * 2)) * s.drift)
         let dPitch = CGFloat((2.5 * sin(t * 1.3 + ph * 3) + 1.2 * sin(t * 3.2 + ph)) * s.drift)
         let gaze = CGPoint(x: a.x + (b.x - a.x) * k + dYaw, y: a.y + (b.y - a.y) * k + dPitch)
-        let pick = motion == .watching ? watchingFace : workingFace
-        let face = mixed(pick(seed, i - 1), pick(seed, i), CGFloat(1 - pow(1 - min(1, f / (motion == .watching ? 0.5 : 0.3)), 3)))
-        let open = blink(motion, seed: seed, at: t)
+        let face = mixed(workingFace(seed, i - 1), workingFace(seed, i), CGFloat(1 - pow(1 - min(1, f / 0.3), 3)))
+        let open = blink(seed, at: t)
 
         // Soft Breathing motion (the user picked S1 original speed × 0.75 softness, 2026-12-06):
         // Keeps the original responsive eye cadence while adding calm 2.0 s area-preserving
         // breathing, single-pass plush turn squish (zero rubbery ringing), subtle soft follow-through
         // tilt/shear, and blink-coupled micro-squish. Identical math to `Web/bloub.js`.
-        let isWatch = motion == .watching
-        let watchScale = isWatch ? 0.55 : 1.0
         let qBody = CGFloat(smoothstep((f - 0.06) / 0.72))
         let bodyYaw = a.x + (b.x - a.x) * qBody
         let bodyPitch = a.y + (b.y - a.y) * qBody
         let turnDir = max(-1.0, min(1.0, Double(b.x - a.x) / 36.0))
         let turnMag = min(1.0, hypot(Double(b.x - a.x), Double(b.y - a.y)) / 34.0)
 
-        let breath = 0.036 * (isWatch ? 0.7 : 1.0) * sin(t * .pi + ph)
-        let tSquish = 0.0525 * (0.5 + 0.5 * turnMag) * watchScale * plushPress(f - 0.024, 0.72)
+        let breath = 0.036 * sin(t * .pi + ph)
+        let tSquish = 0.0525 * (0.5 + 0.5 * turnMag) * plushPress(f - 0.024, 0.72)
         let bSquish = Double(1 - open) * 0.027
         let sq = breath + tSquish + bSquish
 
-        let fluidSway = 0.675 * (isWatch ? 0.55 : 1.0) * cos(t * .pi + ph)
+        let fluidSway = 0.675 * cos(t * .pi + ph)
         let dyaw = Double(bodyYaw - rest.x)
         let dpitch = Double(bodyPitch - rest.y)
-        let shear = dyaw * 0.04875 * watchScale
-            + turnDir * 1.5 * watchScale * plushPress(f - 0.015, 0.72)
+        let shear = dyaw * 0.04875
+            + turnDir * 1.5 * plushPress(f - 0.015, 0.72)
             + fluidSway
-        let rot = max(-3.75, min(3.75, dyaw * 0.0825 * watchScale)) + fluidSway * 0.3
+        let rot = max(-3.75, min(3.75, dyaw * 0.0825)) + fluidSway * 0.3
 
         return Pose(gaze: gaze, lid: open,
                     lean: CGPoint(x: CGFloat(dyaw * 0.146), y: CGFloat(-dpitch * 0.100375)),
@@ -840,7 +814,8 @@ extension Look {
     /// An agent's shape, from its id.
     static func firstWorkerShape(_ key: String) -> String { Bloub.workerShapes[IconPalette.hash(key) % Bloub.workerShapes.count] }
 
-    /// The mark of a message sender: the same picks as the app's `Looks`.
+    /// The mark of a pushed message's sender, from the fields the runner sends (`MessageSender`):
+    /// the same picks as the app's `Looks`. An agent's `key` is its id, everything else's its conversation.
     static func sender(key: String, member: Bool, role: String?, shape: String?, face: String?, color: String?) -> Look {
         Look(shape: Bloub.valid(shape: shape) ?? (member && role != "coordinator" ? firstWorkerShape(key) : Bloub.round),
              face: Bloub.valid(face: face) ?? autoFace(key),

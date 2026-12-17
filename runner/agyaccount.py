@@ -15,7 +15,7 @@ real home except the handful of paths that must be its own:
 Everything that makes an agent what it is stays shared through the symlinks: the conversation databases and
 brain under ~/.gemini/antigravity-cli, the plugins, skills, rules and MCP config under ~/.gemini/config,
 ~/.gemini/AGENTS.md and ~/AGENTS.md, and every other dotfile and directory of the real home (~/.env, the
-secret store config, ~/workspace, ~/artifacts, ~/projects). A shell command an agent runs sees the shim as its
+1Password config, ~/workspace, ~/artifacts, ~/projects). A shell command an agent runs sees the shim as its
 home, and each path resolves through the symlink to the real one.
 
 Config: ~/.local/share/agentix/agy-accounts.json, a list of {id, name, usage_name, email, home}, the same
@@ -34,16 +34,20 @@ import json
 import os
 import sys
 
-HOME = os.path.expanduser("~")
+import accounts as _accounts
+
+HOME = _accounts.real_home()
 STATE = os.path.join(HOME, ".local", "share", "agentix")
-ACCOUNTS_FILE = os.path.join(STATE, "agy-accounts.json")
+_DEFAULT_ACCOUNTS_FILE = os.path.join(STATE, "agy-accounts.json")
+ACCOUNTS_FILE = _DEFAULT_ACCOUNTS_FILE
 SHIMS = os.path.join(HOME, ".agy-accounts")
 AGY_BIN = os.path.join(HOME, ".local", "bin", "agy")
-DEFAULT = {"id": "antigravity", "name": "Antigravity", "usage_name": "Antigravity", "email": "", "home": None}
+DEFAULT = {"id": "antigravity", "account_id": "agy:default", "engine": "antigravity",
+           "name": "Antigravity", "usage_name": "Antigravity", "email": "", "home": None}
 
 # What an extra account keeps to itself, relative to its home. Everything else is a symlink to the real
 # home. The directories are created empty, so it is plain they are the account's own; the files are left
-# for agy to write (the login is put there by the runtime's bootstrap, from secret store).
+# for agy to write (the login is put there by the runtime's bootstrap, from 1Password).
 PRIVATE_DIRS = (
     ".gemini/antigravity-cli/log",
     ".gemini/antigravity-cli/cache",            # holds the account's own project ids
@@ -53,7 +57,7 @@ PRIVATE_DIRS = (
     ".gemini/antigravity-cli/presence",
     ".gemini/antigravity-cli/persistent_terminals",
     ".config/antigravity",                      # credential-user-scope, written at sign-in
-    ".config/op",                               # secret store CLI refuses a symlinked ~/.config/op
+    ".config/op",                               # 1Password CLI refuses a symlinked ~/.config/op
 )
 PRIVATE_FILES = (
     ".gemini/antigravity-cli/antigravity-oauth-token",   # the Google login: the whole point of the shim
@@ -72,6 +76,9 @@ SKIP = (".gemini/antigravity-cli/conversation_summaries.db-wal",
 
 def accounts():
     """Every configured account, the default login first. One account when the file is missing or unusable."""
+    if ACCOUNTS_FILE == _DEFAULT_ACCOUNTS_FILE:
+        items = _accounts.accounts_for("antigravity", home=HOME)
+        return [_accounts.to_legacy_agy(a) for a in items] or [dict(DEFAULT)]
     try:
         with open(ACCOUNTS_FILE, encoding="utf-8") as f:
             raw = json.load(f)
@@ -79,28 +86,26 @@ def accounts():
         raw = None
     out = []
     if isinstance(raw, list):
-        for entry in raw:
-            if not isinstance(entry, dict) or not str(entry.get("id") or "").strip():
-                continue
-            aid = str(entry["id"]).strip()
-            name = str(entry.get("name") or aid)
-            home = os.path.expanduser(entry["home"]) if entry.get("home") else None
-            out.append({"id": aid, "name": name,
-                        "usage_name": str(entry.get("usage_name") or name),
-                        "email": str(entry.get("email") or ""), "home": home})
+        used = set()
+        for i, entry in enumerate(raw):
+            norm = _accounts.normalize_entry(entry, default_engine="antigravity", home=HOME,
+                                             used_ids=used, is_first_for_engine=(i == 0))
+            if norm:
+                out.append(_accounts.to_legacy_agy(norm))
     return out or [dict(DEFAULT)]
 
 
 def find(account=None):
-    """Look up a configured account by id, returning None if a specific non-default id is not configured.
+    """Look up a configured account by slot id or canonical account_id, returning None if unknown.
     None / `antigravity` / `agy` resolves to the default (first) account."""
     if isinstance(account, dict):
         return account
     found = accounts()
     if not account or account in ("antigravity", "agy"):
         return found[0]
+    low = str(account).strip().lower()
     for acc in found:
-        if acc["id"] == account:
+        if acc["id"] == account or (acc.get("account_id") and acc["account_id"].lower() == low):
             return acc
     return None
 
@@ -121,10 +126,10 @@ def ids():
 
 
 def env(account=None, base=None):
-    """The environment an agy process of this account runs in: its own HOME, with the shim refreshed first
-    so a directory added to the real home since it was built is reachable."""
+    """The environment an agy process of this account runs in: scrubbed of any leaked parent engine/account
+    vars, with its own HOME shim refreshed so directories added to the real home stay reachable."""
     acc = by_id(account)
-    out = dict(os.environ if base is None else base)
+    out = _accounts.scrub_engine_env(os.environ if base is None else base)
     shim = acc.get("home")
     if not shim:
         return out
@@ -195,7 +200,10 @@ def main(argv):
         if len(argv) < 3:
             sys.stderr.write("usage: agyaccount.py exec <account-id> [args ...]\n")
             return 2
-        acc = by_id(argv[2])
+        acc = find(argv[2])
+        if acc is None:
+            sys.stderr.write("error: unknown Antigravity account %r (available: %s)\n" % (argv[2], ", ".join(ids())))
+            return 2
         os.execve(AGY_BIN, [AGY_BIN] + argv[3:], env(acc))
     else:
         sys.stderr.write(__doc__.split("As a command:", 1)[-1].strip() + "\n")

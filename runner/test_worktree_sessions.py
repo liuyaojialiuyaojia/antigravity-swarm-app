@@ -129,7 +129,6 @@ class WorktreeRunnerIntegrationTest(unittest.TestCase):
                 "do work",
                 "~/worktrees/w-agy/infra",
                 agent="w-agy",
-                worker=True,
                 repo="infra",
             )
         expected = (self.home / "worktrees" / "w-agy" / "infra").resolve()
@@ -150,7 +149,6 @@ class WorktreeRunnerIntegrationTest(unittest.TestCase):
                 "~/worktrees/w-cc/infra",
                 engine="claude-code",
                 agent="w-cc",
-                worker=True,
                 repo="infra",
             )
         expected_cc = (self.home / "worktrees" / "w-cc" / "infra").resolve()
@@ -175,7 +173,6 @@ class WorktreeRunnerIntegrationTest(unittest.TestCase):
             self.store.sessions["coord-1"] = coord
             self.store.sessions["worker-1"] = worker
             self.store.sessions["native-sub-1"] = legacy
-            self.store.swarm_of["worker-1"] = "coord-1"
             self.store.board["worker-1"] = "w1"
 
         # Board worker uses its own worktree folder, NOT coordinator's ~/workspace.
@@ -242,7 +239,7 @@ class WorktreeRunnerIntegrationTest(unittest.TestCase):
         self.assertEqual(fake_cc_host.calls[0][0], "session/resume")
         self.assertEqual(fake_cc_host.calls[0][1]["cwd"], str(wt_cc))
 
-    def test_archive_records_archived_at_and_releases_worktree_agy_host(self) -> None:
+    def test_organize_ignores_legacy_archived_and_keeps_visual_fields(self) -> None:
         wt_dir = (self.home / "worktrees" / "w-arch" / "infra").resolve()
         wt_dir.mkdir(parents=True)
         s = runner.Session("sid-arch", "cli")
@@ -251,26 +248,9 @@ class WorktreeRunnerIntegrationTest(unittest.TestCase):
             self.store.sessions[s.id] = s
             self.store.board[s.id] = "w-arch"
 
-        pool = runner.AcpPool(lambda *a: None, lambda *a: None)
-        fake_host = FakeAcp(str(wt_dir))
-        key = pool.key(str(wt_dir), "antigravity")
-        pool.by_folder[key] = fake_host
-
-        with mock.patch.object(runner, "ACP", pool):
-            self.store.organize(s, {"archived": True})
-            # Wait briefly for the daemon thread calling pool.stop_if_idle.
-            for _ in range(50):
-                if fake_host.stopped:
-                    break
-                time.sleep(0.02)
-
-        self.assertTrue(fake_host.stopped)
-        self.assertNotIn(key, pool.by_folder)
-        self.assertGreater(self.store.org["sessions"][s.id].get("archived_at", 0), 0)
-
-        # Unarchiving clears archived_at (and save_org may prune the empty dict).
-        self.store.organize(s, {"archived": False})
-        self.assertNotIn("archived_at", self.store.org["sessions"].get(s.id, {}))
+        self.store.organize(s, {"archived": True, "title": "Renamed"})
+        self.assertEqual(self.store.org["sessions"][s.id].get("title"), "Renamed")
+        self.assertNotIn("archived_at", self.store.org["sessions"][s.id])
 
     def test_link_passes_worktree_cwd_and_repo_without_collapsing_to_workspace(self) -> None:
         posted = []

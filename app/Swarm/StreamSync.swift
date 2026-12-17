@@ -6,6 +6,9 @@ struct StreamWatermarks: Equatable, Sendable {
     /// Maximum sequence gap across a reconnect for which we rewind `seq` and replay missed SSE
     /// events instead of refreshing everything over HTTP. Matches `swarmd` `MAX_REPLAY`.
     static let maxResumeGap = 300
+    /// How far before the list's number a reconnect that cannot resume starts the stream, so the changes between
+    /// the on-screen snapshots (fetched beside the list, so a little older) and the list are not lost.
+    static let reconnectReplay = 100
 
     enum ResetAction: Equatable, Sendable {
         /// Historical reset strictly older than our latest snapshot under the same boot.
@@ -31,6 +34,19 @@ struct StreamWatermarks: Equatable, Sendable {
     ) -> Bool {
         guard loaded, !heldBoot.isEmpty, heldBoot == currentBoot else { return false }
         return currentSeq >= heldSeq && (currentSeq - heldSeq) <= maxGap
+    }
+
+    /// Where a reconnect starts the stream once the list came back at `listSeq`: where it stopped when that resumes,
+    /// otherwise `reconnectReplay` before the list's number (a first load starts at the list).
+    static func reconnectStart(heldSeq: Int, listSeq: Int, resumed: Bool, loaded: Bool) -> Int {
+        if resumed { return heldSeq }
+        return loaded ? max(0, listSeq - reconnectReplay) : listSeq
+    }
+
+    /// Whether a chat fetched beside the list needs fetching again: its snapshot is older than where the stream
+    /// starts, so the stream would not bring what happened in between.
+    func detailBehind(_ id: String, streamFrom: Int) -> Bool {
+        (detailSeq[id] ?? 0) < streamFrom
     }
 
     mutating func recordList(seq: Int) {
@@ -257,12 +273,13 @@ final class EventBatchQueue<Element: Sendable>: @unchecked Sendable {
 
 /// AsyncSequence wrapper around `EventBatchQueue` so `for try await batch in ...` consumes batches
 /// directly without an extra unbounded `AsyncThrowingStream` buffer.
-struct EventBatchStream<Element: Sendable>: AsyncSequence, Sendable {
-    let queue: EventBatchQueue<Element>
+struct EventBatchStream<Item: Sendable>: AsyncSequence, Sendable {
+    typealias Element = [Item]
+    let queue: EventBatchQueue<Item>
 
     struct AsyncIterator: AsyncIteratorProtocol {
-        let queue: EventBatchQueue<Element>
-        mutating func next() async throws -> [Element]? {
+        let queue: EventBatchQueue<Item>
+        mutating func next() async throws -> [Item]? {
             try await queue.next()
         }
     }

@@ -62,7 +62,7 @@ struct PaneSidebarToggle: View {
     }
 }
 
-/// Quiet circular glass `+` menu on Overview for opening a blank webpage on demand.
+/// Quiet circular glass `+` menu on Overview for opening a blank webpage or Remote Desktop session on demand.
 struct PaneOverviewAddMenu: View {
     @Environment(Nav.self) private var nav
     let scopeID: String
@@ -92,13 +92,10 @@ struct PaneOverviewAddMenu: View {
 struct PaneSafariBar: View {
     @Environment(AppModel.self) private var model
     @Environment(Nav.self) private var nav
-    let swarm: SwarmDetail?
     let scopeID: String
     let shown: Nav.Pane
     var column: PaneColumn = .single
-    let reelState: ReelState
     var fileController: FileViewerController? = nil
-    let onBoardScrollTop: () -> Void
     let onArtifactReload: () -> Void
     var onFileReload: () -> Void = {}
     var topPadOverride: CGFloat? = nil
@@ -157,16 +154,19 @@ struct PaneSafariBar: View {
         return agent
     }
 
-    /// Orange on the ⊞ button while the pane shows something other than the Overview (a worker, the Board,
-    /// a page, an artifact, a file) and another worker of the group waits on a question, as on the iPhone's
-    /// ⊞ and the closed pane's (app-bugs#100). The worker shown here asking needs no pointer elsewhere.
+    /// Orange on the ⊞ button while the pane shows a subpage and another peer of the conversation
+    /// waits on a question. The peer shown here asking needs no pointer elsewhere.
     private var askingDot: Color? {
-        guard isSubpage, let swarm else { return nil }
+        guard isSubpage else { return nil }
         var shownIDs: Set<String> = []
         for pane in [shown, nav.agentPane].compactMap({ $0 }) {
             if case .member(let id) = pane { shownIDs.insert(id) }
         }
-        return model.hasAskingWorker(in: swarm.id, besides: shownIDs) ? .orange : nil
+        let asking = model.peers(for: scopeID).contains { p in
+            guard let conv = p.session, !shownIDs.contains(conv) else { return false }
+            return model.agentState(p) == .asking
+        }
+        return asking ? .orange : nil
     }
 
     var body: some View {
@@ -294,11 +294,6 @@ struct PaneSafariBar: View {
         case .members:
             PaneTitle(text: "Overview")
 
-        case .board:
-            PaneBoardCapsule(action: onBoardScrollTop)
-                .macBarAction(active: titlebarInteractive, action: onBoardScrollTop)
-                .macTitlebarInteractive(active: titlebarInteractive)
-
         case .member(let id):
             workerTitle(conversationID: id)
 
@@ -325,32 +320,21 @@ struct PaneSafariBar: View {
             FileCapsule(ref: ref, height: Self.circleSize, fontSize: Self.labelSize,
                         controller: fileController, onReload: onFileReload)
                 .macTitlebarInteractive(active: titlebarInteractive)
-
-        case .reel:
-            ProgressReelCapsule(
-                framesCount: swarm?.frames?.count ?? 0,
-                state: reelState,
-                height: Self.circleSize,
-                fontSize: Self.labelSize
-            )
-            .macTitlebarInteractive(active: titlebarInteractive)
         }
     }
 
     private func agentName(_ agent: Nav.Pane) -> String {
-        guard case .member(let id) = agent else { return agent == .board ? "Board" : "Overview" }
-        let name = swarm?.members.first(where: { $0.conversation == id })?.label
-            ?? model.member(for: id)?.member.label
+        guard case .member(let id) = agent else { return "Overview" }
+        let name = model.peer(for: id, in: scopeID)?.label
             ?? model.summary(id).map { plain($0.title) }
             ?? "Agent"
         return name.count > 16 ? name.prefix(15) + "…" : name
     }
 
     private func workerTitle(conversationID id: String) -> some View {
-        let member = swarm?.members.first(where: { $0.conversation == id })
-            ?? model.member(for: id)?.member
+        let peer = model.peer(for: id, in: scopeID)
         let summary = model.summary(id)
-        let name = member?.label ?? summary.map { plain($0.title) } ?? "Agent"
+        let name = peer?.label ?? summary.map { plain($0.title) } ?? "Agent"
         return ChatHeader(title: name, height: Self.circleSize, fontSize: Self.labelSize)
     }
 }
@@ -1297,29 +1281,5 @@ struct PaneTitle: View {
             .font(.system(size: PaneSafariBar.labelSize + 0.5, weight: .semibold))
             .foregroundStyle(.primary)
             .lineLimit(1)
-    }
-}
-
-/// The Board's title capsule, in the pane's bar and the iPhone drawer: a tap scrolls the Board to
-/// its top.
-struct PaneBoardCapsule: View {
-    let action: () -> Void
-
-    var body: some View {
-        Button(action: action) {
-            HStack(spacing: 6) {
-                Image(systemName: "bubble.left.and.bubble.right")
-                    .font(.system(size: PaneSafariBar.labelSize - 0.5, weight: .medium))
-                    .foregroundStyle(Color.accentColor)
-                Text("Board")
-                    .font(.system(size: PaneSafariBar.labelSize, weight: .semibold))
-                    .foregroundStyle(.primary)
-            }
-            .padding(.horizontal, 14)
-            .frame(height: PaneSafariBar.circleSize)
-            .glassControl(.capsule)
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("Board")
     }
 }

@@ -1,14 +1,14 @@
 import { describe, expect, it } from "vitest";
-import { keepersFirst, mergeCalls, mergeDetail, mergeOverview } from "../src/plugins";
+import { keepersFirst, mergeDetail, mergeOverview } from "../src/plugins";
 
 // 2026-12-03: the Tools page counted only the main machine's calls, so a GCE agent's calls never showed.
 describe("plugin numbers across machines", () => {
   it("adds the calls and keeps the newest check", () => {
     const rows = mergeOverview([
-      ["gce", [{ name: "example-tools", calls: 3, fails: 1, tools_count: 20, check: { ts: 10, ok: true }, recent: [true] }]],
-      ["mac", [{ name: "example-tools", calls: 4, fails: 0, tools_count: 21, check: { ts: 20, ok: false }, recent: [false] }, { name: "only-mac", calls: 1 }]],
+      ["gce", [{ name: "acme-infra", calls: 3, fails: 1, tools_count: 20, check: { ts: 10, ok: true }, recent: [true] }]],
+      ["mac", [{ name: "acme-infra", calls: 4, fails: 0, tools_count: 21, check: { ts: 20, ok: false }, recent: [false] }, { name: "only-mac", calls: 1 }]],
     ]);
-    expect(rows).toEqual([{ name: "example-tools", calls: 7, fails: 1, tools_count: 21, check: { ts: 20, ok: false }, recent: [false], machines: { gce: 3, mac: 4 } }]);
+    expect(rows).toEqual([{ name: "acme-infra", calls: 7, fails: 1, tools_count: 21, check: { ts: 20, ok: false }, recent: [false], machines: { gce: 3, mac: 4 } }]);
   });
 
   it("puts one plugin's tools together", () => {
@@ -24,14 +24,10 @@ describe("plugin numbers across machines", () => {
       ["b", 2, 0, 1, 2, 100, 1],
     ]);
   });
-
-  it("lists the newest calls of every machine", () => {
-    expect(mergeCalls([["gce", [{ ts: 1 }, { ts: 5 }]], ["mac", [{ ts: 3 }]]], 2)).toEqual([{ ts: 5, machine: "gce" }, { ts: 3, machine: "mac" }]);
-  });
 });
 
-// 2026-12-03: the first bug report stored on "the machine that stays on" went to a CodeLab container (it says
-// always_on too, but has a handful of conversations and is suspended at times) rather than cloud-box.
+// 2026-12-03: the first bug report stored on "the machine that stays on" went to a remote training container (it says
+// always_on too, but has a handful of conversations and is suspended at times) rather than the cloud machine.
 describe("which machine keeps reports", () => {
   it("takes the always-on machine with the most conversations", () => {
     const byConversations = [["mac", false], ["gce", true], ["codelab", true]] as [string, boolean][];

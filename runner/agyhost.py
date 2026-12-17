@@ -57,9 +57,17 @@ class Host:
         self.asks = {}  # agy request id -> raw line, until a client answers it
         self.init = None
         self.sessions = {}  # conversation id -> last session/new or session/load result
+        self.touched = set()  # every conversation id ever created/loaded in this agy process (survives session/close)
         self.proc = None
         self.started = time.time()
         self.binary = binary() if self.cmd is AGY else None
+        self.codex_auth_mtime = 0.0
+        codex_home = os.environ.get("CODEX_HOME") or ""
+        if codex_home:
+            try:
+                self.codex_auth_mtime = os.path.getmtime(os.path.join(codex_home, "auth.json"))
+            except OSError:
+                pass
 
     # agy -> client ------------------------------------------------------------------------
 
@@ -134,8 +142,10 @@ class Host:
             self.init = result
         elif method == "session/new" and result.get("sessionId"):
             self.sessions[result["sessionId"]] = result
+            self.touched.add(result["sessionId"])
         elif method in ("session/load", "session/resume") and params.get("sessionId"):
             self.sessions[params["sessionId"]] = result
+            self.touched.add(params["sessionId"])
         elif method == "session/close" and params.get("sessionId"):
             self.sessions.pop(params["sessionId"], None)
         elif method == "session/set_model" and params.get("sessionId") in self.sessions:
@@ -195,10 +205,14 @@ class Host:
                 gen = self.gen
                 hello = {"agyhost": {"pid": self.proc.pid, "host": os.getpid(), "cwd": self.cwd, "binary": self.binary,
                                      "started": self.started, "init": self.init, "sessions": self.sessions,
+                                     "touched": sorted(self.touched),
                                      "active_prompts": self._active_prompts(),
                                      # The account it signs in with, which the runner checks against its list: the
                                      # Claude keychain slot, and for agy the HOME holding the Google login.
                                      "account_dir": os.environ.get("CLAUDE_SECURESTORAGE_CONFIG_DIR") or "",
+                                     "codex_home": os.environ.get("CODEX_HOME") or "",
+                                     "codex_auth_mtime": self.codex_auth_mtime,
+                                     "codex_mcp_override": os.environ.get("DISABLE_MCP_CONFIG_FILTERING") == "true",
                                      "home": HOME}}
                 self._to_client((json.dumps(hello, ensure_ascii=False) + "\n").encode())
                 for line in list(self.asks.values()):

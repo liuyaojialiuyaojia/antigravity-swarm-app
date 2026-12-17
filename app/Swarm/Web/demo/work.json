@@ -338,15 +338,15 @@
 "tool": {
 "name": "call_mcp_tool",
 "status": "done",
-"icon": "plugin:lifelog",
+"icon": "plugin:notes",
 "act": [
-"Search lifelog",
-"Search lifelog"
+"Search notes",
+"Search notes"
 ],
 "detail": "\"睡眠\"",
-"doing": "Search lifelog \"睡眠\"",
-"done": "Search lifelog \"睡眠\"",
-"summary": "lifelog_search",
+"doing": "Search notes \"睡眠\"",
+"done": "Search notes \"睡眠\"",
+"summary": "notes_search",
 "secs": 2
 }
 },

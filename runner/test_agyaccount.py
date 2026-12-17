@@ -4,6 +4,7 @@ import json
 import os
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import agyaccount
 import runner
@@ -54,7 +55,7 @@ class ShimTest(unittest.TestCase):
                              os.path.realpath(os.path.join(self.real, rel)), rel)
 
     def test_op_config_dir_is_private_and_replaces_legacy_symlink(self):
-        """secret store CLI rejects a symlinked ~/.config/op; ensure() makes it a real 0700 directory."""
+        """1Password CLI rejects a symlinked ~/.config/op; ensure() makes it a real 0700 directory."""
         op_dir = os.path.join(self.shim, ".config", "op")
         os.makedirs(os.path.dirname(op_dir), exist_ok=True)
         os.symlink(os.path.join(self.real, ".config", "op"), op_dir)
@@ -163,6 +164,26 @@ class AccountsConfigTest(unittest.TestCase):
 
 
 class UsageAccountsTest(unittest.TestCase):
+    def test_usage_fills_missing_email_from_the_same_status_as_the_plan(self):
+        status = {"email": "one@example.com", "userTier": {"name": "Ultra"}}
+        quota = {"response": {"groups": [{"displayName": "Gemini", "buckets": [
+            {"bucketId": "gemini-weekly", "window": "weekly", "remainingFraction": 0.24}]}]}}
+        for configured, reply, expected, plan in [
+            ("", {"userStatus": status}, "one@example.com", "Ultra"),
+            ("two@example.com", {"userStatus": status}, "two@example.com", "Ultra"),
+            ("", {"userStatus": {"planStatus": {"planInfo": {"planName": "Pro"}}}}, "", "Pro"),
+            ("", runner.AcpError("unavailable"), "", None),
+        ]:
+            account = dict(agyaccount.DEFAULT, email=configured)
+            with self.subTest(email=expected, plan=plan), patch.object(runner, "claude_accounts", return_value=[]), \
+                    patch.object(runner.codex_engine, "codex_accounts", return_value=[]), \
+                    patch.object(agyaccount, "accounts", return_value=[account]), \
+                    patch.object(runner, "language_server", side_effect=[quota, reply]) as rpc:
+                row, = runner.usage()["accounts"]
+                self.assertEqual((row["email"], row["plan"]), (expected, plan))
+                self.assertEqual(row["limits"][0]["remaining"], 0.24)
+                rpc.assert_called_with("GetUserStatus", {}, timeout=10, account="antigravity")
+
     def test_each_antigravity_account_reports_its_own_quota(self):
         groups = [{"name": "Gemini Models", "models": "Gemini 4 Neon",
                    "buckets": [{"id": "gemini-weekly", "window": "weekly", "remaining": 0.24, "reset": 1}]}]

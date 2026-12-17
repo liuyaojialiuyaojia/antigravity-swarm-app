@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 // Renders Swarm WebKit pages (apps/swarm/ios/Swarm/Web) with demo snapshots
 // in light/dark across iPhone and Mac widths, and runs automated interaction
-// tests (paste image compression, Enter steer / Shift+Enter newline / Cmd+Enter
-// queue, fold persistence across incremental patch, sticky bottom scroll, and
-// paced streaming text with a smooth bottom follow on iPhone and iPad widths, and TeX math).
+// tests (the page under the native composer and keyboard via `dock`, fold persistence across
+// incremental patch, sticky bottom scroll, and paced streaming text with a smooth bottom follow
+// on iPhone and iPad widths, and TeX math). The composer itself is native (Composer.swift).
 //
 //   node apps/swarm/ios/scripts/web-shots.js [output-dir]
 "use strict";
@@ -17,7 +17,7 @@ function loadPlaywright() {
   try {
     return require("playwright");
   } catch (_) {}
-  for (const dir of ["/opt/homebrew/lib/node_modules", "/usr/local/lib/node_modules"]) {
+  for (const dir of ["/opt/homebrew/lib/node_modules", "/usr/local/lib/node_modules", "/tmp/pw/node_modules"]) {
     const candidate = path.join(dir, "playwright");
     if (fs.existsSync(candidate)) return require(candidate);
   }
@@ -80,6 +80,51 @@ async function webkitPage(browser, options) {
   return page;
 }
 
+// The composer is native (Composer.swift): the app tells the page how much of its foot the composer
+// covers (`dock`), and the page reports what the composer shows (`composerState`). These stand in
+// for the app. `panel` defaults to a 16 pt inset column across the window.
+async function sendDock(page, opts = {}) {
+  await page.evaluate((o) => {
+    const msg = Object.assign({ type: "dock", height: 120, keyboard: 0 }, o);
+    if (!msg.panel) msg.panel = [16, innerWidth - 32, 112];
+    window.SwarmChat.receive(msg);
+  }, opts);
+}
+async function sendCommand(page, name, payload) {
+  await page.evaluate(({ name, payload }) => window.SwarmChat.receive({ type: "command", name, payload }), { name, payload });
+}
+// The page posts `composerState` only when it changes, so a test that empties __swarmSent would lose
+// it: every page remembers the latest one in window.__composerState (`probeComposer`).
+function composerProbe() {
+  const watch = (arr) => {
+    if (!Array.isArray(arr) || arr.__probe) return arr;
+    const push = arr.push;
+    Object.defineProperty(arr, "__probe", { value: true });
+    arr.push = function (...items) {
+      for (const m of items) if (m && m.action === "composerState") window.__composerState = m;
+      return push.apply(this, items);
+    };
+    return arr;
+  };
+  let sent;
+  Object.defineProperty(window, "__swarmSent", { configurable: true, get: () => sent, set: (v) => { sent = watch(v); } });
+}
+function probeComposer(browser) {
+  const newPage = browser.newPage.bind(browser);
+  browser.newPage = async (...a) => { const p = await newPage(...a); await p.addInitScript(composerProbe); return p; };
+  const newContext = browser.newContext.bind(browser);
+  browser.newContext = async (...a) => { const c = await newContext(...a); await c.addInitScript(composerProbe); return c; };
+  return browser;
+}
+// The latest `composerState` the page posted (null before the first one).
+async function composerState(page) {
+  return page.evaluate(() => window.__composerState || null);
+}
+// The composer's top edge in page coordinates, as the dock message placed it.
+async function dockTop(page) {
+  return page.evaluate(() => innerHeight - window.SwarmChat.getState().dock.covers);
+}
+
 async function runScreenshots(browser, baseUrl, outDir) {
   fs.mkdirSync(outDir, { recursive: true });
   const cases = [
@@ -104,6 +149,7 @@ async function runScreenshots(browser, baseUrl, outDir) {
       });
 
       await page.goto(`${baseUrl}/index.html?demo=${c.demo}&platform=${c.platform}`, { waitUntil: "networkidle" });
+      await sendDock(page);
       await page.waitForTimeout(250);
 
       // Ensure no horizontal page overflow
@@ -117,7 +163,7 @@ async function runScreenshots(browser, baseUrl, outDir) {
     }
   }
 
-  // Dedicated quote-reply showcase shots (floating Reply pill + composer quote bar + quoted bubble)
+  // Dedicated quote-reply showcase shots (floating Reply pill + quoted bubble; the quote goes to the native composer)
   for (const scheme of ["light", "dark"]) {
     const page = await browser.newPage({
       viewport: { width: 980, height: 820 },
@@ -129,6 +175,7 @@ async function runScreenshots(browser, baseUrl, outDir) {
       if (m.type() === "error") errors.push(`quote-reply-${scheme}: console.error ${m.text()}`);
     });
     await page.goto(`${baseUrl}/index.html?demo=chat&platform=mac`, { waitUntil: "networkidle" });
+    await sendDock(page);
     await page.waitForTimeout(200);
     await page.evaluate(() => {
       window.SwarmChat.receive({
@@ -150,9 +197,10 @@ async function runScreenshots(browser, baseUrl, outDir) {
         payload: "Everything inside the main column now scrolls on WKWebView.scrollView, allowing the native Liquid Glass header to sample real content.",
       });
     });
-    await page.waitForFunction(() => /(^|\n)> /.test(document.querySelector(".composer-input").textContent), null, { timeout: 3000 });
+    await page.waitForFunction(() => (window.__swarmSent || []).some((m) => m.action === "composerQuote" && m.focus &&
+      m.text.startsWith("Everything inside the main column")), null, { timeout: 3000 });
     await page.waitForTimeout(120);
-    // The chat stays pinned to the bottom while the composer has focus, so quote text that is on screen.
+    // The chat stays pinned to the bottom, so quote text that is on screen.
     await page.evaluate(() => {
       const onScreen = (el) => { const r = el.getBoundingClientRect(); return r.top > 0 && r.bottom < window.innerHeight - 200; };
       const all = [...document.querySelectorAll(".agent-body li.task-item span:last-child, .agent-body p")];
@@ -191,56 +239,7 @@ async function runInteractionTests(browser, baseUrl) {
   await page.goto(`${baseUrl}/index.html?demo=chat&platform=mac`, { waitUntil: "networkidle" });
   await page.waitForTimeout(200);
 
-  // 1. Enter = steer, Shift+Enter = newline, Cmd+Enter = queue
-  const input = page.locator(".composer-input");
-  await input.click();
-  await page.keyboard.type("hello line 1");
-  await page.keyboard.press("Shift+Enter");
-  await page.keyboard.type("hello line 2");
-
-  let sentCount = await page.evaluate(() => (window.__swarmSent || []).filter((m) => m.action === "send").length);
-  assert(sentCount === 0, "Shift+Enter must not submit");
-
-  await page.keyboard.press("Enter");
-  let sends = await page.evaluate(() => (window.__swarmSent || []).filter((m) => m.action === "send"));
-  assert(sends.length === 1, `Enter must submit once (got ${sends.length})`);
-  assert(sends[0].mode === "steer", `Enter must send mode=steer (got ${sends[0].mode})`);
-  assert(sends[0].text.includes("hello line 1") && sends[0].text.includes("hello line 2"), "Multiline text preserved");
-
-  await page.keyboard.type("queued task");
-  await page.keyboard.press("Meta+Enter");
-  sends = await page.evaluate(() => (window.__swarmSent || []).filter((m) => m.action === "send"));
-  assert(sends.length === 2, `Cmd+Enter must submit (got ${sends.length})`);
-  assert(sends[1].mode === "queue", `Cmd+Enter must send mode=queue (got ${sends[1].mode})`);
-
-  // 2. Paste image triggers canvas compression (long edge <= 1600) and renders 56x56 thumbnail
-  await page.evaluate(async () => {
-    const canvas = document.createElement("canvas");
-    canvas.width = 2400;
-    canvas.height = 1200;
-    const ctx = canvas.getContext("2d");
-    ctx.fillStyle = "#007aff";
-    ctx.fillRect(0, 0, 2400, 1200);
-    const blob = await new Promise((r) => canvas.toBlob(r, "image/png"));
-    const file = new File([blob], "screenshot.png", { type: "image/png" });
-    const dt = new DataTransfer();
-    dt.items.add(file);
-    const evt = new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true });
-    document.querySelector(".composer-input").dispatchEvent(evt);
-  });
-  await page.waitForSelector(".att-thumb img", { timeout: 5000 });
-  const thumbInfo = await page.evaluate(async () => {
-    const img = document.querySelector(".att-thumb img");
-    await img.decode();
-    return { w: img.naturalWidth, h: img.naturalHeight, srcPrefix: img.src.slice(0, 24) };
-  });
-  assert(thumbInfo.w === 1600 && thumbInfo.h === 800, `Expected 1600x800 compressed image, got ${thumbInfo.w}x${thumbInfo.h}`);
-  assert(thumbInfo.srcPrefix.startsWith("data:image/jpeg"), `Expected JPEG compression, got ${thumbInfo.srcPrefix}`);
-
-  // Send image-only message (empty text)
-  await page.click(".send-btn");
-  sends = await page.evaluate(() => (window.__swarmSent || []).filter((m) => m.action === "send"));
-  assert(sends.length === 3 && sends[2].attachments.length === 1 && sends[2].attachments[0].dataBase64.length > 100, "Image-only send works");
+  await sendDock(page);
 
   // 3. A finished turn's steps button and a running turn's live area open the Reasoning sheet for
   //    that turn, and no step folds open in the transcript.
@@ -262,7 +261,9 @@ async function runInteractionTests(browser, baseUrl) {
   });
   await page.waitForTimeout(150);
   await page.evaluate(() => { window.__swarmSent = []; });
-  await page.locator(".live-area").click();
+  await sendCommand(page, "toggleProgress");
+  await page.locator(".live-card .live-row").first().click();
+  await sendCommand(page, "toggleProgress");
   reasoned = await page.evaluate(() => window.__swarmSent.filter((m) => m.action === "openReasoning").map((m) => m.fromId));
   assert(reasoned.join() === "t-live", `the live area opens the running turn: ${JSON.stringify(reasoned)}`);
 
@@ -317,11 +318,10 @@ async function runInteractionTests(browser, baseUrl) {
   const styles = await page.evaluate(() => {
     const cs = (sel) => getComputedStyle(document.querySelector(sel));
     const body = cs("body");
-    const btn = cs(".send-btn");
+    const btn = cs("[data-copy-code]");
     const agent = cs(".agent-body");
     const user = cs(".user-text");
     const codeHead = cs(".md-code-head");
-    const composer = cs(".composer-input");
     return {
       bodySelect: body.userSelect,
       btnSelect: btn.userSelect,
@@ -330,7 +330,6 @@ async function runInteractionTests(browser, baseUrl) {
       agentCursor: agent.cursor,
       userSelect: user.userSelect,
       codeHeadSelect: codeHead.userSelect,
-      composerSelect: composer.userSelect,
     };
   });
   assert(styles.bodySelect === "none", `body userSelect should be none (got ${styles.bodySelect})`);
@@ -340,99 +339,10 @@ async function runInteractionTests(browser, baseUrl) {
   assert(styles.agentCursor === "text", `agent-body cursor should be text (got ${styles.agentCursor})`);
   assert(styles.userSelect === "text", `user-text userSelect should be text (got ${styles.userSelect})`);
   assert(styles.codeHeadSelect === "none", `md-code-head userSelect should be none (got ${styles.codeHeadSelect})`);
-  assert(styles.composerSelect === "text", `composer-input userSelect should be text (got ${styles.composerSelect})`);
 
-  // 7. Draft isolation across screen switches, loadOlder preservation, and Home submit error retention
-  await input.click();
-  await page.keyboard.type("unsent chat draft");
-  // Same-session setSession (e.g. loadOlder) must NOT clobber in-progress input
-  await page.evaluate(() => {
-    window.SwarmChat.receive({
-      type: "setSession",
-      sessionId: "demo-chat-1",
-      state: "idle",
-      draft: "stale draft from Swift",
-      items: [{ id: "s1", ord: 1, kind: "user", text: "Earlier item" }],
-    });
-  });
-  const textAfterLoadOlder = await page.evaluate(() => document.querySelector(".composer-input").textContent);
-  assert(textAfterLoadOlder === "unsent chat draft", `loadOlder clobbered input: "${textAfterLoadOlder}"`);
-
-  // Switching to Home within 150ms flushes old chat draft and clears input (no leak)
-  await page.evaluate(() => {
-    window.__swarmSent = [];
-    window.SwarmChat.receive({
-      type: "setHome",
-      mode: "chat",
-      model: "claude-opus-5",
-      models: [{ id: "claude-opus-5", name: "Claude Opus 5" }],
-    });
-  });
-  const homeInputAfterSwitch = await page.evaluate(() => document.querySelector(".composer-input").textContent);
-  assert(homeInputAfterSwitch === "", `Old chat draft leaked into Home: "${homeInputAfterSwitch}"`);
-  await page.waitForTimeout(200);
-  const flushedDrafts = await page.evaluate(() => (window.__swarmSent || []).filter((m) => m.action === "draftChanged"));
-  assert(flushedDrafts.length === 1 && flushedDrafts[0].sessionId === "demo-chat-1" && flushedDrafts[0].text === "unsent chat draft",
-    `Expected single clean flush for old session (got ${JSON.stringify(flushedDrafts)})`);
-
-  // Home submit retains draft & attachments on failure, prevents double submit, clears on clearDraft
-  await page.locator(".composer-input").click();
-  await page.keyboard.type("new swarm prompt");
-  await page.keyboard.press("Enter");
-  await page.keyboard.press("Enter"); // Must be ignored while sending
-  const homeCreates = await page.evaluate(() => (window.__swarmSent || []).filter((m) => m.action === "createSession"));
-  assert(homeCreates.length === 1, `Home double-submit not blocked (got ${homeCreates.length})`);
-  assert(!("folder" in homeCreates[0]), `createSession must not send folder: ${JSON.stringify(homeCreates[0])}`);
-  const retainedText = await page.evaluate(() => document.querySelector(".composer-input").textContent);
-  assert(retainedText === "new swarm prompt", `Home submit cleared text before Swift confirmed: "${retainedText}"`);
-  await page.evaluate(() => {
-    window.SwarmChat.receive({
-      type: "setHome",
-      mode: "chat",
-      model: "claude-opus-5",
-      models: [{ id: "claude-opus-5", name: "Claude Opus 5" }],
-      sending: false,
-      error: "Network unavailable",
-    });
-  });
-  assert((await page.evaluate(() => document.querySelector(".composer-input").textContent)) === "new swarm prompt", "Draft kept after Home error");
-  await page.evaluate(() => window.SwarmChat.receive({ type: "command", name: "clearDraft" }));
-  assert((await page.evaluate(() => document.querySelector(".composer-input").textContent)) === "", "clearDraft empties Home input");
-
-  // 7b. macOS Control-key text bindings in the composer
+  // 8. Selection floating Reply pill, quote to the composer, a sent quote's bubble, & right-click Reply
   await page.goto(`${baseUrl}/index.html?demo=chat&platform=mac`, { waitUntil: "networkidle" });
-  await page.click(".composer-input");
-  await page.evaluate(() => { document.querySelector(".composer-input").textContent = ""; });
-  await page.keyboard.type("hello world");
-  const composerText = () => page.evaluate(() => document.querySelector(".composer-input").innerText);
-  await page.keyboard.press("Control+a");
-  await page.keyboard.type("X");
-  await page.keyboard.press("Control+e");
-  await page.keyboard.type("Y");
-  assert((await composerText()) === "Xhello worldY", "Ctrl-A / Ctrl-E move to line start and end");
-  await page.keyboard.press("Control+a");
-  await page.keyboard.press("Control+f");
-  await page.keyboard.press("Control+k");
-  assert((await composerText()) === "X", "Ctrl-K kills to line end");
-  await page.keyboard.press("Control+y");
-  await page.keyboard.press("Control+b");
-  await page.keyboard.press("Control+h");
-  await page.keyboard.press("Control+d");
-  assert((await composerText()) === "Xhello worl", "Ctrl-Y yanks; Ctrl-B, Ctrl-H, Ctrl-D edit");
-  // With no menu open, Ctrl-P and Ctrl-N move the caret a line (with a menu they move its selection).
-  await page.evaluate(() => { document.querySelector(".composer-input").textContent = ""; });
-  await page.keyboard.type("one");
-  await page.keyboard.press("Shift+Enter");
-  await page.keyboard.type("two");
-  await page.keyboard.press("Control+p");
-  await page.keyboard.type("X");
-  await page.keyboard.press("Control+n");
-  await page.keyboard.type("Y");
-  assert((await composerText()).replace(/\n+/g, "|") === "oneX|twoY", `Ctrl-P / Ctrl-N move a line: ${JSON.stringify(await composerText())}`);
-  await page.evaluate(() => { document.querySelector(".composer-input").textContent = ""; });
-
-  // 8. Selection floating Reply pill, Composer quote bar, blockquote send, UserBubble quote, & right-click Reply
-  await page.goto(`${baseUrl}/index.html?demo=chat&platform=mac`, { waitUntil: "networkidle" });
+  await sendDock(page);
   await page.waitForTimeout(200);
   await page.evaluate(() => { window.__swarmSent = []; });
 
@@ -459,50 +369,43 @@ async function runInteractionTests(browser, baseUrl) {
   assert(pillBox && pillBox.x >= 0 && pillBox.y >= 0 && pillBox.x + pillBox.width <= 980,
     `Selection Reply pill out of viewport: ${JSON.stringify(pillBox)}`);
 
-  // Click floating Reply pill -> "> " lines in the composer with the caret under them, clears selection
+  // Click floating Reply pill -> the quote goes to the composer (focused), the selection clears
+  const quotes = () => page.evaluate(() => (window.__swarmSent || []).filter((m) => m.action === "composerQuote"));
   await page.click("#selection-reply");
-  const quoteDraft = await page.evaluate(() => document.querySelector(".composer-input").textContent);
-  assert(/^(@\S+\s+)?> .*Liquid Glass.*\n\u200b$/s.test(quoteDraft), `Expected the quote as "> " lines in the composer, got ${JSON.stringify(quoteDraft)}`);
-  const composerFocused = await page.evaluate(() => document.activeElement === document.querySelector(".composer-input"));
-  assert(composerFocused, "Composer should be focused after clicking Reply");
+  const quoted = await quotes();
+  assert(quoted.length === 1 && quoted[0].focus === true && /Liquid Glass/.test(quoted[0].text) && !quoted[0].text.startsWith(">"),
+    `Expected the selection as one composerQuote, got ${JSON.stringify(quoted)}`);
   const selectionCollapsed = await page.evaluate(() => window.getSelection().isCollapsed);
   assert(selectionCollapsed, "Selection should clear after clicking Reply");
 
-  // Type under the quote and submit with Enter -> sent as typed, the reply right under the quote
-  await page.keyboard.type("Looks crisp!");
-  await page.keyboard.press("Enter");
-  const quotedSends = await page.evaluate(() => (window.__swarmSent || []).filter((m) => m.action === "send"));
-  assert(quotedSends.length === 1 && quotedSends[0].mode === "steer", "Quoted reply sent via Enter steer");
-  assert(quotedSends[0].text.startsWith("> ") && /[^\n]\nLooks crisp!$/.test(quotedSends[0].text),
-    `Expected the quote then the reply on the next line, as typed, got: ${JSON.stringify(quotedSends[0].text)}`);
-  assert(!quotedSends[0].text.includes("\u200b"), "no zero-width space is sent");
-
-  // Render that sent quoted message via patch -> the bubble shows it as typed: "> " lines kept, styled, no quote box
+  // A sent quoted message -> the bubble shows it as typed: "> " lines kept, styled, no quote box
+  const sentQuote = `> ${quoted[0].text.split("\n")[0]}\nLooks crisp!`;
   await page.evaluate((sentText) => {
     window.SwarmChat.receive({
       type: "patch",
       sessionId: "demo-chat-1",
       upsert: [{ id: "s-quoted-1", ord: 100, kind: "user", text: sentText }],
     });
-  }, quotedSends[0].text);
+  }, sentQuote);
   await page.waitForSelector(".block-user .md-src-quote", { timeout: 3000 });
   await page.waitForTimeout(100);
   const bubbleText = await page.locator(".block-user .user-text").last().textContent();
   assert(bubbleText.startsWith("> ") && bubbleText.includes("Liquid Glass") && /[^\n]\nLooks crisp!$/.test(bubbleText),
     `Expected the reply as typed in the bubble, got ${JSON.stringify(bubbleText)}`);
 
-  // Right-click message bubble -> Liquid Glass context menu with Reply -> populates composer quote
+  // Right-click message bubble -> Liquid Glass context menu with Reply -> quotes what the message said
   await page.locator(".block-user .user-text").last().click({ button: "right" });
   await page.waitForSelector("#msg-context-menu:not([hidden])", { timeout: 3000 });
   await page.click('#msg-context-menu [data-ctx-action="reply"]');
-  assert((await page.evaluate(() => document.querySelector(".composer-input").textContent)) === "> Looks crisp!\n\u200b",
-    "Context menu Reply quoted the clicked message");
+  const ctxQuote = (await quotes()).at(-1);
+  assert((await quotes()).length === 2 && ctxQuote.text === "Looks crisp!" && ctxQuote.focus === true,
+    `Context menu Reply quoted the clicked message: ${JSON.stringify(ctxQuote)}`);
 
-  // 9. iOS Home (393px) and Mac Home: no model pill in the composer, no overflow
+  // 9. iOS Home (393px): no overflow, and an empty Home is one screen tall
   await page.setViewportSize({ width: 393, height: 852 });
   await page.goto(`${baseUrl}/index.html?demo=home&platform=ios`, { waitUntil: "networkidle" });
+  await sendDock(page);
   await page.waitForTimeout(150);
-  assert(!(await page.locator(".model-pill").count()), "The composer holds no model pill");
   const iosHomeOverflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth + 1);
   assert(!iosHomeOverflow, "iOS Home 393px must not overflow horizontally");
   // With an iPhone's safe areas (transparent nav bar on top, home indicator below) an empty Home is exactly one screen tall.
@@ -510,28 +413,6 @@ async function runInteractionTests(browser, baseUrl) {
   await page.waitForTimeout(150);
   const homeFit = await page.evaluate(() => ({ sh: document.documentElement.scrollHeight, ih: window.innerHeight }));
   assert(homeFit.sh === homeFit.ih, `Empty iOS Home must not scroll: scrollHeight ${homeFit.sh} vs viewport ${homeFit.ih}`);
-  await page.setViewportSize({ width: 980, height: 720 });
-  await page.goto(`${baseUrl}/index.html?demo=home&platform=mac`, { waitUntil: "networkidle" });
-  await page.waitForTimeout(150);
-
-  // 10. Model picker lives inside the + menu (both Chat and Home); native's pickModel still selects a model.
-  assert(!(await page.locator(".tool-chip").count()), "No inline tool-chip in the single-row Messages composer");
-  await page.click(".plus-btn");
-  await page.waitForTimeout(200);
-  const modelRow = page.locator("[data-slot='model-menu-row']");
-  assert(await modelRow.isVisible() && (await modelRow.innerText()).includes("Neon"), "The + menu shows the Model row");
-  await modelRow.click();
-  await page.waitForTimeout(350);
-  assert(await page.locator("[data-slot='picker-pop']").isVisible() && !(await page.locator("[data-slot='picker']").isVisible()),
-    "The + menu's Model row opens the floating picker on a Mac");
-  await page.mouse.click(500, 100);
-  await page.waitForTimeout(300);
-  assert(!(await page.locator("[data-slot='picker-pop']").isVisible()), "A click outside closes the floating menu");
-  await page.evaluate(() => { window.__swarmSent = []; });
-  await page.evaluate(() => window.SwarmChat.receive({ type: "command", name: "pickModel", payload: "gemini-4-neon-xhigh" }));
-  const picks = await page.evaluate(() => (window.__swarmSent || []).filter((m) => m.action === "setModel").map((m) => m.model));
-  assert(picks.join() === "gemini-4-neon-xhigh", `pickModel sends setModel (got ${picks})`);
-
   // 12. A transcript shorter than two screens loads earlier messages by itself; a long one waits for the button.
   await page.setViewportSize({ width: 393, height: 852 });
   await page.goto(`${baseUrl}/index.html?demo=chat&platform=ios`, { waitUntil: "networkidle" });
@@ -737,32 +618,29 @@ async function runInteractionTests(browser, baseUrl) {
     });
     window.SwarmChat.receive({ type: "command", name: "replySelection", payload: "quoted line" });
   });
-  // Open the plus menu (focus is now on button, NOT composer-input)
-  await page.click('[data-menu-toggle="plus"]');
-  // Also create a selection + open context menu
+  // A selection + open context menu
   await page.locator(".block-user .user-text").first().click({ button: "right" });
   await page.waitForSelector("#msg-context-menu:not([hidden])");
+  const keys = () => page.evaluate(() => (window.__swarmSent || []).filter((m) => m.action === "composerKey").map((m) => m.key));
 
   // Esc 1: closes msgContextMenu
   await page.keyboard.press("Escape");
   assert(await page.locator("#msg-context-menu").isHidden(), "Esc 1 closes msgContextMenu");
-  assert(await page.locator('.pop-menu[data-menu="plus"]').isVisible(), "Esc 1 leaves the plus menu open");
-  // Esc 2: closes openMenu
+  // Esc 2: clears the selection the right-click made (if any); the next one is the composer's
+  if (await page.evaluate(() => !window.getSelection().isCollapsed)) await page.keyboard.press("Escape");
+  assert(await page.evaluate(() => window.getSelection().isCollapsed), "Esc clears the selection");
+  assert((await keys()).length === 0, "Esc that closed the page's own menu or selection stays on the page");
+  // Then Escape and Enter belong to the composer: the page hands them to the app, and never stops by itself
   await page.keyboard.press("Escape");
-  assert(await page.locator('.pop-menu[data-menu="plus"]').isHidden(), "Esc 2 closes the plus menu");
-  // IME 80ms guard blocks Escape from stopping working agent right after compositionend
-  await page.evaluate(() => {
-    const inp = document.querySelector(".composer-input");
-    inp.focus();
-    inp.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
-    inp.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true }));
-  });
+  await page.keyboard.press("Enter");
+  assert(JSON.stringify(await keys()) === '["escape","enter"]', `Escape and Enter go to the composer: ${JSON.stringify(await keys())}`);
+  assert((await page.evaluate(() => (window.__swarmSent || []).filter((m) => m.action === "stop").length)) === 0, "Escape does not stop the agent from the page");
+  // A page button with the focus keeps its own keys
+  await page.locator("[data-copy-code]").first().focus();
   await page.keyboard.press("Escape");
-  assert((await page.evaluate(() => (window.__swarmSent || []).filter((m) => m.action === "stop").length)) === 0, "IME 80ms guard must block Escape stop");
-  await page.waitForTimeout(100);
-  // Esc 5 (after 80ms): stops working agent
-  await page.keyboard.press("Escape");
-  assert((await page.evaluate(() => (window.__swarmSent || []).filter((m) => m.action === "stop").length)) === 1, "Esc 5 stops working agent");
+  await page.keyboard.press("Enter");
+  assert((await keys()).length === 2, `a focused page button keeps Escape and Enter: ${JSON.stringify(await keys())}`);
+  await page.evaluate(() => document.activeElement.blur());
 
   // dragDepth reset on dragleave(relatedTarget==null) and window.blur
   const dragReset = await page.evaluate(() => {
@@ -779,6 +657,18 @@ async function runInteractionTests(browser, baseUrl) {
     return { shown, hiddenAfterLeave, hiddenAfterBlur };
   });
   assert(dragReset.shown && dragReset.hiddenAfterLeave && dragReset.hiddenAfterBlur, `dragDepth reset failed: ${JSON.stringify(dragReset)}`);
+  // Files dropped anywhere on the page go to the composer (`composerFiles`).
+  await page.evaluate(() => {
+    const dt = new DataTransfer();
+    dt.items.add(new File(["hello"], "note.txt", { type: "text/plain" }));
+    window.dispatchEvent(new DragEvent("dragenter", { dataTransfer: dt }));
+    window.dispatchEvent(new DragEvent("drop", { dataTransfer: dt, cancelable: true }));
+  });
+  await page.waitForFunction(() => (window.__swarmSent || []).some((m) => m.action === "composerFiles"), null, { timeout: 2000 });
+  const dropped = await page.evaluate(() => (window.__swarmSent || []).filter((m) => m.action === "composerFiles").map((m) => m.files));
+  assert(dropped.length === 1 && dropped[0].length === 1 && dropped[0][0].name === "note.txt" && dropped[0][0].mime === "text/plain" &&
+    dropped[0][0].data === Buffer.from("hello").toString("base64") && await page.locator("#drop-ring").isHidden(),
+    `a dropped file goes to the composer once: ${JSON.stringify(dropped)}`);
 
   // 18. Right-click message B while message A is selected targets B + Copy Code on code blocks + safe-top clamping
   await page.evaluate(() => {
@@ -810,7 +700,8 @@ async function runInteractionTests(browser, baseUrl) {
   await page.locator(".block-user .user-text").nth(1).click({ button: "right" });
   await page.waitForSelector("#msg-context-menu:not([hidden])");
   await page.click('#msg-context-menu [data-ctx-action="reply"]');
-  assert((await page.evaluate(() => document.querySelector(".composer-input").textContent)).endsWith("> Message Beta\n\u200b"), "Right-click B while A selected must target B");
+  const betaQuote = await page.evaluate(() => (window.__swarmSent || []).filter((m) => m.action === "composerQuote").pop());
+  assert(betaQuote && betaQuote.text === "Message Beta", `Right-click B while A selected must target B: ${JSON.stringify(betaQuote)}`);
   // Right-click code block -> Copy Code copies only the code
   await page.locator(".md-code pre").first().click({ button: "right" });
   await page.waitForSelector('#msg-context-menu [data-ctx-action="copy-code"]');
@@ -830,53 +721,7 @@ async function runInteractionTests(browser, baseUrl) {
   });
   assert(safeTopCheck.ctxTop >= 96 && safeTopCheck.ringTop >= 94, `Safe-top violated: ${JSON.stringify(safeTopCheck)}`);
 
-  // 19. Consecutive Ctrl-K appends killBuffer; Home clears itemsOrder + restores/syncs draft; isEditingText resets; Couldn't load Retry
-  await page.evaluate(() => {
-    window.__swarmSent = [];
-    const inp = document.querySelector(".composer-input");
-    inp.focus();
-    inp.textContent = "one\ntwo\nthree";
-    const range = document.createRange();
-    range.setStart(inp.firstChild, 0);
-    range.collapse(true);
-    const sel = window.getSelection();
-    sel.removeAllRanges();
-    sel.addRange(range);
-  });
-  await page.keyboard.press("Control+k");
-  await page.keyboard.press("Control+k");
-  await page.keyboard.press("Control+k");
-  await page.keyboard.press("Control+y");
-  const afterKillYank = await page.evaluate(() => document.querySelector(".composer-input").innerText);
-  assert(afterKillYank === "one\ntwo\nthree", `Consecutive Ctrl-K must append killBuffer (got ${JSON.stringify(afterKillYank)})`);
-
-  // Switch to Home with msg.draft -> resets editingState, clears itemsOrder (ArrowUp won't recall chat), syncs Home draft
-  await page.evaluate(() => {
-    window.__swarmSent = [];
-    window.SwarmChat.receive({ type: "setHome", mode: "chat", folders: [], models: [], draft: "saved home draft" });
-  });
-  const homeDraftState = await page.evaluate(() => ({
-    text: document.querySelector(".composer-input").textContent,
-    resetEdit: (window.__swarmSent || []).some((m) => m.action === "editingState" && m.editing === false),
-  }));
-  assert(homeDraftState.text === "saved home draft", `Home must restore msg.draft (got ${JSON.stringify(homeDraftState.text)})`);
-  assert(homeDraftState.resetEdit, "setHome must reset editingState=false");
-  await page.evaluate(() => {
-    window.__swarmSent = [];
-    const inp = document.querySelector(".composer-input");
-    inp.textContent = "";
-    inp.focus();
-  });
-  await page.keyboard.press("ArrowUp");
-  assert((await page.evaluate(() => document.querySelector(".composer-input").textContent)) === "", "Home ArrowUp must not recall previous chat message");
-  await page.keyboard.type("new home note");
-  await page.waitForFunction(
-    () => (window.__swarmSent || []).some((m) => m.action === "draftChanged" && m.sessionId === "" && m.text === "new home note"),
-    null,
-    { timeout: 2000 }
-  );
-
-  // Couldn't load empty state Retry button posts {action: "retryLoad"}
+  // 19. Couldn't load empty state Retry button
   await page.evaluate(() => {
     window.__swarmSent = [];
     window.SwarmChat.receive({ type: "setSession", sessionId: "err-1", error: "Connection timed out", items: [] });
@@ -917,52 +762,43 @@ async function runInteractionTests(browser, baseUrl) {
   }));
   assert(nativeSel.pillHidden && nativeSel.notifiedSwift, `Native iOS must hide web selection pill while notifying Swift: ${JSON.stringify(nativeSel)}`);
 
-  // Keyboard visualViewport shrink drops 34px --safe-bottom redundancy. These are the rules of the
-  // regular dock (iPad and the Mac); the page is phone-wide, so it says
-  // phone: false. The iPhone panel (insets from the screen's corners, its own transition) is `panel`.
+  // The keyboard is what the app says (`dock`): a shorter viewport is a layout change (the pane
+  // under its tab row), never a keyboard.
   await nativePage.evaluate(() => {
     window.SwarmChat.receive({ type: "init", platform: "ios", phone: false });
-    document.documentElement.style.setProperty("--safe-bottom", "34px");
     window.SwarmChat.receive({
       type: "setSession",
       sessionId: "ios-kb",
       state: "idle",
-      model: "gemini-4-neon-high",
-      models: [
-        { id: "gemini-4-neon-high", name: "Gemini 4 Neon (High)" },
-        { id: "gemini-4-neon-low", name: "Gemini 4 Neon (Low)" },
-        { id: "claude-opus-5-5-high", name: "Claude Opus 5.5 (High)" },
-      ],
       items: [{ id: "u1", ord: 1, kind: "user", text: "hi" }],
     });
   });
-  // A shorter viewport with nothing focused is a layout change (the pane under its tab row), not a keyboard.
+  await sendDock(nativePage);
   const fullSize = nativePage.viewportSize();
   await nativePage.setViewportSize({ width: fullSize.width, height: fullSize.height - 160 });
   await nativePage.waitForTimeout(150);
-  assert(!(await nativePage.evaluate(() => document.documentElement.classList.contains("keyboard-open"))),
-    "A shorter viewport without a focused input must not count as a keyboard");
+  assert(!(await nativePage.evaluate(() => document.documentElement.classList.contains("keyboard-open") || window.SwarmChat.getState().kbOpen)),
+    "A shorter viewport must not count as a keyboard");
   await nativePage.setViewportSize(fullSize);
   await nativePage.waitForTimeout(150);
-  await nativePage.click(".composer-input");
-  await nativePage.setViewportSize({ width: 393, height: 480 });
-  await nativePage.waitForFunction(() => document.documentElement.classList.contains("keyboard-open"), { timeout: 1500 }).catch(() => {});
-  await nativePage.waitForTimeout(50);
-  const kbCheck = await nativePage.evaluate(() => {
-    const kbOpen = document.documentElement.classList.contains("keyboard-open");
-    const dockPadBottom = parseFloat(getComputedStyle(document.getElementById("composer-dock")).paddingBottom);
-    return { kbOpen, dockPadBottom };
-  });
-  assert(kbCheck.kbOpen && kbCheck.dockPadBottom <= 10, `Keyboard open must drop 34px home indicator padding: ${JSON.stringify(kbCheck)}`);
 
-  // 22. Native iOS keyboard dismiss must always zero --kb-offset and restore safe-area dock/mask
-  // even when WKWebView visualViewport lags behind (e.g. 134px stale kbGap after interactive/IME dismiss)
-  await nativePage.setViewportSize(fullSize);
-  await nativePage.waitForTimeout(80);
+  // 22. The keyboard going down always zeroes --kb-offset and puts the mask back on the composer's
+  // midline at the foot of the page, even when WKWebView's visualViewport lags behind (e.g. a 134px
+  // stale gap after an interactive or IME dismiss).
   const nativeKbDismiss = await nativePage.evaluate(async () => {
     const waitFrame = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-    document.documentElement.style.setProperty("--safe-bottom", "34px");
-
+    const dock = (height, keyboard) => window.SwarmChat.receive({ type: "dock", height, keyboard, panel: [16, innerWidth - 32, 112] });
+    const read = () => {
+      const mask = document.getElementById("composer-mask").getBoundingClientRect();
+      const covers = window.SwarmChat.getState().dock.covers;
+      return {
+        kbOpen: document.documentElement.classList.contains("keyboard-open"),
+        kbOffset: getComputedStyle(document.documentElement).getPropertyValue("--kb-offset").trim(),
+        maskBottomGap: Math.round(window.innerHeight - mask.bottom),
+        // The mask fades the transcript out from the panel's midline down.
+        maskTopDiff: Math.abs(mask.top - (window.innerHeight - covers + 112 / 2)),
+      };
+    };
     // Simulate a lagging WKWebView visualViewport whose height trails innerHeight by 134px.
     const fakeVvListeners = new Map();
     const fakeVv = {
@@ -979,81 +815,30 @@ async function runInteractionTests(browser, baseUrl) {
     };
     const origVvDesc = Object.getOwnPropertyDescriptor(window, "visualViewport");
     Object.defineProperty(window, "visualViewport", { configurable: true, get: () => fakeVv });
-
     try {
-      // Native init with keyboard closed: lagging vv must not lift composer.
-      window.SwarmChat.receive({ type: "init", platform: "ios", phone: false, keyboardOpen: false, keyboardOffset: 0 });
+      window.SwarmChat.receive({ type: "init", platform: "ios", phone: false });
       window.dispatchEvent(new Event("resize"));
       await waitFrame();
-      const afterInit = {
-        kbOpen: document.documentElement.classList.contains("keyboard-open"),
-        kbOffset: getComputedStyle(document.documentElement).getPropertyValue("--kb-offset").trim(),
-        dockPad: parseFloat(getComputedStyle(document.getElementById("composer-dock")).paddingBottom),
-      };
-
-      // Native keyboard opens -> keyboard-open drops 34px safe-bottom to 8px, offset stays 0.
-      window.SwarmChat.receive({ type: "viewport", busyMs: 400, keyboardOpen: true, keyboardOffset: 0 });
+      const afterInit = read();
+      dock(120 + 336, 336);
       await waitFrame();
-      const whileOpen = {
-        kbOpen: document.documentElement.classList.contains("keyboard-open"),
-        kbOffset: getComputedStyle(document.documentElement).getPropertyValue("--kb-offset").trim(),
-        dockPad: parseFloat(getComputedStyle(document.getElementById("composer-dock")).paddingBottom),
-      };
-
-      // Native keyboard hides (interactive/IME dismiss) while vv.height still lags 134px behind innerHeight.
-      window.SwarmChat.receive({ type: "viewport", busyMs: 400, keyboardOpen: false, keyboardOffset: 0 });
+      const whileOpen = read();
+      dock(120, 0);
       window.dispatchEvent(new Event("resize"));
-      window.SwarmChat.receive({ type: "viewport", busyMs: 0, keyboardOpen: false, keyboardOffset: 0, settled: true });
       await waitFrame();
-
-      const dock = document.getElementById("composer-dock");
-      const box = document.querySelector(".composer-box");
-      const mask = document.getElementById("composer-mask");
-      const boxRect = box.getBoundingClientRect();
-      const maskRect = mask.getBoundingClientRect();
-      const afterDismiss = {
-        kbOpen: document.documentElement.classList.contains("keyboard-open"),
-        kbOffset: getComputedStyle(document.documentElement).getPropertyValue("--kb-offset").trim(),
-        vvHeight: getComputedStyle(document.documentElement).getPropertyValue("--vv-height").trim(),
-        innerHeight: window.innerHeight,
-        dockPad: parseFloat(getComputedStyle(dock).paddingBottom),
-        gapBelowBox: Math.round(window.innerHeight - boxRect.bottom),
-        maskBottomGap: Math.round(window.innerHeight - maskRect.bottom),
-        maskTopDiff: Math.abs(maskRect.top - (boxRect.top + boxRect.height / 2)),
-        dockVarDiff: Math.abs(parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--dock-height")) - dock.getBoundingClientRect().height),
-      };
-
-      // iPad safe-bottom (20px) preserved after keyboard dismiss.
-      document.documentElement.style.setProperty("--safe-bottom", "20px");
-      window.SwarmChat.receive({ type: "viewport", busyMs: 0, keyboardOpen: false, keyboardOffset: 0, settled: true });
-      await waitFrame();
-      const ipadDismiss = {
-        kbOpen: document.documentElement.classList.contains("keyboard-open"),
-        dockPad: parseFloat(getComputedStyle(dock).paddingBottom),
-        gapBelowBox: Math.round(window.innerHeight - box.getBoundingClientRect().bottom),
-      };
-
-      return { afterInit, whileOpen, afterDismiss, ipadDismiss };
+      const afterDismiss = read();
+      return { afterInit, whileOpen, afterDismiss };
     } finally {
       if (origVvDesc) Object.defineProperty(window, "visualViewport", origVvDesc);
       else delete window.visualViewport;
     }
   });
-  assert(!nativeKbDismiss.afterInit.kbOpen && nativeKbDismiss.afterInit.kbOffset === "0px" && nativeKbDismiss.afterInit.dockPad === 34,
-    `Native init with lagging vv must keep composer at safe-bottom: ${JSON.stringify(nativeKbDismiss.afterInit)}`);
-  assert(nativeKbDismiss.whileOpen.kbOpen && nativeKbDismiss.whileOpen.kbOffset === "0px" && nativeKbDismiss.whileOpen.dockPad <= 10,
-    `Native keyboard open must drop safe-bottom without double kb-offset: ${JSON.stringify(nativeKbDismiss.whileOpen)}`);
-  assert(!nativeKbDismiss.afterDismiss.kbOpen
-    && nativeKbDismiss.afterDismiss.kbOffset === "0px"
-    && nativeKbDismiss.afterDismiss.vvHeight === `${nativeKbDismiss.afterDismiss.innerHeight}px`
-    && nativeKbDismiss.afterDismiss.dockPad === 34
-    && Math.abs(nativeKbDismiss.afterDismiss.gapBelowBox - 34) <= 1
-    && Math.abs(nativeKbDismiss.afterDismiss.maskBottomGap) <= 1
-    && nativeKbDismiss.afterDismiss.maskTopDiff <= 1
-    && nativeKbDismiss.afterDismiss.dockVarDiff <= 1,
-    `Native keyboard dismiss must return composer & mask to bottom safe area even with stale vv gap: ${JSON.stringify(nativeKbDismiss.afterDismiss)}`);
-  assert(!nativeKbDismiss.ipadDismiss.kbOpen && nativeKbDismiss.ipadDismiss.dockPad === 20 && Math.abs(nativeKbDismiss.ipadDismiss.gapBelowBox - 20) <= 1,
-    `iPad bottom safe area must be preserved after keyboard dismiss: ${JSON.stringify(nativeKbDismiss.ipadDismiss)}`);
+  const atRest = (r) => !r.kbOpen && r.kbOffset === "0px" && Math.abs(r.maskBottomGap) <= 1 && r.maskTopDiff <= 1;
+  assert(atRest(nativeKbDismiss.afterInit), `A lagging visualViewport must not count as a keyboard: ${JSON.stringify(nativeKbDismiss.afterInit)}`);
+  assert(nativeKbDismiss.whileOpen.kbOpen && nativeKbDismiss.whileOpen.kbOffset === "336px" && nativeKbDismiss.whileOpen.maskTopDiff <= 1,
+    `The keyboard comes from the dock message: ${JSON.stringify(nativeKbDismiss.whileOpen)}`);
+  assert(atRest(nativeKbDismiss.afterDismiss),
+    `The keyboard going down returns the mask to the foot even with a stale visualViewport: ${JSON.stringify(nativeKbDismiss.afterDismiss)}`);
 
   // perf.js filters timings across visibilitychange
   const perfVis = await nativePage.evaluate(async () => {
@@ -1171,79 +956,106 @@ async function runStreamingTest(browser, baseUrl, c) {
   await page.close();
 }
 
-// The agent's own progress takes the live area's rows once the run of steps has updated it and while
-// has steps: one line per top-level step, finished ones too, with its agents and its figure; once every step is done the tool steps are back.
+// Both progress surfaces show the session checklist: the engine's own latest list, one flat run of steps.
 async function runProgressTest(browser, baseUrl, outDir) {
-  for (const scheme of ["light", "dark"]) {
-    const page = await browser.newPage({ viewport: { width: 393, height: 852 }, colorScheme: scheme, deviceScaleFactor: 2 });
+  // panelWidth: the native composer's column, centred under the transcript.
+  for (const [name, scheme, platform, width, cardWidth, panelWidth] of [
+    ["light", "light", "ios", 393, 347, 347], ["dark", "dark", "ios", 393, 347, 347],
+    ["ipad", "light", "ios", 834, 420, 700], ["mac", "dark", "mac", 1050, 390, 760],
+  ]) {
+    const page = await browser.newPage({ viewport: { width, height: 852 }, colorScheme: scheme, deviceScaleFactor: 2 });
     const errors = [];
     page.on("pageerror", (e) => errors.push(`pageerror: ${e.message}`));
-    await page.goto(`${baseUrl}/index.html?demo=chat&platform=ios`, { waitUntil: "networkidle" });
+    await page.goto(`${baseUrl}/index.html?demo=chat&platform=${platform}`, { waitUntil: "networkidle" });
+    const panel = [(width - panelWidth) / 2, panelWidth, 112];
+    await sendDock(page, { panel });
     await page.waitForTimeout(300);
     const r = await page.evaluate(async () => {
       const send = (m) => window.SwarmChat.receive(Object.assign({ type: "patch", sessionId: "demo-chat-1" }, m));
       const wait = (ms) => new Promise((res) => setTimeout(res, ms));
       const rows = () => [...document.querySelectorAll(".live-area .live-row:not(.leaving)")].map((x) => x.textContent.trim());
-      const step = (id, title, status, more) => Object.assign({ id, title, status, updated: Date.now() / 1000 }, more);
-      const progress = (third) => ({ groups: [{ title: "WorldBench Core-80 基准", steps: [
-        step("1", "冻结 Core-80 原料", "completed", { involved: ["freeze"], path: "/work/core80/manifest.json" }),
-        step("2", "合成 80 个环境", "working", { involved: ["synth", "verify"], count: { current: 52, total: 80, unit: "个环境" } }),
-        step("2a", "第一波", "working", { indent: 1 }),
-        step("3", "基准跑分", third, { involved: ["bench"], eta: new Date().setHours(14, 30, 0, 0) / 1000 }),
-        step("4", "人工抽检 20 个", "cancelled"),
-        step("5", "撰写结果报告", "pending", { involved: ["writer"] }),
-        step("6", "发布", "pending"),
+      const progress = (third) => ({ groups: [{ steps: [
+        { id: "c0", title: "冻结 Core-80 原料", status: "completed" },
+        { id: "c1", title: "合成 80 个环境，@synth 负责", status: "working" },
+        { id: "c2", title: "基准跑分", status: third },
+        { id: "c3", title: "人工抽检 20 个", status: "cancelled" },
+        { id: "c4", title: "撰写结果报告", status: "pending" },
+        { id: "c5", title: "发布", status: "pending" },
       ] }] });
       send({ state: "working", members: [
         { name: "synth", conversation: "c1", color: "#3b93f0", shape: "nuage", face: "neutre", brief: "合成环境" },
-        { name: "verify", conversation: "c2", color: "#2fbfa0", shape: "hexagone", face: "neutre", brief: "核对产出" },
-        { name: "bench", conversation: "c3", color: "#8b5cf6", shape: "capsule", face: "neutre" },
-        { name: "writer", conversation: "c4", color: "#e152b0", shape: "triangle", face: "neutre" },
       ], upsert: [
         { id: "u950", ord: 950, kind: "user", ts: Date.now() / 1000 - 65, text: "跑一遍 Core-80" },
         { id: "t951", ord: 951, kind: "tool", tool: { name: "run_command", icon: "terminal", act: ["Run", "Run"], detail: "pytest core80", status: "done" } },
       ] });
       await wait(200);
+      window.SwarmChat.receive({ type: "command", name: "toggleProgress" });
       const before = rows();
       send({ progress: progress("working") });
       await wait(400);
       const untouched = rows();
-      send({ upsert: [{ id: "t952", ord: 952, kind: "tool", tool: { icon: "checklist", act: ["Update progress", "Update progress"], detail: "WorldBench Core-80 基准", status: "done" } }] });
-      await wait(2600);
+      await wait(2200);
       const shown = [...document.querySelectorAll(".live-area .progress-row:not(.leaving) .progress-title")].map((x) => x.textContent);
+      const more = document.querySelectorAll(".progress-more").length;
+      const count = window.__composerState?.progress?.count;
       const sizes = [...new Set([...document.querySelectorAll(".live-area .progress-row .glyph")].map((g) => `${g.getBoundingClientRect().width}x${g.getBoundingClientRect().height}`))];
       const progFont = getComputedStyle(document.querySelector(".live-area .progress-row")).fontSize;
       const progRowH = Math.round(document.querySelector(".live-area .progress-row").getBoundingClientRect().height);
       const tall = document.querySelector(".live-area").getBoundingClientRect().height;
-      document.querySelectorAll(".live-area .progress-row")[1].click();
+      document.querySelectorAll(".live-area .progress-row")[0].click();
       await wait(300);
       const tallAfter = document.querySelector(".live-area").getBoundingClientRect().height;
+      window.__swarmSent = [];
       const head = (document.querySelector(".live-area .live-head-row:not(.leaving)") || {}).textContent?.trim() || "";
-      const visible = (sel) => [...document.querySelectorAll(sel)].filter((x) => x.getClientRects().length > 0).length;
-      const marks = visible(".live-area .progress-row .member-ref-icon");
-      const outs = visible(".live-area .progress-row .progress-out");
-      const groups = [...document.querySelectorAll(".live-area .progress-group")].map((x) => x.textContent.trim());
-      return { before, untouched, shown, head, marks, outs, sizes, progFont, progRowH, tall, tallAfter, groups };
+      const chips = [...document.querySelectorAll(".live-area .progress-row .progress-title .member-ref")].map((x) => x.textContent.trim());
+      return { before, untouched, shown, more, count, head, chips, sizes, progFont, progRowH, tall, tallAfter };
     });
-    await page.screenshot({ path: path.join(outDir, `progress-${scheme}.png`) });
+    await page.screenshot({ path: path.join(outDir, `progress-${name}.png`) });
+    const layout = await page.evaluate((panel) => {
+      const rect = selector => document.querySelector(selector).getBoundingClientRect();
+      return { width: rect(".live-card").width, edge: rect(".live-card").right - (panel[0] + panel[1]) };
+    }, panel);
+    assert(layout.width === cardWidth && Math.abs(layout.edge) <= 1, name + " checklist layout " + JSON.stringify(layout));
+    await page.locator(".progress-row .progress-title .member-ref").click({ timeout: 2000 });
+    const actions = await page.evaluate(() => window.__swarmSent.filter(m => m.action.startsWith("open")).map(m => [m.action, m.sessionId]));
+    assert(JSON.stringify(actions) === JSON.stringify([["openMember", "c1"]]), "An @id in a step title opens that agent: " + JSON.stringify(actions));
     const after = await page.evaluate(async () => {
       const send = (m) => window.SwarmChat.receive(Object.assign({ type: "patch", sessionId: "demo-chat-1" }, m));
-      send({ progress: { groups: [{ title: "x", steps: [{ id: "1", title: "done", status: "completed" }] }] } });
+      send({ progress: { groups: [{ steps: [{ id: "c0", title: "done", status: "completed" }] }] } });
       await new Promise((res) => setTimeout(res, 1500));
       return [...document.querySelectorAll(".live-area .live-row:not(.leaving)")].map((x) => x.textContent.trim());
     });
-    assert(/pytest core80/.test(r.before[0]), `the turn's step shows in the card below the avatar: ${JSON.stringify(r.before)}`);
-    assert(/pytest core80/.test(r.untouched[0]) && !r.untouched.some((x) => /Core-80 原料/.test(x)), `steps that did not update the progress stay: ${JSON.stringify(r.untouched)}`);
-    assert(r.shown.length === 6, `every top-level step, finished and cancelled too: ${JSON.stringify(r.shown)}`);
-    assert(r.shown[0] === "冻结 Core-80 原料" && r.shown[1] === "合成 80 个环境" && r.shown[2] === "基准跑分" && r.shown[5] === "发布", `rows: ${JSON.stringify(r.shown)}`);
+    assert(/pytest core80/.test(r.before[0]), `the turn's step shows in the floating card: ${JSON.stringify(r.before)}`);
+    assert(r.untouched.length === 6 && /Core-80 原料/.test(r.untouched[0]), "Progress is visible before the tool transcript arrives");
+    assert(JSON.stringify(r.shown) === JSON.stringify(["冻结 Core-80 原料", "合成 80 个环境，synth 负责", "基准跑分", "人工抽检 20 个", "撰写结果报告", "发布"]),
+      "All rows in order: " + JSON.stringify(r.shown));
+    assert(JSON.stringify(r.chips) === JSON.stringify(["synth"]), "The @id in a title is an agent chip: " + JSON.stringify(r.chips));
+    assert(!r.more && r.count === "1/5", "Count excludes cancelled rows: " + JSON.stringify(r));
     assert(r.sizes.length === 1 && r.sizes[0] === "16x16", `every state mark is one size: ${r.sizes}`);
-    assert(r.progFont === "15px" && r.progRowH === 26, `in-chat progress aligns to Step card font & body line-height (15px / 26px): ${r.progFont} / ${r.progRowH}`);
+    assert(r.progFont === (platform === "mac" ? "14px" : "16px") && r.progRowH === (platform === "mac" ? 30 : 36), `shared progress metrics: ${r.progFont} / ${r.progRowH}`);
     assert(r.tall === r.tallAfter, `a step does not open in the conversation, the card keeps its height: ${r.tall} ${r.tallAfter}`);
-    assert(r.outs === 1, `a step's output is one small icon on its line: ${r.outs}`);
     assert(r.head.length > 0, `the avatar's head row stays populated above the progress card: ${r.head}`);
-    assert(r.marks === 4, `each step's agents sit on its line: ${r.marks}`);
-    assert(r.groups.length === 0, `no group title or done/total line in the conversation (only the Overview has it): ${JSON.stringify(r.groups)}`);
     assert(after.length === 1 && /done/.test(after[0]), `a progress with every step done still shows in the card below: ${JSON.stringify(after)}`);
+    // A long list scrolls, and a status change keeps the scroll position.
+    const change = async (status) => {
+      await page.evaluate((status) => {
+        const steps = Array.from({ length: 21 }, (_, i) => ({ id: "c" + i, title: "Queued " + i, status: "pending" }));
+        steps[20].status = status;
+        window.SwarmChat.receive({ type: "patch", sessionId: "demo-chat-1", progress: { groups: [{ steps }] } });
+      }, status);
+      await page.waitForFunction(s => document.querySelectorAll(".live-card .progress-row")[20]?.classList.contains(s), status, { timeout: 2500 });
+    };
+    await change("pending");
+    const card = page.locator(".live-card");
+    assert(await card.locator(".progress-row").count() === 21, "Every step is a row");
+    await card.evaluate(c => { c.scrollTop = c.scrollHeight; });
+    const scroll = await card.evaluate(c => c.scrollTop);
+    await change("working");
+    assert(scroll > 0 && await card.evaluate(c => c.scrollTop) === scroll, "Live status updates preserve checklist scroll");
+    await page.evaluate(() => window.SwarmChat.receive({ type: "setSession", sessionId: "other", working: true, state: "working",
+      items: [{ id: "t", ord: 1, kind: "tool", tool: { name: "read_file", status: "running", icon: "description", act: ["Read", "Read"], detail: "other.js" } }] }));
+    await page.waitForSelector(".live-row .live-detail", { state: "attached", timeout: 2500 });
+    assert(!await page.locator(".progress-row").count(), "An unrelated conversation cannot inherit the checklist");
     assert(errors.length === 0, `progress test errors:\n${errors.join("\n")}`);
     await page.close();
   }
@@ -1388,7 +1200,7 @@ async function runCollapseErrorsTest(browser, baseUrl, outDir) {
       const badge = el.querySelector(".block-failure-count");
       const textEl = el.querySelector(".block-failure-text");
       const rawText = textEl ? [...textEl.childNodes].filter((n) => n.nodeType === 3).map((n) => n.textContent).join("") : el.textContent;
-      return { text: rawText.trim(), count: badge ? badge.textContent.trim() : "" };
+      return { text: rawText.trim(), count: badge ? badge.textContent.trim() : "", conn: el.classList.contains("conn") };
     });
     const sources = document.querySelectorAll(".turn-source").length;
     const days = [...document.querySelectorAll(".time-sep")].map((el) => el.textContent.trim());
@@ -1410,9 +1222,10 @@ async function runCollapseErrorsTest(browser, baseUrl, outDir) {
     `turn 2 should show attempt 3 + ×3, got ${JSON.stringify(initial.blocks[1])}`
   );
   assert(
-    initial.blocks[2].text === "Connection reset by peer" && initial.blocks[2].count === "",
-    `single error should have no count badge, got ${JSON.stringify(initial.blocks[2])}`
+    initial.blocks[2].text === "连不上模型服务" && initial.blocks[2].count === "" && initial.blocks[2].conn,
+    `single connection error shows as not connected without a count badge, got ${JSON.stringify(initial.blocks[2])}`
   );
+  assert(!initial.blocks[0].conn && !initial.blocks[3].conn, `503 and 429 answers stay errors: ${JSON.stringify(initial.blocks)}`);
   assert(
     initial.blocks[3].text === "Rate limited (HTTP 429)" && initial.blocks[3].count === "×2",
     `duplicate consecutive errors should collapse with ×2, got ${JSON.stringify(initial.blocks[3])}`
@@ -1540,6 +1353,122 @@ async function runCollapseErrorsTest(browser, baseUrl, outDir) {
   console.log("collapse-errors test: PASSED");
 }
 
+// app-bugs#446: agy's model calls failing on the network (EOF, TLS handshake timeout) are "not
+// connected", not task errors. Nine retries and agy's own canned "network issue" reply collapse into
+// one quiet line (连不上模型服务 ×10), never the raw Go HTTP chain in red; the live card's failed turn
+// shows the same quiet row; and while this device's own link is down (Reconnecting pill) no send
+// phase times out.
+async function runConnectionTest(browser, baseUrl, outDir) {
+  const errors = [];
+  const now = Math.floor(Date.now() / 1000);
+  const chain = 'request failed: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse": Post "https://oauth2.googleapis.com/token": EOF';
+  const items = () => {
+    const list = [];
+    let ord = 10;
+    const push = (it) => list.push(Object.assign({ ord: (ord += 10) }, it));
+    push({ id: "u0", kind: "user", ts: now - 900, text: "Kimi 和 GLM 接好了吗" });
+    push({ id: "a0", kind: "agent", ts: now - 890, text: "接好了，App 模型选择器还差一个修复。" });
+    push({ id: "in1", kind: "inbox", ts: now - 600, sender: "@monitor", text: "复核结果" });
+    for (let i = 1; i <= 8; i += 1) push({ id: `e${i}`, kind: "error", ts: now - 600 + i * 10, text: `API error (attempt ${i}): ${chain}` });
+    push({ id: "e9", kind: "error", ts: now - 500, text: `agent executor error: generating and executing: ${chain}` });
+    push({ id: "n9", kind: "agent", ts: now - 499, text: "⚠ There was a network issue connecting to the server, please try again." });
+    push({ id: "u1", kind: "user", ts: now - 400, text: "额度用完了吗" });
+    push({ id: "q1", kind: "error", ts: now - 395, text: "You've hit your 5-hour limit · resets 9pm (Asia/Taipei)" });
+    push({ id: "u2", kind: "user", ts: now - 300, text: "继续" });
+    push({ id: "a2", kind: "agent", ts: now - 290, text: "好的，已经恢复。" });
+    return list;
+  };
+  const snap = (platform) => ({ type: "setSession", sessionId: "conn-1", title: "Agentix", state: "idle", working: false,
+    hasOlder: false, platform, look: { shape: "galet", face: "attentif", color: "#0099D4", state: "idle", pose: "" },
+    members: [{ id: "c-mon", name: "monitor", label: "资源监控", shape: "nuage", face: "attentif", color: "#007AFF", state: "idle", pose: "" }],
+    items: items() });
+  for (const scheme of ["light", "dark"]) {
+    const page = await browser.newPage({ viewport: { width: 393, height: 852 }, colorScheme: scheme, deviceScaleFactor: 2 });
+    page.on("pageerror", (e) => errors.push(`connection pageerror: ${e.message}`));
+    await page.goto(`${baseUrl}/index.html?platform=ios`, { waitUntil: "networkidle" });
+    await page.evaluate((m) => window.SwarmChat.receive(m), snap("ios"));
+    await page.waitForTimeout(300);
+    const r = await page.evaluate(() => {
+      const blocks = [...document.querySelectorAll(".block-failure")].map((el) => ({
+        text: el.querySelector(".block-failure-text").firstChild.textContent.trim(),
+        count: el.querySelector(".block-failure-count")?.textContent || "",
+        conn: el.classList.contains("conn"),
+        color: getComputedStyle(el).color,
+      }));
+      const danger = getComputedStyle(document.documentElement).getPropertyValue("--danger").trim();
+      return { blocks, danger, raw: document.body.textContent.includes("oauth2.googleapis.com") || document.body.textContent.includes("network issue") };
+    });
+    assert(r.blocks.length === 2, `one quiet line for the network failure plus the real quota error: ${JSON.stringify(r)}`);
+    assert(r.blocks[0].conn && r.blocks[0].text === "连不上模型服务" && r.blocks[0].count === "×10",
+      `nine retries and agy's canned notice collapse into 连不上模型服务 ×10: ${JSON.stringify(r)}`);
+    assert(!r.blocks[1].conn && r.blocks[1].text.startsWith("You've hit your 5-hour limit"), `a quota error stays an error: ${JSON.stringify(r)}`);
+    assert(r.blocks[0].color !== r.blocks[1].color, `the connection line is not in the error color: ${JSON.stringify(r)}`);
+    assert(!r.raw, "neither the raw HTTP chain nor agy's English notice shows in the transcript");
+    if (outDir) {
+      fs.mkdirSync(outDir, { recursive: true });
+      await page.screenshot({ path: path.join(outDir, `connection-iphone-${scheme}.png`) });
+    }
+    if (scheme === "light") {
+      // The latest turn fails on the network while it is still on screen: the card ends on the same quiet row.
+      const live = await page.evaluate(async (ts) => {
+        const send = (m) => window.SwarmChat.receive(Object.assign({ type: "patch", sessionId: "conn-1" }, m));
+        const wait = (ms) => new Promise((res) => setTimeout(res, ms));
+        send({ state: "working", working: true, upsert: [{ id: "u3", ord: 900, kind: "user", ts, text: "再试一次" }] });
+        await wait(300);
+        send({ upsert: [
+          { id: "e31", ord: 910, kind: "error", ts: ts + 1, text: "API error (attempt 1): request failed: Post \"https://x\": net/http: TLS handshake timeout" },
+          { id: "e32", ord: 920, kind: "error", ts: ts + 2, text: "API error (attempt 2): request failed: Post \"https://x\": EOF" },
+        ] });
+        send({ state: "idle", working: false, upsert: [{ id: "n33", ord: 2100000933, kind: "agent", live: true, ts: ts + 3, text: "⚠ There was a network issue connecting to the server, please try again." }] });
+        await wait(3500);
+        const head = document.querySelector(".live-area .live-head-row:not(.leaving)");
+        return {
+          head: head ? head.textContent : "",
+          quiet: Boolean(head && head.classList.contains("live-quiet")),
+          error: Boolean(head && head.classList.contains("live-error")),
+          agentText: [...document.querySelectorAll(".agent-body")].some((el) => el.textContent.includes("network issue")),
+          resume: Boolean(document.querySelector(".composer-continue, [data-action='continue']")),
+        };
+      }, now - 30);
+      assert(live.head.includes("连不上模型服务") && live.head.includes("×3") && live.quiet && !live.error && !live.agentText,
+        `a failed latest turn on the network ends its card on the quiet row: ${JSON.stringify(live)}`);
+      if (outDir) await page.screenshot({ path: path.join(outDir, "connection-live-iphone-light.png") });
+    }
+    await page.close();
+  }
+
+  // While the phone's own link is down the send phase keeps counting instead of failing.
+  const page = await browser.newPage({ viewport: { width: 393, height: 852 }, colorScheme: "light" });
+  page.on("pageerror", (e) => errors.push(`connection pageerror: ${e.message}`));
+  await page.goto(`${baseUrl}/index.html?demo=chat&platform=ios`, { waitUntil: "networkidle" });
+  await page.waitForTimeout(300);
+  const down = await page.evaluate(async () => {
+    const send = (m) => window.SwarmChat.receive(Object.assign({ type: "patch", sessionId: "demo-chat-1" }, m));
+    const wait = (ms) => new Promise((res) => setTimeout(res, ms));
+    const head = () => document.querySelector(".live-area .live-head-row:not(.leaving)");
+    const look = () => { const h = head(); return { text: h ? h.textContent : "", error: Boolean(h && h.classList.contains("live-error")),
+      quiet: Boolean(h && h.classList.contains("live-quiet")), pill: !document.getElementById("conn-pill").hidden }; };
+    send({ connection: "Reconnecting", state: "working", working: true, upsert: [{ id: "u990", ord: 990, kind: "user", live: true, ts: Date.now() / 1000, text: "hello" }] });
+    await wait(300);
+    const real = Date.now;
+    Date.now = () => real() + 95000;
+    await wait(1200);
+    const offline = look();
+    send({ connection: "" });
+    await wait(1200);
+    const online = look();
+    Date.now = real;
+    return { offline, online };
+  });
+  await page.close();
+  assert(down.offline.pill && /准备开始处理/.test(down.offline.text) && !down.offline.error && !down.offline.quiet,
+    `no send phase times out while this device reconnects: ${JSON.stringify(down)}`);
+  assert(!down.online.pill && /收到了，但一直没开始处理/.test(down.online.text) && down.online.quiet && !down.online.error,
+    `back online, the long wait shows quietly while the turn runs: ${JSON.stringify(down)}`);
+  assert(errors.length === 0, `connection test errors: ${errors.join(", ")}`);
+  console.log("connection test: PASSED");
+}
+
 // A send phase that runs past its limit turns red instead of counting forever, and the page asks
 // for the chat again once (it may have missed the turn's progress).
 async function runPhaseTimeoutTest(browser, baseUrl) {
@@ -1562,19 +1491,29 @@ async function runPhaseTimeoutTest(browser, baseUrl) {
     await wait(600);
     const head = heads()[0];
     const after = { head: head ? head.textContent : "", error: Boolean(head && head.classList.contains("live-error")),
+      quiet: Boolean(head && head.classList.contains("live-quiet")),
       running: heads().filter((x) => x.classList.contains("running")).length, reloads: reloads() };
     await wait(400);
     after.reloadsLater = reloads();
+    // The turn ends without having taken the message: now it failed, in red.
+    send({ state: "idle", working: false });
+    await wait(600);
+    const idleHead = heads()[0];
+    const ended = { head: idleHead ? idleHead.textContent : "", error: Boolean(idleHead && idleHead.classList.contains("live-error")) };
+    send({ state: "working", working: true });
+    await wait(300);
     // The turn's first step still moves the card on.
     send({ upsert: [{ id: "t981", ord: 981, kind: "tool", ts: Date.now() / 1000, tool: { name: "run_command", icon: "terminal", act: ["Run", "Run"], detail: "ls", status: "running" } }] });
     await wait(3500);
     Date.now = real;
-    return { before, after, moved: rows().some((x) => x.textContent.includes("ls")) };
+    return { before, after, ended, moved: rows().some((x) => x.textContent.includes("ls")) };
   });
   await page.close();
   assert(errors.length === 0, `phase timeout test errors: ${errors.join(", ")}`);
   assert(/准备开始处理/.test(r.before.head) && !r.before.error, `a fresh send shows 准备开始处理: ${JSON.stringify(r)}`);
-  assert(/一直没接上这条消息/.test(r.after.head) && r.after.error && r.after.running === 0, `Hand over past its limit turns red: ${JSON.stringify(r)}`);
+  assert(/收到了，但一直没开始处理/.test(r.after.head) && !r.after.error && r.after.quiet && r.after.running === 0,
+    `Hand over past its limit stops counting in quiet ink while the turn still runs (Stop shows): ${JSON.stringify(r)}`);
+  assert(/收到了，但一直没开始处理/.test(r.ended.head) && r.ended.error, `once nothing runs, the timed-out phase is red: ${JSON.stringify(r)}`);
   assert(r.after.reloads === 1 && r.after.reloadsLater === 1, `the page asks for the chat again once: ${JSON.stringify(r)}`);
   assert(r.moved, `a late step still comes into the card: ${JSON.stringify(r)}`);
   console.log("phase timeout test: PASSED");
@@ -1652,9 +1591,43 @@ async function runBehindStepTest(browser, baseUrl) {
       error: Boolean(row && row.classList.contains("live-error")),
     };
   }, demo("chat"));
+  // app-bugs#495: Claude Code and Codex take a steer in at once (held, no longer behind) but read it only
+  // after the model call in flight, 5.5 min that time. 109 s on, the app came back to the foreground and
+  // said 一直没接上这条消息 though the runner had the message all along. Held waits like behind; past
+  // that limit it says the message was received, and only once nothing runs does it turn red.
+  const r3 = await page.evaluate(async (A) => {
+    const wait = (ms) => new Promise((res) => setTimeout(res, ms));
+    const reloads = () => (window.__swarmSent || []).filter((m) => m.action === "retryLoad").length;
+    const look = () => {
+      const row = document.querySelector(".live-area .live-head-row:not(.leaving)");
+      return { text: row ? row.textContent : "", error: Boolean(row && row.classList.contains("live-error")),
+        quiet: Boolean(row && row.classList.contains("live-quiet")) };
+    };
+    const sid = "demo-chat-3";
+    const live = { id: "live9", ord: 2000000009, kind: "user", live: true, held: true, ts: Date.now() / 1000 - 109, text: "不能牺牲成功率啊。" };
+    const before = reloads();
+    window.SwarmChat.receive(Object.assign({}, A, { sessionId: sid, state: "working", working: true, items: A.items.concat([live]) }));
+    await wait(800);
+    const waiting = Object.assign(look(), { reloads: reloads() - before });
+    const real = Date.now;
+    Date.now = () => real() + 600000;
+    await wait(1200);
+    const long = look();
+    window.SwarmChat.receive({ type: "patch", sessionId: sid, state: "idle", working: false });
+    await wait(800);
+    const ended = look();
+    Date.now = real;
+    return { waiting, long, ended };
+  }, demo("chat"));
   await page.close();
   const minutes = (t) => /[12]m( \d+s)?$/.test(t);
   assert(errors.length === 0, `behind-step test errors: ${errors.join(", ")}`);
+  assert(r3.waiting.text === "还在处理上一步" && !r3.waiting.error && r3.waiting.reloads === 0,
+    `a steer the engine took in but has not read yet waits behind the step, past 90 s: ${JSON.stringify(r3)}`);
+  assert(r3.long.text.includes("收到了，还排在上一步后面") && r3.long.quiet && !r3.long.error,
+    `past the step limit while the turn runs it says the message is received and queued, quietly: ${JSON.stringify(r3)}`);
+  assert(r3.ended.text.includes("收到了，但一直没开始处理") && r3.ended.error,
+    `once nothing runs, the untaken message turns red and still says it was received: ${JSON.stringify(r3)}`);
   assert(r.fresh.text === "还在处理上一步" && !r.fresh.hasTimerEl && !r.fresh.error,
     `a send into a running turn waits for the current step without right-side timer: ${JSON.stringify(r)}`);
   assert(r.later.text === "还在处理上一步" && !r.later.hasTimerEl && !r.later.error && minutes(r.later.elapsed),
@@ -1761,21 +1734,23 @@ async function runStopTest(browser, baseUrl, outDir) {
     const wait = (ms) => new Promise((res) => setTimeout(res, ms));
     const rows = () => [...document.querySelectorAll(".live-area .live-head-row:not(.leaving)")];
     const text = (r) => [...r.children].filter((c) => !c.classList.contains("live-icon")).map((c) => c.textContent).join("").trim();
-    const btn = () => document.querySelector(".send-btn");
-    window.SwarmChat.receive({ type: "command", name: "clearDraft" });
+    // What the native composer shows (its Stop button spins while `stopping`).
+    const composer = () => (window.__swarmSent || []).filter((m) => m.action === "composerState").at(-1) || {};
+    const stops = () => (window.__swarmSent || []).filter((m) => m.action === "stop").length;
     send({ state: "working", working: true, upsert: [{ id: "u970", ord: 970, kind: "user", ts: Date.now() / 1000 - 3, text: "gdrive" }] });
     await wait(400);
-    const before = { kind: btn().dataset.kind, disabled: btn().disabled };
-    btn().click();
+    const before = { working: window.SwarmChat.getState().working, stopping: composer().stopping, stops: stops() };
+    // The composer's Stop button.
+    window.SwarmChat.receive({ type: "command", name: "stop" });
     await new Promise((res) => requestAnimationFrame(() => requestAnimationFrame(res)));
     const stopping = { head: rows()[0] ? text(rows()[0]) : "", running: rows()[0] && rows()[0].classList.contains("running"),
-      kind: btn().dataset.kind, disabled: btn().disabled, spinner: Boolean(btn().querySelector(".spinner")) };
+      stopping: composer().stopping, stops: stops() - before.stops };
     const frozen = rows().slice(1).filter((x) => x.classList.contains("running")).length;
     await wait(300);
     send({ state: "idle", working: false });
     await wait(400);
     const stopped = { head: rows()[0] ? text(rows()[0]) : "", running: rows().filter((x) => x.classList.contains("running")).length,
-      kind: btn().dataset.kind, card: Boolean(document.querySelector(".live-area:not(.rest)")) };
+      stopping: composer().stopping, card: Boolean(document.querySelector(".live-area:not(.rest)")) };
     return { before, stopping, frozen, stopped };
   });
   await page.screenshot({ path: path.join(outDir, "stop-stopped.png") });
@@ -1785,7 +1760,7 @@ async function runStopTest(browser, baseUrl, outDir) {
     const wait = (ms) => new Promise((res) => setTimeout(res, ms));
     const rows = () => [...document.querySelectorAll(".live-area .live-head-row:not(.leaving)")];
     const text = (r) => [...r.children].filter((c) => !c.classList.contains("live-icon")).map((c) => c.textContent).join("").trim();
-    const btn = () => document.querySelector(".send-btn");
+    const composer = () => (window.__swarmSent || []).filter((m) => m.action === "composerState").at(-1) || {};
     send({ state: "working", working: true, upsert: [{ id: "u972", ord: 972, kind: "user", ts: Date.now() / 1000, text: "again" }] });
     await wait(400);
     const hadOldStop = rows().some((x) => /停/.test(x.textContent));
@@ -1793,21 +1768,20 @@ async function runStopTest(browser, baseUrl, outDir) {
     await new Promise((res) => requestAnimationFrame(() => requestAnimationFrame(res)));
     const cmdStopping = {
       head: rows()[0] ? text(rows()[0]) : "",
-      spinner: Boolean(btn().querySelector(".spinner")),
-      disabled: btn().disabled,
+      stopping: composer().stopping,
     };
     return { hadOldStop, cmdStopping };
   });
   await page.close();
   assert(errors.length === 0, `stop test errors: ${errors.join(", ")}`);
-  assert(r.before.kind === "stop" && !r.before.disabled, `working shows the stop button: ${JSON.stringify(r.before)}`);
+  assert(r.before.working && !r.before.stopping && r.before.stops === 0, `working, not yet stopping: ${JSON.stringify(r.before)}`);
   assert(/^正在停下来/.test(r.stopping.head) && r.stopping.running, `pressing Stop puts 正在停下来 on the avatar's head row at once: ${JSON.stringify(r.stopping)}`);
-  assert(r.stopping.spinner && r.stopping.disabled, `the stop button spins while stopping: ${JSON.stringify(r.stopping)}`);
+  assert(r.stopping.stopping === true && r.stopping.stops === 1, `Stop asks the app once and the composer shows stopping: ${JSON.stringify(r.stopping)}`);
   assert(r.frozen === 0, "the send's phases stop counting");
   assert(/^已停下/.test(r.stopped.head) && r.stopped.running === 0 && r.stopped.card, `once over the head keeps 已停下: ${JSON.stringify(r.stopped)}`);
-  assert(r.stopped.kind === "send", `the button is back to send: ${JSON.stringify(r.stopped)}`);
+  assert(r.stopped.stopping === false, `the composer is no longer stopping: ${JSON.stringify(r.stopped)}`);
   assert(!next.hadOldStop, "the next turn's head has no stop line");
-  assert(/^正在停下来/.test(next.cmdStopping.head) && next.cmdStopping.spinner && next.cmdStopping.disabled,
+  assert(/^正在停下来/.test(next.cmdStopping.head) && next.cmdStopping.stopping === true,
     `stop command (⌘.) shows 正在停下来 immediately: ${JSON.stringify(next.cmdStopping)}`);
   console.log("stop test: PASSED");
 }
@@ -1817,6 +1791,7 @@ async function runThinkingTest(browser, baseUrl) {
   const errors = [];
   page.on("pageerror", (e) => errors.push(`pageerror: ${e.message}`));
   await page.goto(`${baseUrl}/index.html?demo=chat&platform=ios`, { waitUntil: "networkidle" });
+  await sendDock(page);
   await page.waitForTimeout(300);
   const r = await page.evaluate(async () => {
     const send = (m) => window.SwarmChat.receive(Object.assign({ type: "patch", sessionId: "demo-chat-1" }, m));
@@ -1840,6 +1815,7 @@ async function runThinkingTest(browser, baseUrl) {
     await wait(100);
     const opened = headRows().map(text);
     const openedBorder = cardVisible();
+    window.SwarmChat.receive({ type: "command", name: "toggleProgress" });
     think("live951", 951, "**Reading the request**\n\nThe user wants a plan.");
     await wait(350);
     const first = headLine();
@@ -1902,15 +1878,15 @@ async function runThinkingTest(browser, baseUrl) {
     await wait(50);
     send({ upsert: [{ id: "ans959", ord: 958, kind: "agent", live: true, text: "Here is the plan." }] });
     await wait(300);
-    const answer = { area: Boolean(document.querySelector(".live-area:not(.rest)")), rest: Boolean(document.querySelector(".live-area.rest .live-avatar svg")) && !document.querySelector(".live-area.rest .live-row:not(.leaving)"), text: [...document.querySelectorAll(".agent-body")].some((el) => el.textContent.includes("Here is")) };
+    const answer = { area: Boolean(document.querySelector(".live-area:not(.rest)")), retained: rows().length === 5 && cardVisible(), text: [...document.querySelectorAll(".agent-body")].some((el) => el.textContent.includes("Here is")) };
     return { answer, saved, opened, openedBorder, first, singleHeight, height, thinkBorder, thinkHasIcon, avatar, held, second, secondCount, partial, sentence, shimmerAlone, withTool, toolHasSpinner, cardThoughtHasBulb, shimmerInCard, headStillShimmers, toolBorder, oneByOne, pushed, rowHeights, look };
   });
   assert(r.opened.length === 1 && /^正在组织思路/.test(r.opened[0]) && !r.openedBorder,
     `send phases replace each other in place on one borderless head row: ${JSON.stringify(r.opened)} card=${r.openedBorder}`);
-  assert(r.first === "Reading the request" && !r.thinkHasIcon && !r.thinkBorder,
-    `a thought heading sits beside the avatar with no lightbulb and no card below: ${JSON.stringify({ first: r.first, icon: r.thinkHasIcon, card: r.thinkBorder })}`);
-  assert(r.singleHeight >= 34 && r.singleHeight <= 40 && r.height >= 180 && r.height <= 210,
-    `single head height (${r.singleHeight}px) expands with 5-row Steps card below once tools arrive (${r.height}px)`);
+  assert(r.first === "Reading the request" && !r.thinkHasIcon && r.thinkBorder,
+    `a thought heading sits beside the avatar with no lightbulb above the fixed card: ${JSON.stringify({ first: r.first, icon: r.thinkHasIcon, card: r.thinkBorder })}`);
+  assert(r.singleHeight === r.height && r.height === 36,
+    `single head height (${r.singleHeight}px) stays fixed with five floating rows (${r.height}px)`);
   assert(r.avatar && r.avatar.size === 32 && Math.abs(r.avatar.cx - 16) <= 2 && Math.abs(r.avatar.cy - 18) <= 2,
     `the standalone avatar sits flush left in the head row: ${JSON.stringify(r.avatar)}`);
   assert(r.avatar.labelLeft >= r.avatar.right + 8 && Math.abs(r.avatar.labelY - 18) <= 2,
@@ -1920,16 +1896,16 @@ async function runThinkingTest(browser, baseUrl) {
   assert(r.partial === "Drafting the steps", `a first sentence still being written waits: ${r.partial}`);
   assert(r.sentence === "Looking at the files first, since the configs differ." && r.shimmerAlone, `a paragraph shows its first sentence, shimmering on the head row: ${JSON.stringify(r)}`);
   assert(r.withTool === "Runpytest tool953" && r.toolHasSpinner && r.cardThoughtHasBulb && !r.shimmerInCard && r.headStillShimmers && r.toolBorder,
-    `first tool opens the card below with running spinner, lightbulb on thoughts, and shimmer only on head row: ${JSON.stringify({ withTool: r.withTool, toolHasSpinner: r.toolHasSpinner, cardThoughtHasBulb: r.cardThoughtHasBulb, shimmerInCard: r.shimmerInCard, headStillShimmers: r.headStillShimmers, toolBorder: r.toolBorder })}`);
+    `first tool joins the card with running spinner, lightbulb on thoughts, and shimmer only on head row: ${JSON.stringify({ withTool: r.withTool, toolHasSpinner: r.toolHasSpinner, cardThoughtHasBulb: r.cardThoughtHasBulb, shimmerInCard: r.shimmerInCard, headStillShimmers: r.headStillShimmers, toolBorder: r.toolBorder })}`);
   assert(r.oneByOne <= 1, `tools started together come in one by one, never two within a beat: ${r.oneByOne}`);
   assert(r.rowHeights.every((h) => h === 26), `every step row matches body line-height (26px): ${JSON.stringify(r.rowHeights)}`);
   assert(r.pushed.length === 5 && r.pushed[0].includes("tool956") && r.pushed[4].includes("Looking at the files"),
     `capped at five step rows, newest on top: ${JSON.stringify(r.pushed)}`);
   assert(JSON.stringify(r.saved) === JSON.stringify(r.pushed), `saved thoughts keep one line per paragraph, in place: ${JSON.stringify(r.saved)}`);
-  assert(r.look.bg === "rgba(0, 0, 0, 0)" && parseFloat(r.look.border) > 0 && r.look.h >= 148 && r.look.h <= 156,
+  assert(r.look.bg !== "rgba(0, 0, 0, 0)" && parseFloat(r.look.border) > 0 && r.look.h >= 148 && r.look.h <= 156,
     `the 5-row Steps card is a hairline outline matching 5 * 26 + 20 = 150px: ${JSON.stringify(r.look)}`);
-  assert(!r.answer.area && r.answer.text, `an answer replaces the area at once: ${JSON.stringify(r.answer)}`);
-  assert(r.answer.rest, `the avatar stays under the answer, resting with no lines: ${JSON.stringify(r.answer)}`);
+  assert(r.answer.area && r.answer.text, `streaming text appears above the active footer: ${JSON.stringify(r.answer)}`);
+  assert(r.answer.retained, `the working avatar retains five steps during text: ${JSON.stringify(r.answer)}`);
   assert(errors.length === 0, errors.join("\n"));
   await page.close();
   console.log("thinking test: PASSED");
@@ -1942,6 +1918,7 @@ async function runWindowTest(browser, baseUrl) {
   const errors = [];
   page.on("pageerror", (e) => errors.push(`pageerror: ${e.message}`));
   await page.goto(`${baseUrl}/index.html?demo=chat&platform=ios`, { waitUntil: "networkidle" });
+  await sendDock(page);
   await page.waitForTimeout(300);
   const r = await page.evaluate(async () => {
     const wait = (ms) => new Promise((res) => setTimeout(res, ms));
@@ -1982,10 +1959,9 @@ async function runWindowTest(browser, baseUrl) {
     const last = samples[samples.length - 1];
     const kept = document.querySelectorAll('[data-block-id="w0"].kept').length;
     // Sending a three-line prompt: the composer shrinks back to one line, and the transcript must
-    // not drop by that height in one frame.
-    const input = document.querySelector(".composer-input");
-    input.focus();
-    document.execCommand("insertText", false, "one\ntwo\nthree");
+    // not drop by that height in one frame. The app's `dock` for the three lines, then the send.
+    const dock = (height) => window.SwarmChat.receive({ type: "dock", height, keyboard: 0, panel: [16, innerWidth - 32, height - 8] });
+    dock(168);
     await wait(400);
     window.scrollTo(0, document.documentElement.scrollHeight);
     await wait(300);
@@ -1995,7 +1971,8 @@ async function runWindowTest(browser, baseUrl) {
     on = true;
     const tick2 = () => { tops.push(ref.getBoundingClientRect().top); if (on) requestAnimationFrame(tick2); };
     requestAnimationFrame(tick2);
-    document.querySelector(".send-btn").click();
+    window.SwarmChat.receive({ type: "composerSent" });
+    dock(120);
     await wait(500);
     on = false;
     let sendStep = 0;
@@ -2018,24 +1995,23 @@ async function runBottomLayoutTest(browser, baseUrl) {
   const page = await browser.newPage({ viewport: { width: 393, height: 852 }, colorScheme: "light" });
   await page.goto(`${baseUrl}/index.html?demo=chat&platform=ios`, { waitUntil: "networkidle" });
   await page.evaluate(() => { document.documentElement.style.setProperty("--safe-top", "116px"); document.documentElement.style.setProperty("--safe-bottom", "34px"); });
+  await sendDock(page, { height: 120 });
   await page.waitForTimeout(400);
   const r = await page.evaluate(async () => {
     const wait = (ms) => new Promise((res) => setTimeout(res, ms));
     window.scrollTo(0, document.documentElement.scrollHeight);
     await wait(400);
     const dock = document.getElementById("composer-dock");
-    const glass = [...dock.querySelectorAll("*")].map((e) => e.getBoundingClientRect()).filter((q) => q.height > 0);
-    const composerTop = Math.min(...glass.map((q) => q.top));
     window.dispatchEvent(new Event("touchstart"));
     window.scrollTo(0, 0);
     await wait(30);
     window.dispatchEvent(new Event("touchend"));
     await wait(300);
-    return { composerTop, dockHeight: dock.getBoundingClientRect().height,
+    return { dockHeight: dock.getBoundingClientRect().height,
       dockVar: getComputedStyle(document.documentElement).getPropertyValue("--dock-height"),
       rootPad: parseFloat(getComputedStyle(document.getElementById("root")).paddingBottom) };
   });
-  assert(Math.abs(parseFloat(r.dockVar) - r.dockHeight) < 1, `--dock-height ${r.dockVar} must follow the dock's height ${r.dockHeight} after the safe area changes`);
+  assert(Math.abs(parseFloat(r.dockVar) - r.dockHeight) < 1, `--dock-height ${r.dockVar} must follow the dock's height ${r.dockHeight} (the composer and the queued messages above it)`);
   assert(r.rootPad >= r.dockHeight + 16, `transcript bottom padding ${r.rootPad} must clear the composer (${r.dockHeight})`);
   // A pull past the bottom springs back natively: after the finger lifts, the follower leaves the
   // page alone while it still scrolls by itself, then glides to the bottom once it is still.
@@ -2073,7 +2049,8 @@ async function runBottomLayoutTest(browser, baseUrl) {
 
 // 到底后继续滚 (app-bugs#2): on a Mac, scrolling on past the bottom rubber-bands the page. WebKit then
 // reports the overshoot as both the scroll position and visualViewport.offsetTop while it keeps fixed
-// boxes on screen itself, so --vv-top must leave it out or the composer sinks below the window.
+// boxes on screen itself, so --vv-top must leave it out or the dock (what hangs above the native
+// composer, whose foot is the window's) sinks below the window.
 // Chromium has no rubber band: the page gets a stand-in visualViewport and scroll position.
 async function runOverscrollDockTest(browser, baseUrl) {
   const page = await browser.newPage({ viewport: { width: 1140, height: 640 }, colorScheme: "light" });
@@ -2090,6 +2067,7 @@ async function runOverscrollDockTest(browser, baseUrl) {
     window.__fakeVV = fake;
   });
   await page.goto(`${baseUrl}/index.html?demo=chat&platform=mac`, { waitUntil: "networkidle" });
+  await sendDock(page);
   await page.waitForTimeout(400);
   const r = await page.evaluate(async () => {
     const frames = async (n) => { for (let i = 0; i < n; i++) await new Promise((res) => requestAnimationFrame(res)); };
@@ -2128,91 +2106,163 @@ async function runOverscrollDockTest(browser, baseUrl) {
   await page.close();
 }
 
-// WebKit ignores focus({ preventScroll: true }) on a contenteditable inside position:fixed and
-// jumps window.scrollY (0 on iOS/iPadOS, rect.centerY - innerHeight/2 on Mac) when voice input
-// finishes or a completion is picked (app-bugs#11). The composer must restore (scrollX, scrollY)
-// synchronously before paint so the transcript never jumps up and drops back down.
-async function runVoiceFocusScrollTest(browser, baseUrl) {
-  for (const d of [
-    { name: "mac", platform: "mac", width: 1140, height: 800 },
-    { name: "iphone", platform: "ios", width: 393, height: 852 },
-  ]) {
-    const page = await browser.newPage({ viewport: { width: d.width, height: d.height } });
-    await page.addInitScript(() => {
-      window.__swarmSent = [];
-      window.webkit = { messageHandlers: { swarm: { postMessage: (m) => window.__swarmSent.push(m) } } };
-    });
-    await page.goto(`${baseUrl}/index.html`, { waitUntil: "networkidle" });
-    await page.evaluate(({ platform }) => {
-      window.SwarmChat.receive({ type: "init", platform, hardwareKeyboard: platform === "mac", phone: platform === "ios" });
-      const items = [];
-      for (let i = 0; i < 40; i += 1) {
-        items.push({
-          id: `m-${i}`,
-          ord: i * 10,
-          kind: i % 2 === 0 ? "user" : "agent",
-          text: `Turn ${i}: ` + "Long conversation body to keep the chat several screens tall. ".repeat(4),
-          ts: 1700000000 + i * 60,
-        });
+// The keyboard, as the native composer reports it (`dock` with `keyboard` > 0 and the animation's
+// `duration`): the page never resizes for it. The transcript's padding (--dock-height) changes at
+// once, the page does not scroll by itself while the keyboard moves (the app moves a pinned chat's
+// scroll offset in the keyboard's own animation), and afterwards a pinned chat's end sits just above
+// the composer while a reader stays where they were.
+async function runKeyboardMotionTest(browser, baseUrl) {
+  const KB = 336;
+  const REST = 120;
+  const page = await webkitPage(browser, { viewport: { width: 402, height: 874 }, hasTouch: true });
+  await page.goto(`${baseUrl}/index.html?demo=chat&platform=ios`, { waitUntil: "networkidle" });
+  await page.evaluate(() => {
+    window.SwarmChat.receive({ type: "init", platform: "ios", phone: true });
+  });
+  await sendDock(page, { height: REST });
+  await page.waitForTimeout(900);
+  const sample = () => page.evaluate(async () => {
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    const blocks = document.querySelectorAll("[data-slot='blocks'] > [data-block-id]");
+    const last = [...blocks].reverse().find((el) => el.getBoundingClientRect().height > 0);
+    const bottom = last.getBoundingClientRect().bottom;
+    const st = window.SwarmChat.getState();
+    return {
+      y: scrollY, end: document.documentElement.scrollHeight - innerHeight, bottom,
+      sticky: st.stickToBottom, kbOpen: st.kbOpen,
+      gap: innerHeight - st.dock.covers - bottom,
+      pad: parseFloat(getComputedStyle(document.getElementById("root")).paddingBottom),
+    };
+  });
+  const start = await sample();
+  assert(start.y > 600 && start.sticky && start.end === start.y && start.bottom > 0, `expected a long chat, y=${start.y}`);
+  // Native keyboard snapshots only include the web view. The transcript needs
+  // its own paper behind the ink even when the surrounding host is transparent.
+  const checkPaper = async (p) => {
+    const backdrop = await p.locator("#root").evaluate((root) => ({
+      actual: getComputedStyle(root).backgroundColor,
+      // Standalone previews put --paper on the body in both appearances.
+      paper: getComputedStyle(document.body).backgroundColor,
+    }));
+    assert(backdrop.actual === backdrop.paper && backdrop.paper.startsWith("rgb("),
+      `iOS keyboard snapshot missing paper: ${JSON.stringify(backdrop)}`);
+  };
+  await checkPaper(page);
+  const failures = [];
+  for (const reading of [false, true]) {
+    if (reading) {
+      await page.mouse.move(180, 300);
+      await page.mouse.wheel(0, -550);
+      await page.waitForTimeout(350);
+    }
+    const before = await sample();
+    if (reading) assert(!before.sticky && before.y < start.y - 400, "reader must be away from the end");
+    for (const open of [true, false]) {
+      // The keyboard moves for 300 ms: every frame of it the page must keep its own scroll position
+      // (short of the browser clamping it to a page that got shorter), and the padding is final at once.
+      const during = await page.evaluate(async ({ open, KB, REST }) => {
+        const y0 = scrollY;
+        const padOf = () => parseFloat(getComputedStyle(document.getElementById("root")).paddingBottom);
+        const pad0 = padOf();
+        window.SwarmChat.receive({ type: "dock", height: open ? REST + KB : REST, keyboard: open ? KB : 0,
+          duration: 0.3, panel: [16, innerWidth - 32, 112] });
+        const padDelta = padOf() - pad0;
+        const kbClass = document.documentElement.classList.contains("keyboard-open");
+        let moved = 0;
+        const t0 = performance.now();
+        while (performance.now() - t0 < 300) {
+          await new Promise((r) => requestAnimationFrame(r));
+          const end = document.documentElement.scrollHeight - innerHeight;
+          moved = Math.max(moved, Math.abs(scrollY - Math.min(y0, end)));
+        }
+        return { padDelta, kbClass, moved };
+      }, { open, KB, REST });
+      if (Math.abs(during.padDelta - (open ? KB : -KB)) > 0.5 || during.kbClass !== open || during.moved > 0.5) {
+        failures.push({ reading, open, during: true, ...during });
       }
-      window.SwarmChat.receive({
-        type: "setSession",
-        sessionId: "long-voice-1",
-        title: "Long Transcript",
-        state: "idle",
-        working: false,
-        loading: false,
-        items,
-      });
-    }, d);
-    await page.waitForTimeout(120);
-
-    const res = await page.evaluate(async ({ platform }) => {
-      const frames = async (n) => { for (let i = 0; i < n; i++) await new Promise((r) => requestAnimationFrame(r)); };
-      const se = document.scrollingElement || document.documentElement;
-      window.scrollTo(0, se.scrollHeight);
-      await frames(4);
-      const beforeY = Math.round(window.scrollY);
-      const dockBefore = Math.round(document.getElementById("composer-dock").getBoundingClientRect().height);
-
-      // Stub inputEl.focus to reproduce WebKit's fixed-element focus reveal jump.
-      const inp = document.querySelector(".composer-input");
-      const origFocus = inp.focus.bind(inp);
-      let focusCalls = 0;
-      inp.focus = function (opts) {
-        focusCalls += 1;
-        origFocus(opts);
-        window.scrollTo(0, platform === "mac" ? Math.max(0, Math.round(beforeY * 0.25)) : 0);
-      };
-
-      // Voice start blurs input; stop (Mac) or tapping voice center (iOS) sets editAfter=true.
-      document.querySelector(".voice-btn").click();
-      if (platform === "mac") {
-        document.querySelector('.composer-voice-bar [data-voice-action="stop"]').click();
-      } else {
-        document.querySelector(".voice-center").click();
+      // The app moves a pinned chat with the keyboard (the native scroll offset); a reader stays put.
+      // Then it says the move is over (ChatWebHost `settled`).
+      if (!reading) await page.evaluate((dy) => window.scrollBy(0, dy), open ? KB : 0);
+      await sendDock(page, { height: open ? REST + KB : REST, keyboard: open ? KB : 0, settled: true });
+      await page.waitForTimeout(500);
+      const rest = await sample();
+      const delta = reading ? rest.bottom - before.bottom : rest.gap - before.gap;
+      if (Math.abs(delta) > 2 || rest.sticky === reading || rest.kbOpen !== open) {
+        failures.push({ reading, open, settled: true, delta, rest, before });
       }
-      window.SwarmChat.receive({ type: "voice", kind: "final", mode: "stop", text: "测试语音输入后页面不跳动。" });
-      const syncY = Math.round(window.scrollY);
-      const syncX = Math.round(window.scrollX);
-      const syncActive = document.activeElement === inp;
-      await frames(4);
-      const settledY = Math.round(window.scrollY);
-      const settledX = Math.round(window.scrollX);
-      const dockDelta = Math.round(document.getElementById("composer-dock").getBoundingClientRect().height) - dockBefore;
-      return { beforeY, dockDelta, focusCalls, syncY, syncX, syncActive, settledY, settledX };
-    }, d);
-
-    assert(res.beforeY > 1000, `${d.name}: test chat must scroll (beforeY=${res.beforeY})`);
-    assert(res.focusCalls >= 1, `${d.name}: composer focus must run on voice final`);
-    assert(res.syncActive, `${d.name}: composer input must be focused after voice final`);
-    assert(Math.abs(res.syncY - res.beforeY) <= 2 && res.syncX === 0,
-      `${d.name}: scroll jumped synchronously on voice final (${res.beforeY} -> ${res.syncY}, x=${res.syncX})`);
-    assert(Math.abs(res.settledY - (res.beforeY + Math.max(0, res.dockDelta))) <= 2 && res.settledX === 0,
-      `${d.name}: scroll did not hold after voice final (${res.beforeY} + ${res.dockDelta} -> ${res.settledY}, x=${res.settledX})`);
-    await page.close();
+    }
   }
-  console.log("voice focus scroll test: PASSED");
+  await page.close();
+  assert(!failures.length, `keyboard detached from transcript: ${JSON.stringify(failures)}`);
+
+  // Reopen a short running chat as the keyboard comes up: its rows stay between the top bar and the
+  // composer, both while the keyboard moves and once it is up.
+  const short = await webkitPage(browser, { viewport: { width: 402, height: 874 }, hasTouch: true, colorScheme: "dark" });
+  await short.goto(`${baseUrl}/index.html?demo=none&platform=ios`, { waitUntil: "networkidle" });
+  await short.evaluate(() => {
+    const send = window.SwarmChat.receive;
+    send({ type: "init", platform: "ios", phone: true });
+    send({ type: "inset", top: 116 });
+    send({ type: "setSession", sessionId: "short-working", working: true,
+      look: { shape: "cercle", face: "attentif", color: "#2F4B9C", pose: "working" },
+      items: [
+        { id: "u", ord: 1, kind: "user", text: "Check the files", turnStart: true },
+        { id: "a", ord: 2, kind: "commentary", text: "Checking files now" },
+        { id: "s", ord: 3, kind: "user", text: "Include the archive", turnStart: false },
+        { id: "b", ord: 4, kind: "commentary", text: "Reading the archive" },
+        { id: "t", ord: 5, kind: "tool", tool: { name: "exec_command", status: "running" } },
+      ] });
+  });
+  await sendDock(short, { height: REST });
+  await short.waitForTimeout(450);
+  await checkPaper(short);
+  await sendDock(short, { height: REST + KB, keyboard: KB, duration: 0.3 });
+  await short.waitForTimeout(120);
+  const visible = () => short.evaluate(() => {
+    const top = innerHeight - window.SwarmChat.getState().dock.covers;
+    return [...document.querySelectorAll(".agent-body")].map((el) => {
+      const r = el.getBoundingClientRect();
+      return r.top >= 116 && r.bottom <= top;
+    });
+  });
+  const during = await visible();
+  await short.waitForTimeout(180);
+  await sendDock(short, { height: REST + KB, keyboard: KB, settled: true });
+  await short.waitForTimeout(360);
+  const after = await visible();
+  assert([during, after].every((rows) => rows.length === 2 && rows.every(Boolean)),
+    `running text outside the short chat: ${JSON.stringify({ during, after })}`);
+  await short.close();
+
+  // iPhone Home rides up with the composer as the keyboard comes (--kb-offset), stays below the top
+  // bar, and comes back to the same place when it goes down.
+  const home = await webkitPage(browser, { viewport: { width: 402, height: 874 } });
+  await home.goto(`${baseUrl}/index.html?demo=home&platform=ios`, { waitUntil: "networkidle" });
+  await home.evaluate(() => {
+    window.SwarmChat.receive({ type: "init", platform: "ios", phone: true });
+    window.SwarmChat.receive({ type: "inset", top: 116 });
+    window.SwarmChat.receive({ type: "setHome", active: [
+      { id: "one", title: "First chat", preview: "One", working: true },
+      { id: "two", title: "Second chat", preview: "Two", working: true },
+    ] });
+  });
+  await sendDock(home, { height: REST });
+  await home.waitForTimeout(450);
+  const title = () => home.evaluate(async () => {
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    return document.querySelector(".home-title").getBoundingClientRect().top;
+  });
+  const down = await title();
+  await sendDock(home, { height: REST + KB, keyboard: KB, duration: 0.3 });
+  await home.waitForTimeout(450);
+  const up = await title();
+  assert(up < down - 40 && up >= 116, `Home must ride up with the keyboard and stay below the top bar: ${JSON.stringify({ down, up })}`);
+  await sendDock(home, { height: REST, keyboard: 0, duration: 0.3 });
+  await home.waitForTimeout(450);
+  const back = await title();
+  assert(Math.abs(back - down) < 1, `Home drifted after keyboard dismissal: ${JSON.stringify({ down, up, back })}`);
+  await home.close();
+  console.log("keyboard motion test: PASSED");
 }
 
 // Live work / progress card collapsing at turn end (including silent timer/board wakes where the
@@ -2431,7 +2481,7 @@ async function runCollapseJumpTest(browser, baseUrl, outDir) {
       items.push({ id: "tp0", ord: ord++, kind: "tool", ts: now - 20, tool: { name: "progress_step", act: ["Updating progress", "Updated progress"], detail: "v4", status: "done" } });
       items.push({ id: "w1", ord: ord++, kind: "wake", ts: now - 5, source: "timer" });
       items.push({ id: "t1", ord: ord++, kind: "tool", ts: now - 4, tool: { name: "run_command", act: ["Running", "Ran"], detail: "patrol", status: "done" } });
-      const progress = { groups: [{ title: "Sprint", steps: Array.from({ length: 8 }, (_, i) => ({ id: `p${i}`, title: `Step ${i + 1}`, status: i < 4 ? "completed" : i === 4 ? "working" : "pending" })) }] };
+      const progress = { groups: [{ title: "Sprint", steps: Array.from({ length: 8 }, (_, i) => ({ id: `p${i}`, title: `Step ${i + 1}`, status: i < 4 ? "completed" : "working" })) }] };
       window.SwarmChat.receive({
         type: "setSession", sessionId: "cj-2", title: "cj-2", state: "working", working: true, progress,
         look: { shape: "cercle", face: "attentif", color: "#5E6AD2", state: "working", pose: "" },
@@ -2462,7 +2512,7 @@ async function runCollapseJumpTest(browser, baseUrl, outDir) {
       items.push({ id: "tp0", ord: ord++, kind: "tool", ts: now - 20, tool: { name: "progress_step", act: ["Updating progress", "Updated progress"], detail: "v4", status: "done" } });
       items.push({ id: "w1", ord: ord++, kind: "wake", ts: now - 5, source: "timer" });
       items.push({ id: "t1", ord: ord++, kind: "tool", ts: now - 4, tool: { name: "run_command", act: ["Running", "Ran"], detail: "patrol", status: "done" } });
-      const progress = { groups: [{ title: "Sprint", steps: Array.from({ length: 8 }, (_, i) => ({ id: `p${i}`, title: `Step ${i + 1}`, status: i < 4 ? "completed" : i === 4 ? "working" : "pending" })) }] };
+      const progress = { groups: [{ title: "Sprint", steps: Array.from({ length: 8 }, (_, i) => ({ id: `p${i}`, title: `Step ${i + 1}`, status: i < 4 ? "completed" : "working" })) }] };
       window.SwarmChat.receive({
         type: "setSession", sessionId: "cj-2b", title: "cj-2b", state: "working", working: true, progress,
         look: { shape: "cercle", face: "attentif", color: "#5E6AD2", state: "working", pose: "" },
@@ -2567,7 +2617,7 @@ async function runCollapseJumpTest(browser, baseUrl, outDir) {
         upsert: [{ id: "tp2", ord: 200, kind: "tool", ts: now, tool: { name: "progress", act: ["Updating progress", "Updated progress"], detail: "2 steps", status: "done" } }],
       });
     },
-    () => document.querySelectorAll(".live-pane .progress-row:not(.leaving)").length === 2,
+    () => document.querySelectorAll(".live-pane .live-row:not(.leaving)").length === 2,
     { stillWorking: true }
   );
 
@@ -2598,6 +2648,34 @@ async function runCollapseJumpTest(browser, baseUrl, outDir) {
     },
     () => !window.SwarmChat.getState().working && Boolean(document.querySelector(".live-area.rest-progress"))
   );
+
+  // The flight recorder tells the spacer handing room back from the conversation getting shorter by
+  // the spacer's height when the page's size arrives, not by a flag that later work in the same frame
+  // may already have reset (build 449 gate: a 25px cut below the screen was logged as page_shrink).
+  const tracePage = await browser.newPage({ viewport: { width: 600, height: 800 } });
+  await tracePage.setContent('<main id="root"><div id="block" style="height:300px"></div><div id="fake" style="height:100px"></div></main>');
+  await tracePage.addScriptTag({ url: `${baseUrl}/trace.js` });
+  const traceKinds = await tracePage.evaluate(async () => {
+    const frames = (n) => new Promise((res) => {
+      const step = () => (n-- <= 0 ? res() : requestAnimationFrame(step));
+      requestAnimationFrame(step);
+    });
+    const fake = document.getElementById("fake");
+    window.SwarmTrace.spacer(false, false, () => fake.offsetHeight);
+    await frames(3);
+    const t0 = Date.now() / 1000;
+    fake.style.height = "75px"; // the spacer gives 25px back, with the giving flag already off
+    await frames(3);
+    const t1 = Date.now() / 1000;
+    document.getElementById("block").style.height = "270px"; // the conversation itself gets 30px shorter
+    await frames(3);
+    const events = JSON.parse(window.SwarmTrace.dump(10)).events || [];
+    const kindIn = (a, b) => events.filter((e) => e.t >= a && (b === undefined || e.t < b) && /^page_/.test(e.kind)).map((e) => e.kind);
+    return { spacerCut: kindIn(t0, t1), contentCut: kindIn(t1) };
+  });
+  await tracePage.close();
+  assert(traceKinds.spacerCut.join() === "page_eased", `trace: a spacer-only cut must read as page_eased ${JSON.stringify(traceKinds)}`);
+  assert(traceKinds.contentCut.join() === "page_shrink", `trace: content getting shorter must read as page_shrink ${JSON.stringify(traceKinds)}`);
 
   assert(errors.length === 0, errors.join("\n"));
   await page.close();
@@ -2717,6 +2795,59 @@ async function runOlderAutoloadTest(browser, baseUrl) {
     out.clickLoads = loads();
     out.clickState = slot().dataset.state;
     Date.now = realNow;
+
+    // app-bugs#335: an 8 s timeout resets waitingFor and auto-retries with bounded backoff (max 2 retries),
+    // stopping cleanly once exhausted until the user taps the button or a page arrives.
+    let offset = 0;
+    Date.now = () => realNow() + offset;
+    window.__swarmSent = [];
+    const retryLoads = () => (window.__swarmSent || []).filter((m) => m.action === "loadOlder").length;
+    window.SwarmChat.receive({
+      type: "setSession",
+      sessionId: "older-retry",
+      state: "idle",
+      hasOlder: true,
+      items: [{ id: "r1", ord: 100, kind: "user", ts: 1763700100, text: "short prompt" }],
+    });
+    await frame();
+    out.retryInit = retryLoads();
+    // 1st request times out (>8 s): waitingFor clears, button shows during 2 s backoff, no immediate fire.
+    offset = 9000;
+    window.SwarmChat.receive({ type: "patch", sessionId: "older-retry", upsert: [{ id: "r2", ord: 101, kind: "thought", ts: 1763700109, text: "step 1" }] });
+    await frame();
+    out.retryTimeout1Loads = retryLoads();
+    out.retryTimeout1State = slot().dataset.state;
+    // Past 2 s backoff: auto-retry #1 fires.
+    offset = 12000;
+    window.SwarmChat.receive({ type: "patch", sessionId: "older-retry", upsert: [{ id: "r3", ord: 102, kind: "thought", ts: 1763700112, text: "step 2" }] });
+    await frame();
+    out.retry1Loads = retryLoads();
+    out.retry1State = slot().dataset.state;
+    // Auto-retry #1 also times out (>8 s): enters 4 s backoff.
+    offset = 21000;
+    window.SwarmChat.receive({ type: "patch", sessionId: "older-retry", upsert: [{ id: "r4", ord: 103, kind: "thought", ts: 1763700121, text: "step 3" }] });
+    await frame();
+    out.retryTimeout2Loads = retryLoads();
+    out.retryTimeout2State = slot().dataset.state;
+    // Past 4 s backoff: auto-retry #2 fires.
+    offset = 26000;
+    window.SwarmChat.receive({ type: "patch", sessionId: "older-retry", upsert: [{ id: "r5", ord: 104, kind: "thought", ts: 1763700126, text: "step 4" }] });
+    await frame();
+    out.retry2Loads = retryLoads();
+    // Auto-retry #2 times out (>8 s): budget exhausted, stays on button even far in the future.
+    offset = 35000;
+    window.SwarmChat.receive({ type: "patch", sessionId: "older-retry", upsert: [{ id: "r6", ord: 105, kind: "thought", ts: 1763700135, text: "step 5" }] });
+    await frame();
+    offset = 65000;
+    window.SwarmChat.receive({ type: "patch", sessionId: "older-retry", upsert: [{ id: "r7", ord: 106, kind: "thought", ts: 1763700165, text: "step 6" }] });
+    await frame();
+    out.retryExhaustedLoads = retryLoads();
+    out.retryExhaustedState = slot().dataset.state;
+    // Manual tap resets retry budget and fires immediately.
+    slot().querySelector(".earlier-btn").click();
+    out.retryManualLoads = retryLoads();
+    out.retryManualState = slot().dataset.state;
+    Date.now = realNow;
     return out;
   });
   console.log(`older autoload: ${JSON.stringify(r)}`);
@@ -2732,6 +2863,15 @@ async function runOlderAutoloadTest(browser, baseUrl) {
   assert(r.stuckLoads === 3 && r.timeoutLoads === 3 && r.timeoutState === "button", `a request that brings nothing shows the button and stops asking: ${JSON.stringify(r)}`);
   assert(r.btnVisible && r.btnTop >= r.padTop - 1, `the button sits below the top inset: top ${r.btnTop}, inset ${r.padTop}`);
   assert(r.clickLoads === 4 && r.clickState === "load", `the button asks again: ${r.clickLoads} ${r.clickState}`);
+  assert(
+    r.retryInit === 1 && r.retryTimeout1Loads === 1 && r.retryTimeout1State === "button" &&
+    r.retry1Loads === 2 && r.retry1State === "load" &&
+    r.retryTimeout2Loads === 2 && r.retryTimeout2State === "button" &&
+    r.retry2Loads === 3 &&
+    r.retryExhaustedLoads === 3 && r.retryExhaustedState === "button" &&
+    r.retryManualLoads === 4 && r.retryManualState === "load",
+    `older timeout recovery bounded auto-retry failed (app-bugs#335): ${JSON.stringify(r)}`,
+  );
   assert(errors.length === 0, `older autoload errors:\n${errors.join("\n")}`);
   await page.close();
 }
@@ -2742,6 +2882,7 @@ async function runFloorSpacerTest(browser, baseUrl) {
   page.on("pageerror", (e) => errors.push(`pageerror: ${e.message}`));
   await page.goto(`${baseUrl}/index.html?demo=none&platform=mac`, { waitUntil: "networkidle" });
   await page.addStyleTag({ content: "*{scrollbar-width:none}" });
+  await sendDock(page);
 
   const helpers = () => page.evaluate(() => {
     window.__fs = {
@@ -2776,7 +2917,7 @@ async function runFloorSpacerTest(browser, baseUrl) {
     items.push({ id: "tp0", ord: ord++, kind: "tool", ts: now - 20, tool: { name: "progress_step", act: ["Updating progress", "Updated progress"], detail: "v4", status: "done" } });
     items.push({ id: "w1", ord: ord++, kind: "wake", ts: now - 5, source: "timer" });
     items.push({ id: "t1", ord: ord++, kind: "tool", ts: now - 4, tool: { name: "run_command", act: ["Running", "Ran"], detail: "patrol", status: "done" } });
-    const progress = { groups: [{ title: "Sprint", steps: Array.from({ length: 8 }, (_, i) => ({ id: `p${i}`, title: `Step ${i + 1}`, status: i < 4 ? "completed" : i === 4 ? "working" : "pending" })) }] };
+    const progress = { groups: [{ title: "Sprint", steps: Array.from({ length: 8 }, (_, i) => ({ id: `p${i}`, title: `Step ${i + 1}`, status: i < 4 ? "completed" : "working" })) }] };
     window.SwarmChat.receive({
       type: "setSession", sessionId, title: sessionId, state, working: state === "working", progress,
       look: { shape: "cercle", face: "attentif", color: "#5E6AD2", state: state === "working" ? "working" : "waiting", pose: "" },
@@ -2805,11 +2946,15 @@ async function runFloorSpacerTest(browser, baseUrl) {
   r = await page.evaluate(async (baseSec) => {
     const { afterFrame, settle, floor, blank, content } = window.__fs;
     await settle(400);
-    // The progress list folds to two steps while the turn works: the card's room is held.
+    // Progress changes no longer shrink the footer. Exercise the same spacer
+    // invariant with streaming text that contracts when its saved copy arrives.
+    window.SwarmChat.receive({ type: "patch", sessionId: "fs-2",
+      upsert: [{ id: "text", ord: 490, kind: "agent", live: true, text: "Working on it.\n\n".repeat(5) }] });
+    await settle(900);
     window.SwarmChat.receive({
       type: "patch", sessionId: "fs-2", state: "working", working: true,
       progress: { groups: [{ title: "Sprint", steps: [{ id: "q0", title: "Step 1", status: "working" }] }] },
-      upsert: [{ id: "tp1", ord: 500, kind: "tool", ts: baseSec, tool: { name: "progress", act: ["Updating progress", "Updated progress"], detail: "1 step", status: "done" } }],
+      upsert: [{ id: "text", ord: 490, kind: "agent", text: "Done." }, { id: "tp1", ord: 500, kind: "tool", ts: baseSec, tool: { name: "progress", act: ["Updating progress", "Updated progress"], detail: "1 step", status: "done" } }],
     });
     await settle(700);
     const held = floor();
@@ -2834,24 +2979,23 @@ async function runFloorSpacerTest(browser, baseUrl) {
     await settle(400);
     return { held, drift: Math.round(drift), upFloor, backBlank: blank(), end: Math.round(document.documentElement.scrollHeight - content()) };
   }, baseSec);
-  assert(r.held > 40, `the folding card's room must be held while the turn works (${r.held}px)`);
+  assert(r.held > 40, `the contracting reply's room must be held while the turn works (${r.held}px)`);
   assert(r.drift <= 1, `cutting the spacer moved what is on screen by ${r.drift}px (${JSON.stringify(r)})`);
   assert(r.upFloor === 0, `scrolling up must cut the spacer away at once (${r.upFloor}px left)`);
   assert(r.backBlank <= 1 && r.end <= 1, `scrolling back down must land on the conversation's end: ${JSON.stringify(r)}`);
 
-  // 3. The draft box grows and shrinks back at idle: no blank space stays under the turn.
+  // 3. The (native) draft box grows and shrinks back at idle: no blank space stays under the turn.
   await longTurn("fs-3", "idle");
   await page.waitForTimeout(700);
   r = await page.evaluate(async () => {
     const { settle, floor, blank } = window.__fs;
     await settle(400);
-    const input = document.querySelector(".composer-input");
-    input.focus();
-    document.execCommand("insertText", false, "一行\n两行\n三行\n四行\n五行");
+    // The app's `dock`: four more lines in the draft, then back to one.
+    const dock = (height) => window.SwarmChat.receive({ type: "dock", height, keyboard: 0, panel: [16, innerWidth - 32, height - 8] });
+    dock(208);
     await settle(700);
     const grown = floor();
-    document.getSelection().selectAllChildren(input);
-    document.execCommand("insertText", false, "一行");
+    dock(120);
     await settle(900);
     return { grown, floor: floor(), blank: blank() };
   });
@@ -3080,7 +3224,7 @@ async function runAgentStateTest(browser, baseUrl) {
   }, worker);
   await page.waitForTimeout(200);
   const working = await marks();
-  assert(working.length >= 2 && working.every((m) => m.spin && !m.ask), `Working agent: every mark spins: ${JSON.stringify(working)}`);
+  assert(working.length >= 2 && working.every((m) => !m.spin && !m.ask), `Working agent carries no corner spinner: ${JSON.stringify(working)}`);
 
   await page.evaluate((w) => {
     window.SwarmChat.receive({ type: "patch", sessionId: "coord", members: [Object.assign({ state: "waiting", pose: "" }, w)] });
@@ -3124,7 +3268,12 @@ async function runAgentStateTest(browser, baseUrl) {
   }, look);
   await page.waitForTimeout(300);
   const early = await card();
-  await page.waitForTimeout(3200);
+  // The work head row replaces the text after AFTER_TEXT_MS (3 s, app.js): wait for it, bounded,
+  // instead of a 3.2 s sleep that leaves a busy Mac under half a second of slack.
+  await page.waitForFunction(() => {
+    const a = document.querySelector(".live-area");
+    return a && !a.classList.contains("rest") && /开始处理你的请求/.test((a.querySelector(".live-head-pane") || a).textContent);
+  }, null, { timeout: 6000 }).catch(() => {});
   const later = await card();
   assert(early && early.rest && later && !later.rest && later.text.includes("开始处理你的请求"), `Working after text shows 开始处理你的请求: ${JSON.stringify({ early, later })}`);
   await page.evaluate((look) => {
@@ -3167,20 +3316,20 @@ async function runBloubCollisionTest(browser, baseUrl) {
   const st = (m, state, pose) => Object.assign({}, m, { state, pose: pose || "" });
 
   // The page's own look is the same too, and working: it lights neither chip.
-  await send("setSession", [st(usage, "stopped"), st(floor, "asking")], Object.assign({ state: "working", pose: "" }, LOOK));
+  await send("setSession", [st(usage, "waiting"), st(floor, "asking")], Object.assign({ state: "working", pose: "" }, LOOK));
   await page.waitForTimeout(200);
   const first = await chips();
   const u1 = first.find((c) => c.name === "Usage 401 修复"), f1 = first.find((c) => c.name === "Floor spacer");
   assert(u1 && f1 && u1.look === f1.look, `both chips draw the same look: ${JSON.stringify(first)}`);
   assert(f1.ask && !f1.spin && !f1.done, `asking agent has the orange dot: ${JSON.stringify(first)}`);
-  assert(!u1.ask && !u1.spin && u1.done, `archived agent with the same look keeps only its checkmark: ${JSON.stringify(first)}`);
+  assert(!u1.ask && !u1.spin && !u1.done, `idle agent with the same look stays quiet with no badge: ${JSON.stringify(first)}`);
 
   // States swap: each chip follows its own agent.
   await send("patch", [st(usage, "working"), st(floor, "waiting")], Object.assign({ state: "waiting", pose: "" }, LOOK));
   await page.waitForTimeout(200);
   const second = await chips();
   const u2 = second.find((c) => c.name === "Usage 401 修复"), f2 = second.find((c) => c.name === "Floor spacer");
-  assert(u2.spin && !u2.ask && !u2.done, `working agent spins: ${JSON.stringify(second)}`);
+  assert(!u2.spin && !u2.ask && !u2.done, `working agent has no corner spinner badge: ${JSON.stringify(second)}`);
   assert(!f2.spin && !f2.ask && !f2.done, `idle agent with the same look shows no badge: ${JSON.stringify(second)}`);
 
   // Asking again, then gone from the members: its mark rests instead of keeping the dot.
@@ -3221,7 +3370,7 @@ async function runBloubMotionTest(browser, baseUrl) {
         const bg = document.querySelector(".live-avatar svg.bloub path.bloub-bg");
         return bg ? (bg.dataset.color || bg.getAttribute("fill")) : null;
       };
-      const galet = { shape: "galet", face: "attentif", color: "#B8309A", state: "waiting", pose: "watching" };
+      const galet = { shape: "galet", face: "attentif", color: "#B8309A", state: "waiting", pose: "working" };
       // The live avatar's own mark: this conversation's (the page keys its look by the session).
       const own = Object.assign({ conversation: "eye-cont" }, galet);
       window.SwarmChat.receive({
@@ -3265,7 +3414,7 @@ async function runBloubMotionTest(browser, baseUrl) {
         fakeNow += 1300;
         measureTransition({
           type: "patch", sessionId: "eye-cont", state: "idle", working: false,
-          look: Object.assign({}, galet, { state: "waiting", pose: "watching" }),
+          look: Object.assign({}, galet, { state: "waiting", pose: "working" }),
         });
       }
       await waitTick();
@@ -3288,19 +3437,19 @@ async function runBloubMotionTest(browser, baseUrl) {
       await new Promise((r) => setTimeout(r, 20));
       const darkLoStop = defsGrad ? defsGrad.children[2].getAttribute("stop-color") : null;
       document.documentElement.removeAttribute("data-theme");
-      // Archived agent keeps full color, open eyes, and gets a green checkmark corner badge (.bloub-done),
+      // Idle/killed agent keeps full color, open eyes, and no checkmark badge (flat architecture),
       // while working progress steps and working badges use the shared 8-spoke Apple native `.spinner`.
       window.SwarmChat.receive({
         type: "setSession", sessionId: "arch-badge", state: "idle", working: false, hasOlder: false,
         members: [
-          { id: "m-arch", name: "done-worker", label: "已完成", shape: "nuage", face: "attentif", color: "#5E6AD2", state: "stopped", pose: "" },
+          { id: "m-arch", name: "done-worker", label: "已完成", shape: "nuage", face: "attentif", color: "#5E6AD2", state: "waiting", pose: "" },
           { id: "m-work", name: "busy-worker", label: "处理中", shape: "capsule", face: "attentif", color: "#0099D4", state: "working", pose: "" },
         ],
         progress: { groups: [{ title: "Progress", steps: [{ id: "s1", title: "Checking", status: "working" }] }] },
         items: [
           { id: "u1", ord: 1, kind: "user", ts: fakeNow / 1000 - 10, text: "status" },
           { id: "t1", ord: 2, kind: "tool", ts: fakeNow / 1000 - 5, tool: { name: "progress", status: "done", act: ["Updating progress", "Updated progress"] } },
-          { id: "a1", ord: 3, kind: "agent", ts: fakeNow / 1000 - 2, text: "@done-worker 已归档，@busy-worker 仍在运行。" },
+          { id: "a1", ord: 3, kind: "agent", ts: fakeNow / 1000 - 2, text: "@done-worker 已完成，@busy-worker 仍在运行。" },
         ],
       });
       await waitTick();
@@ -3309,7 +3458,7 @@ async function runBloubMotionTest(browser, baseUrl) {
       const archFill = archBg ? (archBg.dataset.color || archBg.getAttribute("fill")) : null;
       const archRawFill = archBg ? archBg.getAttribute("fill") : null;
       const archFlat = Boolean(archSvg && !archSvg.querySelector(".bloub-gummy") && !archSvg.querySelector(".bloub-rim"));
-      const archDoneBadge = Boolean(document.querySelector('.member-ref .bloub-badge[data-bb="@m-arch"] .bloub-done svg'));
+      const archDoneBadge = Boolean(document.querySelector('.member-ref .bloub-badge[data-bb="@m-arch"] .bloub-done'));
       const workSpinBadge = Boolean(document.querySelector('.member-ref .bloub-badge[data-bb="@m-work"] .bloub-spin .spinner'));
       const spinAnim = document.querySelector(".bloub-spin .spinner")
         ? getComputedStyle(document.querySelector(".bloub-spin .spinner")).animationName
@@ -3324,46 +3473,36 @@ async function runBloubMotionTest(browser, baseUrl) {
     }
   });
   assert(eyeCheck.fillAfterInit === "#B8309A" && eyeCheck.fillWhileWatching === "#B8309A" && eyeCheck.fillAfterEnd === "#B8309A",
-    `Archived/hollow collider never turns live avatar stopped: ${JSON.stringify(eyeCheck)}`);
+    `Idle/hollow collider never turns live avatar gray: ${JSON.stringify(eyeCheck)}`);
   assert(eyeCheck.maxJump < 2.5, `Live avatar eyes stay continuous across state transitions: ${JSON.stringify(eyeCheck)}`);
-  assert(eyeCheck.archFill === "#5E6AD2" && eyeCheck.archRawFill === "#5E6AD2" && eyeCheck.archFlat && eyeCheck.archDoneBadge,
-    `Inline archived chip stays 0% flat with full color and green check badge: ${JSON.stringify(eyeCheck)}`);
+  assert(eyeCheck.archFill === "#5E6AD2" && eyeCheck.archRawFill === "#5E6AD2" && eyeCheck.archFlat && !eyeCheck.archDoneBadge,
+    `Inline idle chip stays 0% flat with full color and no stopped badge: ${JSON.stringify(eyeCheck)}`);
   assert(eyeCheck.liveGrad === "url(#bloub-bg-b8309a-p)" && eyeCheck.liveDew1 && eyeCheck.liveDew2 && eyeCheck.liveNoRim && eyeCheck.lightLoStop && eyeCheck.darkLoStop && eyeCheck.lightLoStop !== eyeCheck.darkLoStop,
     `Live avatar renders Double Dew gummy (tier=page, zero rim) and adapts stops across light/dark theme: ${JSON.stringify(eyeCheck)}`);
-  assert(eyeCheck.workSpinBadge && eyeCheck.spinAnim === "apple-spin",
-    `Working badge uses shared Apple 8-spoke spinner: ${JSON.stringify(eyeCheck)}`);
+  assert(!eyeCheck.workSpinBadge,
+    `Working chip carries no corner spinner badge (2026-12-11): ${JSON.stringify(eyeCheck)}`);
   await page.context().close();
   console.log("bloub motion test: PASSED", JSON.stringify(eyeCheck));
 }
 
-// the user never knows an agent's id: every place names it by its label, and @ in the composer
-// completes, shows and resolves names (the id goes out underneath).
+// the user never knows an agent's id: every place in the transcript names it by its label (the native
+// composer's @ menu does the same, Mentions.swift).
 async function runAgentNameTest(browser, baseUrl) {
   const page = await webkitPage(browser, { viewport: { width: 1100, height: 900 } });
   await page.addInitScript(() => {
     window.__nativePosts = [];
     window.webkit = { messageHandlers: { swarm: { postMessage(m) { window.__nativePosts.push(m); } } } };
-    // The app's @ answer (Mentions.swift): this swarm's members by name.
-    window.SwarmDemoComplete = (path) => {
-      if (!path.startsWith("/v1/complete/agents")) return null;
-      const q = decodeURIComponent((/[?&]q=([^&]*)/.exec(path) || [])[1] || "");
-      const all = [
-        { name: "dx-km-watch", label: "盯学城更新", session: "conv-dx", shape: "hexagone", face: "neutre", color: "#34C759" },
-        { name: "notes-curator", label: "整理笔记", session: "conv-notes", shape: "goutte", face: "neutre", color: "#FF9500" },
-      ];
-      return { items: all.filter((it) => it.label.startsWith(q) || it.name.startsWith(q)) };
-    };
   });
   await page.goto(`${baseUrl}/index.html?demo=none&platform=mac`, { waitUntil: "networkidle" });
   const members = [
     { name: "notes-curator", label: "整理笔记", conversation: "conv-notes", shape: "goutte", face: "neutre", color: "#FF9500", state: "waiting", pose: "" },
-    { name: "dx-km-watch", label: "盯学城更新", conversation: "conv-dx", shape: "hexagone", face: "neutre", color: "#34C759", state: "working", pose: "" },
+    { name: "doc-watch", label: "盯文档更新", conversation: "conv-doc", shape: "hexagone", face: "neutre", color: "#34C759", state: "working", pose: "" },
   ];
   await page.evaluate((members) => {
     window.SwarmChat.receive({ type: "setSession", sessionId: "coord", state: "idle", hasOlder: false, members,
       items: [
         { id: "u1", ord: 1, kind: "user", ts: 1763700000, text: "@notes-curator 先停一下" },
-        { id: "a1", ord: 2, kind: "agent", ts: 1763700010, text: "已经让 @notes-curator 停下，@dx-km-watch 继续盯。" },
+        { id: "a1", ord: 2, kind: "agent", ts: 1763700010, text: "已经让 @notes-curator 停下，@doc-watch 继续盯。" },
       ] });
   }, members);
   await page.waitForTimeout(250);
@@ -3373,55 +3512,15 @@ async function runAgentNameTest(browser, baseUrl) {
     text: document.querySelector("[data-slot='blocks']").textContent,
   }));
   assert(shown.user.includes("@整理笔记"), `your own @id reads as the name: ${JSON.stringify(shown.user)}`);
-  assert(shown.agent.includes("整理笔记") && shown.agent.includes("盯学城更新"), `an agent's @id shows the name: ${JSON.stringify(shown.agent)}`);
-  assert(!/notes-curator|dx-km-watch/.test(shown.text), `no id left in the transcript: ${shown.text}`);
+  assert(shown.agent.includes("整理笔记") && shown.agent.includes("盯文档更新"), `an agent's @id shows the name: ${JSON.stringify(shown.agent)}`);
+  assert(!/notes-curator|doc-watch/.test(shown.text), `no id left in the transcript: ${shown.text}`);
 
-  await page.click(".composer-input");
-  await page.keyboard.type("@盯学");
-  await page.waitForTimeout(250);
-  const items = await page.evaluate(() => [...document.querySelectorAll(".complete-item")].map((e) => ({
-    title: e.querySelector(".complete-title").textContent, icon: Boolean(e.querySelector(".complete-icon svg")) })));
-  assert(items.length && items[0].title === "盯学城更新" && items[0].icon, `@ completes by name, with the avatar: ${JSON.stringify(items)}`);
-  await page.keyboard.press("Enter");
-  await page.keyboard.type("看一下");
-  await page.waitForTimeout(100);
-  const draft = await page.evaluate(() => document.querySelector(".composer-input").textContent);
-  assert(draft.startsWith("@盯学城更新 "), `the draft shows the name: ${JSON.stringify(draft)}`);
-  await page.click(".send-btn");
-  await page.waitForTimeout(150);
-  const send = await page.evaluate(() => (window.__swarmSent || window.__nativePosts || []).filter((m) => m.action === "send").pop());
-  assert(send && send.sessionId === "coord" && !send.targetId && send.text === "@dx-km-watch 看一下",
-    `a leading @ stays in the current chat as an @id mention: ${JSON.stringify(send)}`);
-
-  // Exact app-bugs#40 flow: pick @ from autocomplete at start of draft, dictate via voice, then send.
-  await page.click(".composer-input");
-  await page.keyboard.type("@盯学");
-  await page.waitForTimeout(250);
-  await page.keyboard.press("Enter");
-  await page.evaluate(() => {
-    window.SwarmChat.receive({ type: "voice", kind: "started" });
-    window.SwarmChat.receive({ type: "voice", kind: "final", text: "帮我看看这个" });
-  });
-  await page.waitForTimeout(100);
-  await page.click(".send-btn");
-  await page.waitForTimeout(150);
-  const voiceSend = await page.evaluate(() => (window.__swarmSent || window.__nativePosts || []).filter((m) => m.action === "send").pop());
-  assert(voiceSend && voiceSend.sessionId === "coord" && !voiceSend.targetId && voiceSend.text === "@dx-km-watch 帮我看看这个",
-    `a leading @ followed by voice input stays in the current chat: ${JSON.stringify(voiceSend)}`);
-
-  await page.click(".composer-input");
-  await page.keyboard.type("问问 @整理笔记 进度");
-  await page.click(".send-btn");
-  await page.waitForTimeout(150);
-  const mid = await page.evaluate(() => (window.__swarmSent || window.__nativePosts || []).filter((m) => m.action === "send").pop());
-  assert(mid && mid.sessionId === "coord" && mid.text === "问问 @notes-curator 进度" && !mid.targetId,
-    `a name mid-text goes out as its id: ${JSON.stringify(mid)}`);
   await page.context().close();
   console.log("agent name test: PASSED");
 }
 
-// One agent, one mark (DESIGN.md "Agent marks"): the page never makes a mark. The @ menu, @id and
-// conversation links, and board chips all draw the shape, face and color the app sent, for members of
+// One agent, one mark (DESIGN.md "Agent marks"): the page never makes a mark. @id and
+// conversation links and board chips all draw the shape, face and color the app sent, for members of
 // this swarm and for agents of other groups alike (the user, build 331: the @ menu drew its own marks).
 async function runAgentMarkTest(browser, baseUrl) {
   const page = await webkitPage(browser, { viewport: { width: 1100, height: 900 } });
@@ -3429,7 +3528,7 @@ async function runAgentMarkTest(browser, baseUrl) {
   const board = [
     { name: "kuvub", label: "MCP 说明", session: "conv-kuvub", shape: "capsule", face: "attentif", color: "#0099D4" },
     { name: "monitor-skill", label: "监控技能设计", session: "conv-mon", shape: "triangle", face: "attentif", color: "#FAB800" },
-    { name: "team", label: "team", session: "conv-mt", shape: "cercle", face: "attentif", color: "#2BA159" },
+    { name: "project-a", label: "project-a", session: "conv-mt", shape: "cercle", face: "attentif", color: "#2BA159" },
   ];
   await page.addInitScript((board) => {
     window.webkit = { messageHandlers: { swarm: { postMessage() {} } } };
@@ -3439,7 +3538,6 @@ async function runAgentMarkTest(browser, baseUrl) {
         for (const a of board) looks[a.name] = looks[a.session] = { shape: a.shape, face: a.face, color: a.color, name: a.name, label: a.label, conversation: a.session };
         return { labels: Object.fromEntries(board.map((a) => [a.name, a.label])), looks };
       }
-      if (path.startsWith("/v1/complete/agents")) return { items: board.map((a) => Object.assign({ detail: "" }, a)) };
       return null;
     };
   }, board);
@@ -3449,16 +3547,13 @@ async function runAgentMarkTest(browser, baseUrl) {
     window.SwarmChat.receive({ type: "setSession", sessionId: "conv-lead", state: "idle", hasOlder: false,
       members: [{ name: k.name, label: k.label, conversation: k.session, shape: k.shape, face: k.face, color: k.color, state: "waiting", pose: "" }],
       items: [{ id: "a1", ord: 1, kind: "agent", ts: 1763700000,
-        text: "@kuvub 写完了，@monitor-skill 在等审阅，[team](conversation://conv-mt) 继续跑，`kuvub` 已合并。" }] });
+        text: "@kuvub 写完了，@monitor-skill 在等审阅，[project-a](conversation://conv-mt) 继续跑，`kuvub` 已合并。" }] });
   }, kuvub);
-  await page.waitForTimeout(300);
-  await page.click(".composer-input");
-  await page.keyboard.type("@");
   await page.waitForTimeout(300);
   const seen = await page.evaluate(() => {
     const out = [];
-    for (const el of document.querySelectorAll(".member-ref, .board-who, .complete-item")) {
-      const name = (el.querySelector(".member-ref-name, .complete-title") || el).textContent.trim();
+    for (const el of document.querySelectorAll(".member-ref, .board-who")) {
+      const name = (el.querySelector(".member-ref-name") || el).textContent.trim();
       const svg = el.querySelector("svg.bloub");
       out.push({ where: el.className.split(" ")[0], name, key: svg ? svg.dataset.bk || "disc" : "none" });
     }
@@ -3467,8 +3562,7 @@ async function runAgentMarkTest(browser, baseUrl) {
   for (const a of board) {
     const want = `${a.shape}/${a.face}/${a.color}`;
     const marks = seen.filter((m) => m.name === a.label);
-    assert(marks.some((m) => m.where === "complete-item") && marks.some((m) => m.where === "member-ref"),
-      `${a.label} shows in the @ menu and in the message: ${JSON.stringify(seen)}`);
+    assert(marks.some((m) => m.where === "member-ref"), `${a.label} shows in the message: ${JSON.stringify(seen)}`);
     assert(marks.every((m) => m.key === want), `${a.label} has one mark everywhere (${want}): ${JSON.stringify(marks)}`);
   }
   await page.context().close();
@@ -3524,6 +3618,7 @@ async function runTurnSourceTest(browser, baseUrl) {
       who: [...el.querySelectorAll(".turn-source-who, .turn-source-system")].map((w) => w.textContent),
       glyph: [...el.querySelectorAll(".turn-source-glyph")].map((g) => g.querySelector(".turn-source-mark") ? "agentix" : g.textContent),
       dot: el.querySelectorAll(".member-ref.unknown").length,
+      arcs: el.querySelectorAll(".turn-source-link").length,
       time: el.querySelector(".turn-source-time").textContent,
       bare: el.classList.contains("turn-time"),
       oneLine: el.getBoundingClientRect().height < 30,
@@ -3536,14 +3631,30 @@ async function runTurnSourceTest(browser, baseUrl) {
       text: el.querySelector(".user-text")?.textContent || "",
       spans: [...el.querySelectorAll(".user-text .member-ref .member-ref-name")].map((n) => n.textContent),
     })),
-    fontMatch: getComputedStyle(document.querySelector(".user-from")).fontSize === getComputedStyle(document.querySelector(".user-time")).fontSize &&
-      getComputedStyle(document.querySelector(".user-from")).fontSize === getComputedStyle(document.querySelector(".turn-source")).fontSize,
+    // Chips in the source line and the brief header keep --font-ui; only clock times drop to --font-sub (the user, 2026-12-07).
+    fonts: (() => {
+      const px = (sel) => getComputedStyle(document.querySelector(sel)).fontSize;
+      const root = getComputedStyle(document.documentElement);
+      return {
+        ui: root.getPropertyValue("--font-ui").trim(), sub: root.getPropertyValue("--font-sub").trim(),
+        source: px(".turn-source"), sourceChip: px(".turn-source .member-ref"), from: px(".user-from"),
+        sourceTime: px(".turn-source-time"), fromTime: px(".user-from .turn-source-time"), userTime: px(".user-time"),
+      };
+    })(),
+    // The arc's top end (0.075 of its box below the top, see app.css) meets the chip icon's middle.
+    arcGap: (() => {
+      const line = [...document.querySelectorAll(".turn-source")].find((el) => el.querySelector(".member-ref-icon"));
+      const arc = line.querySelector(".turn-source-link").getBoundingClientRect();
+      const icon = line.querySelector(".member-ref-icon").getBoundingClientRect();
+      return Math.abs(arc.top + arc.height * 0.075 - (icon.top + icon.height / 2));
+    })(),
     bodiesAfter: [...document.querySelectorAll(".turn-source")].map((el) => {
       if (el.classList.contains("turn-time")) return el.nextElementSibling?.textContent.trim();
       return el.closest("[data-block-id]").nextElementSibling?.textContent.trim();
     }),
   }));
   assert(got.lines.length === 8, `seven source lines plus one bare time line, got ${JSON.stringify(got.lines)}`);
+  assert(got.lines.every((l) => l.arcs === 1), "each source or time line above a reply needs one arc");
   assert(JSON.stringify(got.lines.map((l) => l.who)) === JSON.stringify([["digest", "uploader"], [], [], ["System"], [], ["System"], ["System"], []]), `source agents ${JSON.stringify(got.lines)}`);
   assert(JSON.stringify(got.lines.map((l) => l.glyph)) === JSON.stringify([[], [], ["alarm"], ["agentix"], ["terminal"], ["agentix"], ["agentix"], []]), `source glyphs ${JSON.stringify(got.lines)}`);
   assert(got.lines.every((l) => /^\d\d:\d\d$/.test(l.time) && l.oneLine), `clock-only times on one line ${JSON.stringify(got.lines)}`);
@@ -3555,7 +3666,10 @@ async function runTurnSourceTest(browser, baseUrl) {
     `the brief is a bubble from its sender with clock time ${JSON.stringify(got.brief)}`);
   // Agents a brief names (@id or [name](conversation://id), as spawn writes them) are agent spans, never raw links (the user, 2026-12-03).
   assert(JSON.stringify(got.brief[0].spans) === JSON.stringify(["uploader", "digest"]), `a brief's agents are spans ${JSON.stringify(got.brief)}`);
-  assert(got.fontMatch, "brief header shares font size with user-time and turn-source");
+  const f = got.fonts;
+  assert(f.source === f.ui && f.sourceChip === f.ui && f.from === f.ui, `source line and brief header chips at --font-ui ${JSON.stringify(f)}`);
+  assert(f.sourceTime === f.sub && f.fromTime === f.sub && f.userTime === f.sub, `clock times at --font-sub ${JSON.stringify(f)}`);
+  assert(got.arcGap <= 1.5, `source arc ends at the chip icon's middle, off by ${got.arcGap}px`);
   assert(JSON.stringify(got.bodiesAfter) === JSON.stringify(["read them", "follow up", "checked", "retrying", "done", "triaged", "noted", "answered"]), `lines open their turns ${JSON.stringify(got.bodiesAfter)}`);
   await page.evaluate(() => { window.__swarmSent = []; });
   await page.click(".turn-source-who >> nth=0");
@@ -3580,7 +3694,344 @@ async function runAvatarStatusTest(browser, baseUrl, outDir) {
 
   const page = await webkitPage(browser, { viewport: { width: 393, height: 852 }, colorScheme: "light", deviceScaleFactor: 2 });
   await page.goto(`${baseUrl}/index.html?demo=none&platform=ios`, { waitUntil: "networkidle" });
+  await sendDock(page);
   const flushRender = () => page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+
+  // A wake may never produce a visible reply. Sample the entire entrance and exit,
+  // not just the final position after a temporary source row would have folded.
+  await page.evaluate(({ look, members }) => window.SwarmChat.receive({
+    type: "setSession", sessionId: "quiet", working: false, look, members,
+    items: [{ id: "old", ord: 1, kind: "agent", text: "Ready" }],
+  }), { look, members });
+  await flushRender();
+  await page.waitForTimeout(350);
+  const motion = await page.evaluate(async (ts) => {
+    const avatar = () => document.querySelector(".live-avatar").getBoundingClientRect();
+    const start = avatar().top;
+    let drift = 0;
+    async function sample() {
+      const until = performance.now() + 400;
+      do {
+        await new Promise(requestAnimationFrame);
+        drift = Math.max(drift, Math.abs(avatar().top - start));
+      } while (performance.now() < until);
+    }
+    window.SwarmChat.receive({ type: "patch", sessionId: "quiet", working: true,
+      upsert: [{ id: "in", ord: 2, kind: "inbox", sender: "turn-source", ts, text: "check" }] });
+    await sample();
+    const chip = document.querySelector(".live-source .member-ref")?.getBoundingClientRect();
+    const arcs = document.querySelectorAll(".live-source .turn-source-link").length;
+    const beside = chip && chip.left >= avatar().right && chip.top >= avatar().top && chip.bottom <= avatar().bottom;
+    window.SwarmChat.receive({ type: "patch", sessionId: "quiet", working: false,
+      upsert: [{ id: "end", ord: 3, kind: "agent", text: "NO_REPLY", ts }] });
+    await sample();
+    return { drift, beside, arcs, left: !!document.querySelector(".turn-source") };
+  }, nowSec);
+  assert(motion.drift < 1 && motion.beside && !motion.left, `silent wake moved avatar: ${JSON.stringify(motion)}`);
+  assert(motion.arcs === 0, `source beside the avatar must have no arc, got ${motion.arcs}`);
+
+  // Patches often arrive a frame apart. The second one must not finish an
+  // entrance or push the whole page by one full line in a single frame.
+  const entering = await page.evaluate(async () => {
+    const frame = () => new Promise(requestAnimationFrame);
+    const send = items => window.SwarmChat.receive({ type: "patch", sessionId: "quiet", working: true, upsert: items });
+    const reply = { id: "reply", ord: 5, kind: "agent", text: "Hello", live: true };
+    send([{ id: "prompt", ord: 4, kind: "user", text: "Check" }, reply]);
+    await frame();
+    const row = document.querySelector('[data-block-id="reply"]');
+    const fade = row.getAnimations().find(a => a.animationName === "swarm-fade-in");
+    // Hold the actual entrance across the next render. On a busy builder even
+    // one frame can outlast the fade and animationend removes its class.
+    fade.pause();
+    fade.currentTime = fade.effect.getComputedTiming().duration / 2;
+    send([{ ...reply, text: "Hello\n\nAnother line" }]);
+    await frame();
+    const opacity = Number(getComputedStyle(row).opacity);
+    const continued = fade.playState !== "idle" && row.getAnimations().includes(fade) && opacity > 0 && opacity < 1;
+    if (continued) fade.play();
+    const heights = [];
+    let growth;
+    const end = performance.now() + 1100;
+    do {
+      // Sample the real height effect on the frame streamStep creates it,
+      // before the next vsync can skip over the whole expansion.
+      if (!growth) {
+        growth = row.getAnimations().find(a => a.effect.getKeyframes().some(f => "height" in f));
+        if (growth) growth.currentTime = growth.effect.getComputedTiming().duration / 4;
+      }
+      heights.push(row.getBoundingClientRect().height);
+      await frame();
+    } while (performance.now() < end);
+    heights.push(row.getBoundingClientRect().height);
+    const final = heights.at(-1);
+    return { continued, final, heights: [...new Set(heights)], text: row.innerText };
+  });
+  assert(entering.continued && entering.heights.some(h => h > entering.final / 2 && h < entering.final - 1),
+    `stream entrance cut short or full-line jump: ${JSON.stringify(entering)}`);
+  assert(entering.text === "Hello\n\nAnother line", `incomplete stream: ${JSON.stringify(entering)}`);
+
+  // Working text is visible immediately. A silent finish folds it even with Show events on.
+  await page.evaluate(({ look, members }) => {
+    window.SwarmChat.receive({ type: "display", display: { showEvents: 1 } });
+    window.SwarmChat.receive({
+      type: "setSession", sessionId: "fold", working: true, look, members, hasOlder: false,
+      items: [
+        { id: "w", ord: 1, kind: "wake", source: "timer" },
+        { id: "c", ord: 2, kind: "commentary", text: "Checking the queue", live: true },
+      ],
+    });
+  }, { look, members });
+  await flushRender();
+  assert(await page.evaluate(() => document.body.innerText.includes("Checking the queue")), "live preamble missing");
+  await page.evaluate(() => {
+    window.SwarmChat.receive({
+      type: "patch", sessionId: "fold", working: false,
+      upsert: [
+        { id: "c", ord: 2, kind: "commentary", text: "Checking the queue" },
+        { id: "n", ord: 3, kind: "agent", text: "NO_REPLY" },
+      ],
+    });
+  });
+  await flushRender();
+  await page.waitForFunction(() => !document.querySelector(".turn-source"), null, { timeout: 2000 });
+  assert(!await page.evaluate(() => document.querySelector(".block-note, .agent-body, .turn-source")), "silent turn left a message");
+  await page.evaluate(() => window.SwarmChat.receive({ type: "display", display: { showEvents: 0 } }));
+
+  for (const engine of ["codex", "claude", "chat"]) {
+    const sessionId = "commentary-" + engine;
+    const send = async (fields) => {
+      await page.evaluate((msg) => window.SwarmChat.receive(msg), { type: "patch", sessionId, ...fields });
+      await flushRender();
+    };
+    const check = async (...expected) => {
+      const rows = await page.locator(".agent-body").allTextContents();
+      assert(JSON.stringify(rows.map((s) => s.trim())) === JSON.stringify(expected),
+        `${engine} expected ${JSON.stringify(expected)}, got ${JSON.stringify(rows)}`);
+    };
+    const start = engine === "codex" ? { turnStart: true } : {};
+    const history = [
+      { id: "i", ord: 1, kind: "inbox", sender: "agentix", text: "Hidden task", ...start },
+      { id: "p", ord: 2, kind: "commentary", text: "Earlier work" },
+      { id: "n", ord: 3, kind: "agent", text: "NO_REPLY" },
+    ];
+    const work = [
+      { id: "u", ord: 4, kind: "user", text: "Check both", ...start },
+      { id: "a", ord: 5, kind: "commentary", text: "Checking files" },
+      { id: "t", ord: 6, kind: "tool", tool: { name: "exec", status: "running" } },
+      { id: "s", ord: 7, kind: "user", text: "Include archive", ...(engine === "codex" ? { turnStart: false } : {}) },
+      { id: "b", ord: 8, kind: "commentary", text: "Checking archive" },
+    ];
+    const final = [
+      { id: "f", ord: 9, kind: "agent", text: "Result" },
+      { id: "g", ord: 10, kind: "agent", text: "All clear.\n\nArchive included." },
+    ];
+    const open = (items, working) => send({ type: "setSession", look, engine, items, working, hasOlder: false });
+    await open(history, false);
+    await send({ working: true });
+    await check();
+    await send({ upsert: work.slice(0, 3) });
+    await check("Checking files");
+    await send({ upsert: work.slice(3) });
+    await check("Checking files", "Checking archive");
+    await open([...history, ...work], true);
+    await check("Checking files", "Checking archive");
+    await send({ upsert: [{ ...final[0], kind: "commentary", live: true, text: "NO_RE" }] });
+    await check("Checking files", "Checking archive");
+    await send({ upsert: final });
+    const answer = ["Result", "All clear.Archive included."];
+    await check("Checking files", "Checking archive", ...answer);
+    // The finish can arrive during the final answer's entrance.
+    await send({ working: false });
+    await page.waitForFunction(() => !document.querySelector(".transcript-blocks > .leaving"), null, { timeout: 2000 });
+    await check(...answer);
+    await open([...history, ...work, ...final], false);
+    await check(...answer);
+    assert(!await page.locator(".transcript-blocks > .leaving").count(), "reopening replayed the fold");
+    await send({ working: true, upsert: [{ id: "next", ord: 11, kind: "wake", ...start }] });
+    await check(...answer);
+  }
+
+  // An interrupted Codex task can have saved replies to individual Steers,
+  // followed by tools but no final answer. A later task has its own final.
+  {
+    const sessionId = "saved-before-interruption";
+    const send = async (fields) => {
+      await page.evaluate((msg) => window.SwarmChat.receive(msg), { type: "patch", sessionId, ...fields });
+      await flushRender();
+      await page.waitForFunction(() => !document.querySelector(".transcript-blocks > .leaving"), null, { timeout: 2000 });
+    };
+    const check = async (...ids) => {
+      const rows = await page.locator('[data-block-type="agent"]').evaluateAll((els) => els.map((el) => el.dataset.blockId));
+      assert(JSON.stringify(rows) === JSON.stringify(ids), `saved replies expected ${ids}, got ${rows}`);
+    };
+    const work = [
+      { id: "internal", kind: "inbox", turnStart: true, text: "Internal assignment" },
+      { id: "private", kind: "commentary", text: "Internal work" },
+      { id: "ask", kind: "user", turnStart: false, text: "What is included?" },
+      { id: "start", kind: "commentary", text: "Checking" },
+      { id: "first", kind: "commentary", text: "Local files" },
+      { id: "ask2", kind: "user", turnStart: false, text: "And remote files?" },
+      { id: "second", kind: "commentary", text: "Archives only" },
+      { id: "tool", kind: "tool", tool: { name: "exec", status: "done" } },
+    ].map((it, ord) => ({ ...it, ord }));
+    const other = [
+      { id: "ask3", ord: 8, kind: "user", turnStart: true, text: "Read archive" },
+      { id: "third", ord: 9, kind: "commentary", text: "Two entries" },
+      { id: "mail", ord: 10, kind: "inbox", turnStart: true, text: "Poll" },
+      { id: "poll", ord: 11, kind: "commentary", text: "Checking queue" },
+      { id: "answer", ord: 12, kind: "agent", text: "Done" },
+    ];
+    const open = (items, working) => send({ type: "setSession", look, engine: "codex", items, working, hasOlder: false });
+    await open(work, true);
+    await check("private", "start", "first", "second");
+    await send({ upsert: other.slice(0, 2) });
+    await check("first", "second", "third");
+    await send({ upsert: other.slice(2), working: false });
+    await check("first", "second", "third", "answer");
+    await open([...work, ...other], false);
+    await check("first", "second", "third", "answer");
+    await open(work, false);
+    await check("first", "second");
+    await send({ upsert: [other.at(-1)] });
+    await check("answer");
+    await open([...work, { ...other.at(-1), text: "NO_REPLY" }], false);
+    await check();
+    await open([other[2], other[3]], false);
+    await check();
+    await open([{ ...other[2], cite: "Check again" }, other[3]], false);
+    await check("poll");
+  }
+
+  // Codex can discard an interrupted stream without writing it to the rollout.
+  // The saved Steer sorts before live text and can arrive with or before its removal.
+  for (const batched of [false, true]) {
+    const sessionId = "interrupted-" + batched;
+    const send = async (fields) => {
+      await page.evaluate((msg) => window.SwarmChat.receive(msg), { type: "patch", sessionId, ...fields });
+      await flushRender();
+    };
+    const rows = async (...ids) => {
+      const seen = await page.locator(".transcript-blocks > :is([data-block-type=user], [data-block-type=agent]):not(.leaving)")
+        .evaluateAll((els) => els.map((el) => el.dataset.blockId));
+      assert(JSON.stringify(seen) === JSON.stringify(ids), `interrupted stream expected ${ids}, got ${seen}`);
+    };
+    const u = { id: "input", ord: 1, kind: "user", turnStart: true, text: "Check both" };
+    const draft = { id: "draft", ord: 200, kind: "commentary", live: true, text: "The first result suggests" };
+    const steer = { id: "steer", ord: 2, kind: "user", turnStart: false, text: "Include archive" };
+    const next = { id: "next", ord: 3, kind: "commentary", text: "Reading the archive" };
+    const final = { id: "saved", ord: 4, kind: "agent", text: "All clear.\n\nArchive included." };
+    const open = (items, working) => send({ type: "setSession", look, engine: "codex", items, working, hasOlder: false });
+    await open([u, draft], true);
+    await rows("input", "draft");
+    if (!batched) {
+      await send({ upsert: [steer, { ...draft, text: draft.text + " a change" }] });
+      await rows("input", "draft", "steer");
+    }
+    await send({ remove: ["draft"], upsert: batched ? [steer, next] : [next] });
+    await rows("input", "draft", "steer", "next");
+    const expected = draft.text + (batched ? "" : " a change");
+    await page.waitForFunction((text) => document.querySelector('[data-block-id="draft"] .agent-body')?.textContent.trim() === text,
+      expected, { timeout: 2000 });
+    assert((await page.locator('[data-block-id="draft"] .agent-body').textContent()).trim() === expected, "lost last stream update");
+    await send({ upsert: [final] });
+    await rows("input", "draft", "steer", "next", "saved");
+    await send({ working: false });
+    await page.waitForFunction(() => !document.querySelector(".transcript-blocks > .leaving"), null, { timeout: 2000 });
+    await rows("input", "steer", "saved");
+    const mail = { id: "mail", ord: 5, kind: "inbox", sender: "agentix", turnStart: true, text: "New task" };
+    await send({ working: true, upsert: [mail] });
+    await rows("input", "steer", "saved");
+    await open([u, steer, next, final, mail], true);
+    await rows("input", "steer", "saved");
+    assert((await page.locator(".agent-body").textContent()).trim() === "All clear.Archive included.", "lost final reply");
+
+    // A saved continuation replaces the draft even when the ids change.
+    await open([u, draft], true);
+    const saved = { ...draft, id: "continued", live: false, ord: 1.5, text: draft.text + " a retry" };
+    await send({ remove: ["draft"], upsert: [saved, steer] });
+    await rows("input", "continued", "steer");
+
+    await open([u, draft], true);
+    await send({ remove: ["draft"], upsert: [steer] });
+    await rows("input", "draft", "steer");
+    if (batched) {
+      await send({ type: "setSession", sessionId: "another-chat", look, engine: "codex", items: [u, steer], working: true });
+    } else {
+      await send({ working: false, upsert: [{ ...final, text: "NO_REPLY" }] });
+      await page.waitForFunction(() => !document.querySelector(".transcript-blocks > .leaving"), null, { timeout: 2000 });
+    }
+    await rows("input", "steer");
+  }
+
+  // Sample the actual layout on each painted frame. The Steer becomes a
+  // neighbour of the first user bubble, removing their extra spacing too.
+  for (const mode of ["short", "bottom", "history", "reduced"]) {
+    const sessionId = "motion-" + mode;
+    const long = mode === "bottom" || mode === "history";
+    const items = Array.from({ length: long ? 36 : 0 }, (_, i) =>
+      ({ id: "h" + i, kind: i % 2 ? "agent" : "user", text: "History " + i }));
+    items.push(
+      { id: "u", kind: "user", text: "Check both", turnStart: true },
+      { id: "a", kind: "commentary", text: "Checking files" },
+      { id: "t", kind: "tool", tool: { name: "exec", status: "done" } },
+      { id: "s", kind: "user", text: "Include archive", turnStart: false },
+      { id: "b", kind: "commentary", text: "Checking archive" },
+      { id: "f", kind: "agent", text: "All clear.\n\nArchive included." },
+    );
+    const snapshot = { type: "setSession", sessionId, working: true, look, items: items.map((it, ord) => ({ ...it, ord })) };
+    if (mode === "reduced") await page.emulateMedia({ reducedMotion: "reduce" });
+    await page.evaluate((msg) => window.SwarmChat.receive(msg), snapshot);
+    await flushRender();
+    if (long) await page.waitForFunction(() => scrollY > 500 && !document.querySelector("#root.arriving"));
+    if (mode === "history") {
+      await page.mouse.move(160, 240);
+      await page.mouse.wheel(0, -650);
+      await page.waitForFunction(() => document.documentElement.scrollHeight - innerHeight - scrollY > 500);
+    }
+    const frames = await page.evaluate(async (msg) => {
+      const row = (id) => document.querySelector(`[data-block-id="${id}"]`);
+      const sample = () => [row("a")?.offsetHeight || 0, row("b")?.offsetHeight || 0,
+        row("f").getBoundingClientRect().top, row("s").getBoundingClientRect().top, scrollY];
+      const frames = [sample()];
+      window.SwarmChat.receive(msg);
+      // setSession renders synchronously, patches render in the next frame.
+      // Hold the fold and its spacing transitions together at mid-flight for
+      // one paint so the real scroll follower also runs at that position.
+      if (msg.type === "patch" && !matchMedia("(prefers-reduced-motion: reduce)").matches) {
+        await new Promise(requestAnimationFrame);
+      }
+      const folding = document.getAnimations().filter(a => a.animationName === "fold-commentary" ||
+        (a.transitionProperty && a.effect.target.closest(".joins-prev, .joins-next")));
+      for (const a of folding) {
+        a.pause();
+        a.currentTime = a.effect.getComputedTiming().duration / 2;
+      }
+      const deadline = performance.now() + 2000;
+      do {
+        await new Promise((r) => requestAnimationFrame(() => setTimeout(r, 0)));
+        frames.push(sample());
+        if (frames.length === 2) for (const a of folding) a.play();
+      } while ((row("a") || row("b")) && performance.now() < deadline);
+      return frames;
+    }, mode === "bottom" ? { ...snapshot, working: false } : { type: "patch", sessionId, working: false });
+    assert(frames[0][0] && frames[0][1] && !frames.at(-1)[0] && !frames.at(-1)[1], `${mode}: incomplete fold`);
+    if (mode === "reduced") {
+      assert(!frames[1][0] && !frames[1][1], "Reduce Motion must settle immediately");
+      await page.emulateMedia({ reducedMotion: "no-preference" });
+      continue;
+    }
+    for (const col of mode === "short" ? [0, 1, 2, 3] : [0, 1]) {
+      const values = frames.map((f) => Math.round(f[col]));
+      assert(values.some((v) => v < values[0] && v > values.at(-1)),
+        `${mode} fold needs intermediate positions for column ${col}: ${values}`);
+      assert(values.every((v, i) => !i || v <= values[i - 1] + 1), `${mode} fold moved backwards: ${values}`);
+    }
+    if (long) {
+      const anchor = mode === "bottom" ? 2 : 4;
+      assert(frames.every((f) => Math.abs(f[anchor] - frames[0][anchor]) <= 1),
+        `${mode}: reading position changed during fold: ${frames.map((f) => f[anchor])}`);
+    }
+  }
 
   // 1. Historical NO_REPLY (including looser prefix), empty timer wakes, and interrupted System wakes
   //    before a later user message are completely compressed away (zero orphan source lines).
@@ -3611,7 +4062,8 @@ async function runAvatarStatusTest(browser, baseUrl, outDir) {
   assert(JSON.stringify(s1.agents) === JSON.stringify(["Initial reply.", "收到了，正在查。"]), `NO_REPLY hidden, got ${JSON.stringify(s1.agents)}`);
   assert(s1.statusHidden === true, `truly idle leaves bare avatar, got ${JSON.stringify(s1)}`);
 
-  // 2. Trailing empty timer wake + multi-source silent turn (System + 回合来源) folds into single quiet line.
+  // 2. Trailing empty timer wake + multi-source silent turn (System + 回合来源) stays quiet as a bare avatar
+  //    (Plan B1, the user 2026-12-07: zero "刚和 X 对了一下" / "刚看了一眼" chatter), while tapping the avatar still opens silent reasoning.
   await page.evaluate(({ nowSec }) => {
     window.SwarmChat.receive({
       type: "patch", sessionId: "as1",
@@ -3627,89 +4079,95 @@ async function runAvatarStatusTest(browser, baseUrl, outDir) {
   await page.waitForTimeout(200);
   const s2 = await page.evaluate(() => {
     const st = document.querySelector(".live-status");
-    const btn = st?.querySelector(".live-status-btn");
+    const area = document.querySelector(".live-area");
+    const card = document.querySelector(".live-area .live-card");
     return {
       sources: document.querySelectorAll(".turn-source:not(.turn-time)").length,
       agents: [...document.querySelectorAll(".agent-body")].map((el) => el.textContent.trim()),
       hidden: st?.hidden,
-      text: btn?.innerText.replace(/\s+/g, " ").trim() || "",
-      named: btn?.querySelector(".live-status-named")?.innerText.replace(/\s+/g, " ").trim() || "",
-      from: btn?.dataset.openReasoning || "",
-      height: st?.getBoundingClientRect().height || 0,
-      hasDotOrBar: /[·|｜]/.test(btn?.textContent || ""),
+      hasSilentSteps: area?.classList.contains("has-silent-steps"),
+      canToggle: Boolean(window.__composerState?.progress),
+      collapsed: area?.classList.contains("collapsed"),
+      from: card?.dataset.openReasoning || "",
       overflow: document.documentElement.scrollWidth > window.innerWidth + 1,
-      clipped: (() => { const c = btn?.querySelector(".live-status-clip"); return Boolean(c && c.scrollWidth > c.clientWidth + 1); })(),
-      stampColor: btn?.querySelector(".live-status-time") ? getComputedStyle(btn.querySelector(".live-status-time")).color : "",
-      lineColor: btn?.querySelector(".live-status-line") ? getComputedStyle(btn.querySelector(".live-status-line")).color : "",
     };
   });
   assert(s2.sources === 0, `trailing silent source lines popped, got ${JSON.stringify(s2)}`);
   assert(s2.agents.length === 2, `NO_REPLY not rendered in stream, got ${JSON.stringify(s2)}`);
-  assert(!s2.hidden && /^刚和 (System、回合来源 )?对了一下 (\d{1,2}\/\d{1,2} )?\d\d:\d\d$/.test(s2.text) && !s2.clipped, `multi-source quiet line, got ${JSON.stringify(s2)}`);
-  assert(s2.named === "System、回合来源", `named sources kept for wide lines, got ${JSON.stringify(s2)}`);
-  {
-    // Names where the whole line fits beside its time, marks otherwise; the time always shows.
-    const vp = page.viewportSize();
-    await page.setViewportSize({ width: 760, height: vp.height });
-    // The fit runs on the page's resize event: wait for the line to leave marks-only (or time out
-    // and let the assertions below report what it shows), never a fixed delay.
-    await page.waitForFunction(() => {
-      const line = document.querySelector(".live-status-btn .live-status-line");
-      return Boolean(line && !line.classList.contains("compact"));
-    }, null, { timeout: 5000 }).catch(() => {});
-    const wide = await page.evaluate(() => document.querySelector(".live-status-btn")?.innerText.replace(/\s+/g, " ").replace(/\s*、\s*/g, "、").trim() || "");
-    await assertAgentSpans(page, "live status", 1);
-    await page.setViewportSize(vp);
-    await page.waitForFunction(() => document.querySelector(".live-status-btn .live-status-line")?.classList.contains("compact"), null, { timeout: 5000 }).catch(() => {});
-    assert(/^刚和 System、回合来源 对了一下 (\d{1,2}\/\d{1,2} )?\d\d:\d\d$/.test(wide), `wide line shows names, got ${JSON.stringify(wide)}`);
-  }
-  assert(s2.stampColor && s2.stampColor !== s2.lineColor, `past status carries a quieter time stamp, got ${JSON.stringify(s2)}`);
-  assert(s2.from === "t30", `opens reasoning at first step of silent turn, got ${JSON.stringify(s2)}`);
-  assert(s2.height <= 45 && !s2.hasDotOrBar && !s2.overflow, `single quiet line geometry & copy, got ${JSON.stringify(s2)}`);
+  assert(s2.hidden === true && s2.hasSilentSteps && s2.canToggle && s2.collapsed && s2.from === "t30" && !s2.overflow,
+    `silent-only resting turn stays quiet bare avatar with collapsed idle Steps ready to expand, got ${JSON.stringify(s2)}`);
 
   if (outDir) {
     fs.mkdirSync(outDir, { recursive: true });
-    await page.waitForTimeout(1500);
+    await page.waitForTimeout(400);
     await page.screenshot({ path: path.join(outDir, "avatar-status-silent-light.png") });
   }
 
+  // Short tap on `.live-avatar` opens native AgentMenu; the composer expands silent Steps,
+  // and tapping a Step row inside opens silent turn reasoning without collapsing the card!
   await page.evaluate(() => { window.__swarmSent = []; });
-  await page.click(".live-status-btn");
-  const tappedReason = await page.evaluate(() => (window.__swarmSent || []).map((m) => `${m.action}:${m.fromId || m.itemId || m.sessionId}`));
-  assert(tappedReason.join() === "openReasoning:t30", `tap opens silent turn reasoning, got ${JSON.stringify(tappedReason)}`);
+  await page.click(".live-area .live-avatar");
+  const tappedAvatarMenu = await page.evaluate(() => (window.__swarmSent || []).filter((m) => m.action !== "composerState").map((m) => m.action));
+  assert(tappedAvatarMenu.join() === "agentMenu", `short tap on resting avatar opens AgentMenu, got ${JSON.stringify(tappedAvatarMenu)}`);
+  await checkReadOnlyStatus(page, ".live-area .live-head-right");
+  await sendCommand(page, "toggleProgress");
+  await page.waitForFunction(() => Math.round(document.querySelector(".live-area .live-card")?.getBoundingClientRect().height || 0) > 20, null, { timeout: 2000 });
+  await page.evaluate(() => { window.__swarmSent = []; });
+  await page.click(".live-area .live-card .live-row");
+  const tappedReason = await page.evaluate(() => ({
+    sent: (window.__swarmSent || []).filter((m) => m.action !== "composerState").map((m) => `${m.action}:${m.fromId || m.itemId || m.sessionId}`),
+    collapsed: document.querySelector(".live-area")?.classList.contains("collapsed"),
+  }));
+  assert(tappedReason.sent.join() === "openReasoning:t30" && !tappedReason.collapsed,
+    `tapping Step row inside expanded silent card opens reasoning without collapsing card, got ${JSON.stringify(tappedReason)}`);
+  // The overlay covers the status line. Close it from the toolbar.
+  await sendCommand(page, "toggleProgress");
+  await page.waitForFunction(() => Math.round(document.querySelector(".live-area .live-card")?.getBoundingClientRect().height || 0) === 0, null, { timeout: 2000 });
 
-  // 2b. Combined with nextWake -> compresses to 1 source + 等 2 人 + 等 HH:MM 再看.
-  await page.evaluate(({ wakeSec }) => {
+  // 2b. nextWake alone (no unfinished progress) stays a quiet bare avatar.
+  await page.evaluate(({ wakeSec, nowSec }) => {
     window.SwarmChat.receive({ type: "patch", sessionId: "as1", nextWake: wakeSec });
-  }, { wakeSec });
+  }, { wakeSec, nowSec });
   await flushRender();
-  const s2b = await page.evaluate(() => document.querySelector(".live-status-btn")?.innerText.replace(/\s+/g, " ").replace(/\s*，\s*/g, "，").trim() || "");
-  assert(/^刚和 (System )?等 2 人 对了一下 (\d{1,2}\/\d{1,2} )?\d\d:\d\d，等 (\d{1,2}\/\d{1,2} )?\d\d:\d\d 再看$/.test(s2b), `combined silent + wake, got ${JSON.stringify(s2b)}`);
+  const s2bQuiet = await page.evaluate(() => document.querySelector(".live-status")?.hidden);
+  assert(s2bQuiet === true, `nextWake alone stays hidden, got ${s2bQuiet}`);
+  await page.evaluate(() => { window.__swarmSent = []; });
+  await checkReadOnlyStatus(page, ".live-area .live-head-right");
+  await sendCommand(page, "toggleProgress");
+  await page.waitForFunction(() => Math.round(document.querySelector(".live-area .live-card")?.getBoundingClientRect().height || 0) > 20, null, { timeout: 2000 });
+  await sendCommand(page, "toggleProgress");
+  await page.waitForFunction(() => Math.round(document.querySelector(".live-area .live-card")?.getBoundingClientRect().height || 0) === 0, null, { timeout: 2000 });
 
-  // 3. Waiting on background task takes priority, uses tool description, and opens StepDetail on tap.
-  await page.evaluate(() => {
+  // 3. An active background task shows shimmer active-wait; the composer can open an empty card.
+  await page.evaluate(({ look, members, nowSec }) => {
     window.SwarmChat.receive({
-      type: "patch", sessionId: "as1",
+      type: "setSession", sessionId: "as-bg-nocard", state: "waiting", working: false, hasOlder: false, look, members,
       backgroundTasks: [{ id: "s99", kind: "task", title: "Unit test execution", stepId: "t30" }],
+      items: [
+        { id: "u1", ord: 1, kind: "user", ts: nowSec - 60, text: "run tests" },
+        { id: "a1", ord: 2, kind: "agent", ts: nowSec - 50, text: "已启动测试。" },
+      ],
     });
-  });
+  }, { look, members, nowSec });
   await flushRender();
   const s3 = await page.evaluate(() => {
-    const btn = document.querySelector(".live-status-btn");
+    const status = document.querySelector(".live-status");
+    const btn = document.querySelector(".live-status-plain");
     const line = btn?.querySelector(".live-status-line");
-    const text = line ? [...line.childNodes].filter((n) => !(n.nodeType === 1 && n.classList.contains("live-icon"))).map((n) => n.textContent).join("").replace(/\s+/g, " ").trim() : "";
-    return { text, hasIcon: Boolean(btn?.querySelector(".live-icon")), step: btn?.dataset.openStep || "" };
+    const text = line ? line.textContent.replace(/\s+/g, " ").trim() : "";
+    return { text, activeWait: Boolean(status?.classList.contains("active-wait")), step: btn?.dataset.openStep || "" };
   });
-  assert(s3.text === "等 Unit test execution完成" && s3.hasIcon && s3.step === "t30", `bg task label & step, got ${JSON.stringify(s3)}`);
+  assert(s3.text === "等 Unit test execution跑完" && s3.activeWait && s3.step === "", `bg task active-wait fallback & step, got ${JSON.stringify(s3)}`);
   await page.evaluate(() => { window.__swarmSent = []; });
-  await page.click(".live-status-btn");
-  const tappedStep = await page.evaluate(() => (window.__swarmSent || []).map((m) => `${m.action}:${m.itemId}`));
-  assert(tappedStep.join() === "openStep:t30", `tap opens background command step, got ${JSON.stringify(tappedStep)}`);
+  await checkReadOnlyStatus(page, ".live-status-plain");
+  await sendCommand(page, "toggleProgress");
+  const tappedStep = await page.evaluate(() => (window.__swarmSent || []).filter((m) => m.action !== "composerState").map((m) => `${m.action}:${m.itemId}`));
+  assert(tappedStep.length === 0 && (await composerState(page))?.progress?.expanded === true, `composer toggles the empty card without opening a background step, got ${JSON.stringify(tappedStep)}`);
 
-  // Multiple background tasks with subagent first -> opens member on tap.
+  // Multiple background tasks with subagent first -> status still updates.
   await page.evaluate(() => {
     window.SwarmChat.receive({
-      type: "patch", sessionId: "as1",
+      type: "patch", sessionId: "as-bg-nocard",
       backgroundTasks: [
         { id: "sub1", kind: "subagent", title: "Codebase Researcher", conversation: "c-sub1" },
         { id: "s99", kind: "task", title: "Unit test execution", stepId: "t30" },
@@ -3717,28 +4175,9 @@ async function runAvatarStatusTest(browser, baseUrl, outDir) {
     });
   });
   await flushRender();
-  const s3b = await page.evaluate(() => {
-    const line = document.querySelector(".live-status-btn .live-status-line");
-    return line ? [...line.childNodes].filter((n) => !(n.nodeType === 1 && n.classList.contains("live-icon"))).map((n) => n.textContent).join("").replace(/\s+/g, " ").trim() : "";
-  });
-  assert(s3b === "等 Codebase Researcher 等 2 项完成", `multi bg tasks, got ${JSON.stringify(s3b)}`);
+  const s3b = await page.evaluate(() => (document.querySelector(".live-status-plain .live-status-line")?.textContent || "").replace(/\s+/g, " ").trim());
+  assert(s3b === "等 Codebase Researcher 等 2 项跑完", `multi bg tasks, got ${JSON.stringify(s3b)}`);
 
-  // A background task with a start time carries it at the end; another day adds the date.
-  await page.evaluate(({ since }) => {
-    window.SwarmChat.receive({
-      type: "patch", sessionId: "as1",
-      backgroundTasks: [{ id: "sub1", kind: "subagent", title: "Codebase Researcher", conversation: "c-sub1", since }],
-    });
-  }, { since: nowSec - 26 * 3600 });
-  await flushRender();
-  const s3c = await page.evaluate(() => {
-    const line = document.querySelector(".live-status-btn .live-status-line");
-    const stamp = line?.querySelector(".live-status-time");
-    const r = stamp?.getBoundingClientRect();
-    const text = line ? [...line.childNodes].filter((n) => !(n.nodeType === 1 && n.classList.contains("live-icon"))).map((n) => n.textContent).join("").replace(/\s+/g, " ").trim() : "";
-    return { text, stamp: (stamp?.textContent || "").trim(), visible: Boolean(r && r.width > 0 && r.right <= window.innerWidth) };
-  });
-  assert(/^\d{1,2}\/\d{1,2} \d\d:\d\d$/.test(s3c.stamp) && s3c.visible && s3c.text.startsWith("等 Codebase Researcher完成 "), `bg task stamp with date across days, got ${JSON.stringify(s3c)}`);
   if (outDir) {
     await page.mouse.move(0, 0);
     await page.emulateMedia({ colorScheme: "dark" });
@@ -3748,21 +4187,26 @@ async function runAvatarStatusTest(browser, baseUrl, outDir) {
   }
 
   await page.evaluate(() => { window.__swarmSent = []; });
-  await page.click(".live-status-btn");
-  const tappedSub = await page.evaluate(() => (window.__swarmSent || []).map((m) => `${m.action}:${m.sessionId}`));
-  assert(tappedSub.join() === "openMember:c-sub1", `tap opens subagent, got ${JSON.stringify(tappedSub)}`);
+  await sendCommand(page, "toggleProgress");
+  const tappedSub = await page.evaluate(() => (window.__swarmSent || []).filter((m) => m.action !== "composerState").map((m) => `${m.action}:${m.sessionId}`));
+  assert(tappedSub.length === 0 && (await composerState(page))?.progress?.expanded === false, `composer collapses without opening subagent, got ${JSON.stringify(tappedSub)}`);
 
   // 4. Streaming NO_REPLY holdback: "NO_" and "NO_REPLYContext..." never flash (nor does a committed
   //    NO_REPLY while working is still true), while "No, I think" streams immediately.
-  await page.evaluate(({ nowSec }) => {
+  await page.evaluate(({ look, members, nowSec }) => {
     window.SwarmChat.receive({
-      type: "patch", sessionId: "as1", working: true, backgroundTasks: [], nextWake: null,
-      upsert: [
+      type: "setSession", sessionId: "as1", state: "working", working: true, hasOlder: false, look, members,
+      backgroundTasks: [], nextWake: null,
+      items: [
+        { id: "u1", ord: 1, kind: "user", ts: nowSec - 300, text: "hi" },
+        { id: "a1", ord: 2, kind: "agent", ts: nowSec - 290, text: "Initial reply." },
+        { id: "u2", ord: 9, kind: "user", ts: nowSec - 190, text: "我出现了这个 bug 两次。" },
+        { id: "a4", ord: 10, kind: "agent", ts: nowSec - 180, text: "收到了，正在查。" },
         { id: "w4", ord: 19, kind: "wake", source: "timer", text: "", ts: nowSec - 2 },
         { id: "live-a", ord: 20, kind: "agent", live: true, ts: nowSec, text: "NO_" },
       ],
     });
-  }, { nowSec });
+  }, { look, members, nowSec });
   await page.waitForTimeout(120);
   assert((await page.evaluate(() => document.querySelectorAll(".agent-body").length)) === 2, "streaming NO_ held back");
   await page.evaluate(({ nowSec }) => {
@@ -3800,7 +4244,7 @@ async function runAvatarStatusTest(browser, baseUrl, outDir) {
   const progKept = await page.evaluate(() => document.querySelectorAll(".live-pane .progress-row").length);
   assert(progKept === 1, `progress stays visible across NO_REPLY turn, got ${progKept}`);
 
-  // Once assistant gives a visible reply and a later turn runs without calling progress, progress stops replacing steps.
+  // The session checklist persists through a new turn.
   await page.evaluate(({ nowSec }) => {
     window.SwarmChat.receive({
       type: "patch", sessionId: "as-prog", working: true,
@@ -3814,10 +4258,10 @@ async function runAvatarStatusTest(browser, baseUrl, outDir) {
   }, { nowSec });
   await flushRender();
   const progReset = await page.evaluate(() => document.querySelectorAll(".live-pane .progress-row:not(.leaving)").length);
-  assert(progReset === 0, `progress resets after visible assistant reply, got ${progReset}`);
+  assert(progReset === 1, `progress persists after visible assistant reply, got ${progReset}`);
 
-  // 6a. Silent/never-replied resting worker: Progress auto-collapses when not working (the user 2026-12-07),
-  //     avatar status stays visible beside the avatar, and tapping `.live-avatar` expands/collapses the card.
+  // 6a. Silent/never-replied resting worker: Progress starts closed,
+  //     avatar status stays visible beside the avatar, and tapping the toolbar toggles the card.
   const silentProg = {
     updated: nowSec - 90,
     groups: [{
@@ -3833,7 +4277,7 @@ async function runAvatarStatusTest(browser, baseUrl, outDir) {
   await page.evaluate(({ look, members, nowSec, wakeSec, silentProg }) => {
     window.SwarmChat.receive({
       type: "setSession", sessionId: "as-silent-prog", state: "waiting", working: false, hasOlder: false,
-      look: { ...look, pose: "parked" }, members, progress: silentProg, nextWake: wakeSec,
+      look: { ...look, pose: "idle" }, members, progress: silentProg, nextWake: wakeSec,
       items: [
         { id: "u1", ord: 1, kind: "user", ts: nowSec - 600, text: "修一下非置顶主栏显示问题，修完发 TestFlight，进度发回给我。" },
         { id: "t1", ord: 2, kind: "tool", ts: nowSec - 500, text: "", tool: { name: "progress", status: "done", icon: "checklist", act: ["Set progress", "Set progress"], detail: "4 steps" } },
@@ -3850,38 +4294,43 @@ async function runAvatarStatusTest(browser, baseUrl, outDir) {
     const card = document.querySelector(".live-area .live-card");
     const statusSibling = document.querySelector(".live-status");
     const progRows = [...document.querySelectorAll(".live-pane .progress-row")];
+    const moreRows = [...document.querySelectorAll(".live-pane .progress-more")];
     return {
       rest: area?.classList.contains("rest"),
       restProgress: area?.classList.contains("rest-progress"),
-      canToggle: area?.classList.contains("can-toggle"),
+      canToggle: Boolean(window.__composerState?.progress),
       collapsed: area?.classList.contains("collapsed"),
       noCard: area?.classList.contains("no-card"),
       cardH: Math.round(card?.getBoundingClientRect().height || 0),
       statusSiblingHidden: statusSibling?.hidden,
-      statusText: statusSibling?.textContent.replace(/\s+/g, " ").trim() || "",
+      statusText: statusSibling?.innerText.replace(/\s+/g, " ").trim() || "",
       progCount: progRows.length,
-      openReasoning: area?.dataset.openReasoning || "",
+      moreCount: moreRows.length,
+      hasStepsLink: Boolean(card?.querySelector(".recent-steps")),
+      cardAction: card?.dataset.openReasoning,
       overflow: document.documentElement.scrollWidth > window.innerWidth + 1,
     };
   });
   assert(!s6a.rest && s6a.restProgress && s6a.canToggle && s6a.collapsed && s6a.noCard && s6a.cardH === 0,
-    `resting progress auto-collapses when agent is not working, got ${JSON.stringify(s6a)}`);
+    `resting progress starts closed, got ${JSON.stringify(s6a)}`);
   assert(s6a.statusSiblingHidden === false, `avatar head status stays visible beside avatar, got ${JSON.stringify(s6a)}`);
-  assert(/^刚看了一眼 (\d{1,2}\/\d{1,2} )?\d\d:\d\d，等 (\d{1,2}\/\d{1,2} )?\d\d:\d\d 再看$/.test(s6a.statusText), `resting status beside avatar shows Chinese checked + wake, got ${JSON.stringify(s6a)}`);
-  assert(s6a.progCount === 4 && s6a.openReasoning === "t2" && !s6a.overflow, `4 progress rows ready to expand + reasoning tap + no overflow, got ${JSON.stringify(s6a)}`);
+  assert(/^进度 3\/4，下次唤醒 \d\d:\d\d$/.test(s6a.statusText), `resting status beside avatar shows progress and the next wake, got ${JSON.stringify(s6a)}`);
+  assert(s6a.progCount === 4 && s6a.moreCount === 0 && s6a.cardAction === "" && !s6a.hasStepsLink && !s6a.overflow,
+    `<=5 top-level progress steps with no sub-steps render all 4 rows without extra actions or overflow, got ${JSON.stringify(s6a)}`);
 
-  // Tapping the small avatar expands the collapsed Progress card without opening Reasoning!
+  // The composer expands the collapsed Progress card without opening Reasoning!
   await page.evaluate(() => { window.__swarmSent = []; });
-  await page.click(".live-area .live-avatar");
-  await page.waitForFunction(() => Math.round(document.querySelector(".live-area .live-card")?.getBoundingClientRect().height || 0) > 80, null, { timeout: 2000 });
+  await checkReadOnlyStatus(page, ".live-area .live-head-right");
+  await sendCommand(page, "toggleProgress");
+  await page.waitForFunction(() => Math.round(document.querySelector(".live-area .live-card")?.getBoundingClientRect().height || 0) > 50, null, { timeout: 2000 });
   const s6aExpanded = await page.evaluate(() => ({
     collapsed: document.querySelector(".live-area")?.classList.contains("collapsed"),
     noCard: document.querySelector(".live-area")?.classList.contains("no-card"),
     cardH: Math.round(document.querySelector(".live-area .live-card")?.getBoundingClientRect().height || 0),
     sent: (window.__swarmSent || []).filter((m) => m.action === "openReasoning").length,
   }));
-  assert(!s6aExpanded.collapsed && !s6aExpanded.noCard && s6aExpanded.cardH > 80 && s6aExpanded.sent === 0,
-    `tapping avatar expands collapsed resting progress card without opening reasoning: ${JSON.stringify(s6aExpanded)}`);
+  assert(!s6aExpanded.collapsed && !s6aExpanded.noCard && s6aExpanded.cardH > 50 && s6aExpanded.sent === 0,
+    `the composer expands collapsed resting progress card without opening reasoning: ${JSON.stringify(s6aExpanded)}`);
 
   if (outDir) {
     await page.screenshot({ path: path.join(outDir, "avatar-progress-rest-light.png") });
@@ -3893,12 +4342,13 @@ async function runAvatarStatusTest(browser, baseUrl, outDir) {
   }
 
   await page.evaluate(() => { window.__swarmSent = []; });
-  await page.click(".live-area .live-card");
-  const tappedSilentCard = await page.evaluate(() => (window.__swarmSent || []).filter((m) => m.action === "openReasoning").map((m) => `${m.action}:${m.fromId || m.itemId || m.sessionId}`));
-  assert(tappedSilentCard.join() === "openReasoning:t2", `tapping expanded resting progress card opens silent reasoning, got ${JSON.stringify(tappedSilentCard)}`);
+  await page.click(".live-area .live-card .progress-row");
+  assert(await page.evaluate(() => !window.__swarmSent.some(m => m.action.startsWith("open"))), "Unassigned rows do not navigate");
+  assert(await page.locator(".live-card").getByText("最近步骤", { exact: true }).count() === 0,
+    "The resting checklist ends at its last step");
 
-  // 6b. Coordinator resting after a visible reply while progress still has active steps auto-collapses
-  //     (tappable via avatar); once all steps complete and it replies, it clears to a bare resting avatar.
+  // 6b. Coordinator resting after a visible reply while progress still has active steps starts closed
+  //     (available from the composer); once all steps complete and it replies, it clears to a bare resting avatar.
   const coordProg = {
     updated: nowSec - 40,
     groups: [{
@@ -3924,13 +4374,14 @@ async function runAvatarStatusTest(browser, baseUrl, outDir) {
   const s6bActive = await page.evaluate(() => ({
     rest: document.querySelector(".live-area")?.classList.contains("rest"),
     restProgress: document.querySelector(".live-area")?.classList.contains("rest-progress"),
-    canToggle: document.querySelector(".live-area")?.classList.contains("can-toggle"),
+    canToggle: Boolean(window.__composerState?.progress),
     collapsed: document.querySelector(".live-area")?.classList.contains("collapsed"),
     progCount: document.querySelectorAll(".live-pane .progress-row").length,
+    moreCount: document.querySelectorAll(".live-pane .progress-more").length,
     statusRows: document.querySelectorAll(".live-pane .live-status-row").length,
   }));
-  assert(!s6bActive.rest && s6bActive.restProgress && s6bActive.canToggle && s6bActive.collapsed && s6bActive.progCount === 2 && s6bActive.statusRows === 0,
-    `coordinator with active progress auto-collapses while resting and stays toggleable, got ${JSON.stringify(s6bActive)}`);
+  assert(!s6bActive.rest && s6bActive.restProgress && s6bActive.canToggle && s6bActive.collapsed && s6bActive.progCount === 2 && s6bActive.moreCount === 0 && s6bActive.statusRows === 0,
+    `coordinator with 2 progress steps starts closed while resting and keeps all 2 rows without expand row, got ${JSON.stringify(s6bActive)}`);
 
   // All steps complete + final visible reply -> folds back cleanly to bare resting avatar.
   await page.evaluate(({ nowSec }) => {
@@ -3964,8 +4415,8 @@ async function runAvatarStatusTest(browser, baseUrl, outDir) {
       rowsH: card?.style.getPropertyValue("--rows-h") || "",
     };
   });
-  assert(s6bDone.rest && !s6bDone.restProgress && s6bDone.noCard && s6bDone.progCount === 0 && s6bDone.rowsH === "0px",
-    `completed progress after visible reply collapses to bare resting avatar, got ${JSON.stringify(s6bDone)}`);
+  assert(!s6bDone.rest && s6bDone.restProgress && s6bDone.noCard && s6bDone.progCount === 2,
+    `completed progress stays available in the collapsed resting card, got ${JSON.stringify(s6bDone)}`);
 
   // 6c. Counterexample (no-reply#14): after a newer user message, if the agent only runs non-progress
   //     tools and enters waiting (Waiting on / wakes at), old active progress must NOT show; the UI
@@ -3977,7 +4428,7 @@ async function runAvatarStatusTest(browser, baseUrl, outDir) {
   await page.evaluate(({ look, members, nowSec, wakeSec, staleProg }) => {
     window.SwarmChat.receive({
       type: "setSession", sessionId: "as-stale-after-user", state: "waiting", working: false, hasOlder: false,
-      look: { ...look, pose: "watching" }, members, progress: staleProg, nextWake: wakeSec,
+      look: { ...look, pose: "working" }, members, progress: staleProg, nextWake: wakeSec,
       backgroundTasks: [{ id: "bg1", kind: "task", title: "iosdev ship swarm on dev-mac", stepId: "t2" }],
       items: [
         { id: "u1", ord: 1, kind: "user", ts: nowSec - 360, text: "先做任务 A" },
@@ -3991,7 +4442,7 @@ async function runAvatarStatusTest(browser, baseUrl, outDir) {
   }, { look, members, nowSec, wakeSec, staleProg });
   await flushRender();
   const s6c = await page.evaluate(() => {
-    const line = document.querySelector(".live-status-btn .live-status-line");
+    const line = document.querySelector(".live-status .live-status-line");
     const statusText = line ? [...line.childNodes].filter((n) => !(n.nodeType === 1 && n.classList.contains("live-icon"))).map((n) => n.textContent).join("").replace(/\s+/g, " ").trim() : "";
     return {
       rest: document.querySelector(".live-area")?.classList.contains("rest"),
@@ -4001,15 +4452,15 @@ async function runAvatarStatusTest(browser, baseUrl, outDir) {
       statusText,
     };
   });
-  assert(s6c.rest && !s6c.restProgress && s6c.progCount === 0 && !s6c.statusHidden && s6c.statusText === "等 iosdev ship swarm on dev-mac完成",
-    `stale progress hidden after newer user message without progress update, got ${JSON.stringify(s6c)}`);
+  assert(!s6c.rest && s6c.restProgress && s6c.progCount === 1 && !s6c.statusHidden && s6c.statusText === "等 iosdev ship swarm on dev-mac跑完",
+    `progress available after newer user message without progress update, got ${JSON.stringify(s6c)}`);
 
   // 6d. Pure board-only worker (no user message, !hasOlder): anchored at latest non-System inbox post;
   //     System notice does not hide active progress, while a newer board post without progress update does.
   await page.evaluate(({ look, members, nowSec, wakeSec }) => {
     window.SwarmChat.receive({
       type: "setSession", sessionId: "as-board-only", state: "waiting", working: false, hasOlder: false,
-      look: { ...look, pose: "parked" }, members, nextWake: wakeSec,
+      look: { ...look, pose: "idle" }, members, nextWake: wakeSec,
       progress: { updated: nowSec - 150, groups: [{ title: "Board task", steps: [{ id: "b1", title: "Run checks", status: "working" }] }] },
       items: [
         { id: "i1", ord: 1, kind: "inbox", sender: "turn-source", seq: 1, ts: nowSec - 180, text: "请处理任务 1" },
@@ -4045,8 +4496,8 @@ async function runAvatarStatusTest(browser, baseUrl, outDir) {
     progCount: document.querySelectorAll(".live-pane .progress-row:not(.leaving)").length,
     statusHidden: document.querySelector(".live-status")?.hidden,
   }));
-  assert(s6dHide.rest && !s6dHide.restProgress && s6dHide.progCount === 0 && !s6dHide.statusHidden,
-    `board-only worker hides old progress after newer board post without progress update, got ${JSON.stringify(s6dHide)}`);
+  assert(!s6dHide.rest && s6dHide.restProgress && s6dHide.progCount === 1 && s6dHide.statusHidden,
+    `board-only worker retains the progress card after a newer board post, but only a turn's own progress drives the avatar line, got ${JSON.stringify(s6dHide)}`);
 
   // 7. Unified avatar-side typography, no lightbulb on thoughts, single-line borderless phases/thinking,
   //    border appears only when >1 line (multi-line tools), plus light/dark visual verification shots.
@@ -4062,126 +4513,55 @@ async function runAvatarStatusTest(browser, baseUrl, outDir) {
     await page.waitForTimeout(80);
   };
 
-  // 7a. Resting (等 HH:MM 再回来继续 / with nextWakeTitle) — working-row font size in quiet secondary tone (--ink2, regular 400), no icon, no card below.
-  await page.evaluate(({ look, members, nowSec, wakeSec }) => {
+  // 7a. A running background task beside the resting avatar: working-row font size, @chip, shimmer, no icon, no card.
+  await page.evaluate(({ look, members, nowSec }) => {
     window.SwarmChat.receive({
       type: "setSession", sessionId: "as-unify-rest", state: "waiting", working: false, hasOlder: false,
-      look: { ...look, pose: "parked" }, members, nextWake: wakeSec,
+      look: { ...look, pose: "working" }, members,
+      backgroundTasks: [{ id: "s9", kind: "task", title: "@turn-source 的构建", since: nowSec - 30 }],
       items: [
         { id: "u1", ord: 1, kind: "user", ts: nowSec - 120, text: "帮我盯着构建" },
         { id: "a1", ord: 2, kind: "agent", ts: nowSec - 110, text: "好的，构建完成后通知你。" },
       ],
     });
-  }, { look, members, nowSec, wakeSec });
+  }, { look, members, nowSec });
   await flushRender();
   const s7Rest = await page.evaluate(() => {
+    const status = document.querySelector(".live-status");
     const el = document.querySelector(".live-status-plain");
+    const line = document.querySelector(".live-status-line");
     const cs = el ? getComputedStyle(el) : null;
     const noCard = document.querySelector(".live-area")?.classList.contains("no-card");
+    // The calm (non-waiting) ink of the same line, the reference for the working rows' detail text.
+    const activeWait = Boolean(status?.classList.contains("active-wait"));
+    status?.classList.remove("active-wait");
+    const color = el ? getComputedStyle(el).color : "";
+    if (activeWait) status.classList.add("active-wait");
     return {
-      text: el?.textContent.trim() || "",
+      text: el?.innerText.replace(/\s+/g, " ").trim() || "",
+      hasChip: Boolean(el?.querySelector(".member-ref")),
+      activeWait,
+      color,
+      animName: line ? getComputedStyle(line).animationName : "",
       fontSize: cs?.fontSize || "",
       fontWeight: cs?.fontWeight || "",
-      color: cs?.color || "",
       hasIcon: Boolean(el?.querySelector(".live-icon")),
       noCard: Boolean(noCard),
+      overflow: document.documentElement.scrollWidth > window.innerWidth + 1,
     };
   });
-  assert(/^等 (\d{1,2}\/\d{1,2} )?\d\d:\d\d 再回来继续$/.test(s7Rest.text) && s7Rest.fontSize === "15px" && Number(s7Rest.fontWeight) === 400 && !s7Rest.hasIcon && s7Rest.noCard,
-    `resting wake line uses working font size in regular --ink2 with no icon and no card, got ${JSON.stringify(s7Rest)}`);
+  assert(s7Rest.hasChip && s7Rest.activeWait && s7Rest.animName === "live-row-shimmer" && s7Rest.fontSize === "15px" &&
+    Number(s7Rest.fontWeight) === 400 && !s7Rest.hasIcon && s7Rest.noCard && !s7Rest.overflow,
+    `background task line uses working font size with @chip and shimmer, no icon and no card, got ${JSON.stringify(s7Rest)}`);
   await shotPair("unify-rest");
 
-  // 7a2. Resting wake with nextWakeTitle from scheduled board post.
-  await page.evaluate(({ wakeSec }) => {
-    window.SwarmChat.receive({ type: "patch", sessionId: "as-unify-rest", nextWake: wakeSec, nextWakeTitle: "检查 TestFlight 构建" });
-  }, { wakeSec });
-  await flushRender();
-  const s7RestTitled = await page.evaluate(() => document.querySelector(".live-status-plain")?.textContent.trim() || "");
-  assert(/^等 (\d{1,2}\/\d{1,2} )?\d\d:\d\d 检查 TestFlight 构建$/.test(s7RestTitled), `nextWakeTitle renders beside resting avatar, got ${JSON.stringify(s7RestTitled)}`);
-
-  // 7a2b. Long nextWakeTitle fills the real available row width and relies on CSS ellipsis (never JS clipCjk early chopping; app-bugs#247).
-  const longWakeTitle = "出发日周一上午复查 Seed HR 面试安排和行程确认";
-  await page.evaluate(({ wakeSec, longWakeTitle }) => {
-    window.SwarmChat.receive({ type: "patch", sessionId: "as-unify-rest", nextWake: wakeSec, nextWakeTitle: longWakeTitle });
-  }, { wakeSec, longWakeTitle });
-  await flushRender();
-  const s7LongWake = await page.evaluate(() => {
-    const status = document.querySelector(".live-status");
-    const line = document.querySelector(".live-status-plain .live-status-line");
-    const cs = line ? getComputedStyle(line) : null;
-    return {
-      text: line?.textContent.trim() || "",
-      statusW: Math.round(status?.getBoundingClientRect().width || 0),
-      lineW: Math.round(line?.getBoundingClientRect().width || 0),
-      scrollW: Math.round(line?.scrollWidth || 0),
-      clientW: Math.round(line?.clientWidth || 0),
-      whiteSpace: cs?.whiteSpace || "",
-      textOverflow: cs?.textOverflow || "",
-      overflowX: document.documentElement.scrollWidth > window.innerWidth + 1,
-    };
+  // 7a3. With the task finished and nothing else to report, the avatar rests bare.
+  await page.evaluate(() => {
+    window.SwarmChat.receive({ type: "patch", sessionId: "as-unify-rest", backgroundTasks: [] });
   });
-  assert(
-    s7LongWake.text.includes(longWakeTitle) && !s7LongWake.text.includes("…") &&
-    s7LongWake.lineW >= s7LongWake.statusW - 16 && s7LongWake.scrollW > s7LongWake.clientW &&
-    s7LongWake.whiteSpace === "nowrap" && s7LongWake.textOverflow === "ellipsis" && !s7LongWake.overflowX,
-    `long nextWakeTitle uses full row width with CSS ellipsis instead of JS early truncation: ${JSON.stringify(s7LongWake)}`
-  );
-
-  // 7a2c. Silent + long nextWakeTitle: `.live-status-tail` keeps full text and clips via CSS ellipsis with zero page overflow.
-  await page.evaluate(({ look, members, nowSec, wakeSec, longWakeTitle }) => {
-    window.SwarmChat.receive({
-      type: "setSession", sessionId: "as-silent-long-wake", state: "waiting", working: false, hasOlder: false,
-      look: { ...look, pose: "parked" }, members, nextWake: wakeSec, nextWakeTitle: longWakeTitle,
-      items: [
-        { id: "u1", ord: 1, kind: "user", ts: nowSec - 240, text: "帮我盯着" },
-        { id: "a1", ord: 2, kind: "agent", ts: nowSec - 200, text: "好" },
-        { id: "w1", ord: 3, kind: "wake", ts: nowSec - 60, source: "timer" },
-        { id: "t1", ord: 4, kind: "tool", ts: nowSec - 55, tool: { name: "run_command", act: ["Run", "Ran"], detail: "check", status: "done" } },
-        { id: "a2", ord: 5, kind: "agent", ts: nowSec - 50, text: "NO_REPLY" },
-      ],
-    });
-  }, { look, members, nowSec, wakeSec, longWakeTitle });
   await flushRender();
-  const s7SilentLongWake = await page.evaluate(() => {
-    const tail = document.querySelector(".live-status-tail");
-    const cs = tail ? getComputedStyle(tail) : null;
-    return {
-      text: tail?.textContent || "",
-      whiteSpace: cs?.whiteSpace || "",
-      textOverflow: cs?.textOverflow || "",
-      overflowX: document.documentElement.scrollWidth > window.innerWidth + 1,
-    };
-  });
-  assert(
-    s7SilentLongWake.text.includes(longWakeTitle) && !s7SilentLongWake.text.includes("…") &&
-    s7SilentLongWake.textOverflow === "ellipsis" && !s7SilentLongWake.overflowX,
-    `silent + long nextWakeTitle clips cleanly at .live-status-tail via CSS ellipsis: ${JSON.stringify(s7SilentLongWake)}`
-  );
-
-  // Restore `as-unify-rest` before 7a3.
-  await page.evaluate(({ look, members, nowSec, wakeSec }) => {
-    window.SwarmChat.receive({
-      type: "setSession", sessionId: "as-unify-rest", state: "waiting", working: false, hasOlder: false,
-      look: { ...look, pose: "parked" }, members, nextWake: wakeSec,
-      items: [
-        { id: "u1", ord: 1, kind: "user", ts: nowSec - 120, text: "帮我盯着构建" },
-        { id: "a1", ord: 2, kind: "agent", ts: nowSec - 110, text: "好的，构建完成后通知你。" },
-      ],
-    });
-  }, { look, members, nowSec, wakeSec });
-  await flushRender();
-
-  // 7a3. Explicit cross-day nextWake always carries M/D date prefix without horizontal overflow (release#262).
-  await page.evaluate(({ nextDayWake }) => {
-    window.SwarmChat.receive({ type: "patch", sessionId: "as-unify-rest", nextWake: nextDayWake, nextWakeTitle: "" });
-  }, { nextDayWake: nowSec + 26 * 3600 });
-  await flushRender();
-  const s7CrossDay = await page.evaluate(() => ({
-    text: document.querySelector(".live-status-plain")?.textContent.trim() || "",
-    overflow: document.documentElement.scrollWidth > window.innerWidth + 1,
-  }));
-  assert(/^等 \d{1,2}\/\d{1,2} \d\d:\d\d 再回来继续$/.test(s7CrossDay.text) && !s7CrossDay.overflow,
-    `cross-day wake includes M/D prefix without overflow, got ${JSON.stringify(s7CrossDay)}`);
+  assert((await page.evaluate(() => document.querySelector(".live-status")?.hidden)) === true,
+    "no background task and no progress hides to a quiet bare avatar");
 
   // 7b. Single-line phase replacement: 收到你的消息 -> 准备开始处理 -> 正在组织思路 (all on 1 borderless head row, no card).
   await page.evaluate(({ look, members, nowSec }) => {
@@ -4202,7 +4582,7 @@ async function runAvatarStatusTest(browser, baseUrl, outDir) {
     noCard: Boolean(document.querySelector(".live-area")?.classList.contains("no-card")),
   }));
   assert(s7Send.rows === 1 && /收到你的消息/.test(s7Send.head) && s7Send.noCard,
-    `Send is single borderless head row with no card, got ${JSON.stringify(s7Send)}`);
+    `Send is single borderless head row with no reserved card, got ${JSON.stringify(s7Send)}`);
 
   await page.evaluate(({ nowSec }) => {
     window.SwarmChat.receive({
@@ -4221,7 +4601,7 @@ async function runAvatarStatusTest(browser, baseUrl, outDir) {
     `正在组织思路 replaces prior phases in place on 1 borderless head row, got ${JSON.stringify(s7Wait)}`);
   await shotPair("unify-phase");
 
-  // 7c. Thinking replaces 正在组织思路 in place on 1 borderless head row with NO lightbulb icon and NO card.
+  // 7c. Thinking replaces 正在组织思路 in place on 1 borderless head row with NO lightbulb icon above Steps.
   await page.evaluate(({ nowSec }) => {
     window.SwarmChat.receive({
       type: "setSession", sessionId: "as-unify-think", state: "working", working: true, hasOlder: false,
@@ -4243,7 +4623,7 @@ async function runAvatarStatusTest(browser, baseUrl, outDir) {
     };
   });
   assert(s7Think.rows === 1 && s7Think.text === "Organizing the explanation" && !s7Think.hasIcon && s7Think.noCard,
-    `thinking is 1 borderless head row with no lightbulb and no card, got ${JSON.stringify(s7Think)}`);
+    `thinking is 1 borderless head row with no lightbulb above Steps, got ${JSON.stringify(s7Think)}`);
   await shotPair("unify-think");
 
   // 7d. Single working tool call opens the hairline card below with running spinner and NO shimmer on step row.
@@ -4258,6 +4638,7 @@ async function runAvatarStatusTest(browser, baseUrl, outDir) {
     });
   }, { nowSec });
   await flushRender();
+  await sendCommand(page, "toggleProgress");
   const s7Work1 = await page.evaluate(() => {
     const row = document.querySelector(".live-area .live-row:not(.leaving)");
     const head = document.querySelector(".live-area .live-head-row:not(.leaving)");
@@ -4278,7 +4659,7 @@ async function runAvatarStatusTest(browser, baseUrl, outDir) {
     `single working tool opens card below with spinner (no shimmer), shimmering head row, and matching detail typography, got ${JSON.stringify(s7Work1)} vs ${JSON.stringify(s7Rest)}`);
   await shotPair("unify-work-single");
 
-  // 7e. Multi-line tool list (>1 row -> hairline card below avatar).
+  // 7e. Multi-line tool list (>1 row -> floating steps card).
   await page.evaluate(({ nowSec }) => {
     window.SwarmChat.receive({
       type: "setSession", sessionId: "as-unify-workn", state: "working", working: true, hasOlder: false,
@@ -4292,17 +4673,20 @@ async function runAvatarStatusTest(browser, baseUrl, outDir) {
     });
   }, { nowSec });
   await flushRender();
+  await sendCommand(page, "toggleProgress");
+  await page.locator(".live-card").evaluate(card => Promise.all(card.getAnimations().map(a => a.finished)));
   const s7WorkN = await page.evaluate(() => {
     const card = document.querySelector(".live-area .live-card");
     const cs = card ? getComputedStyle(card) : null;
     return {
       rows: document.querySelectorAll(".live-area .live-row:not(.leaving)").length,
       noCard: Boolean(document.querySelector(".live-area")?.classList.contains("no-card")),
+      glass: card.classList.contains("glass") && cs.backdropFilter.includes("blur"),
       borderWidth: cs ? parseFloat(cs.borderTopWidth) : 0,
       rowH: Math.round(document.querySelector(".live-area .live-row:not(.leaving)")?.getBoundingClientRect().height || 0),
     };
   });
-  assert(s7WorkN.rows === 3 && !s7WorkN.noCard && s7WorkN.borderWidth > 0 && s7WorkN.rowH === 26,
+  assert(s7WorkN.rows === 3 && !s7WorkN.noCard && s7WorkN.glass && s7WorkN.borderWidth > 0 && s7WorkN.rowH === 26,
     `multi-line tools show hairline card border at 26px rows, got ${JSON.stringify(s7WorkN)}`);
   await shotPair("unify-work-multi");
 
@@ -4325,26 +4709,275 @@ async function runAvatarStatusTest(browser, baseUrl, outDir) {
   assert(JSON.stringify(s8) === JSON.stringify(["Build 395 正在上传 TestFlight，等它跑完。", "还在看日志。"]),
     `mid-turn & trailing NO_REPLY never shown, got ${JSON.stringify(s8)}`);
 
+  // 9. Defense in depth (app-bugs#332): a trailing NO_REPLY in the same turn after an earlier
+  //    visible reply (for example, if a hidden note failed to break the turn) must only hide the
+  //    NO_REPLY block itself and NEVER swallow the earlier visible reply or pollute copy markdown.
+  await page.evaluate(({ look, members, nowSec }) => {
+    window.SwarmChat.receive({
+      type: "setSession", sessionId: "as-trailing-noreply-preserve", state: "idle", working: false, hasOlder: false, look, members,
+      items: [
+        { id: "u1", ord: 1, kind: "user", ts: nowSec - 240, text: "现在状态如何" },
+        { id: "a1", ord: 2, kind: "agent", ts: nowSec - 230, text: "两路孤立 Opus 进程都在稳步推进。" },
+        { id: "n1", ord: 3, kind: "note", ts: nowSec - 60, text: "Run worker: Notification timeout reached" },
+        { id: "t1", ord: 4, kind: "tool", ts: nowSec - 55, text: "", tool: { name: "run_command", status: "done", icon: "terminal", act: ["Run", "Run"], detail: "check log" } },
+        { id: "a2", ord: 5, kind: "agent", ts: nowSec - 50, text: "NO_REPLY" },
+      ],
+    });
+  }, { look, members, nowSec });
+  await flushRender();
+  const s9 = await page.evaluate(() => ({
+    agents: [...document.querySelectorAll(".agent-body")].map((el) => el.textContent.trim()),
+    copyMd: document.querySelector(".turn-meta [data-copy-md]")?.getAttribute("data-copy-md") || null,
+  }));
+  assert(JSON.stringify(s9.agents) === JSON.stringify(["两路孤立 Opus 进程都在稳步推进。"]),
+    `trailing NO_REPLY must not swallow earlier visible reply (app-bugs#332), got ${JSON.stringify(s9)}`);
+  assert(!s9.copyMd || !s9.copyMd.includes("NO_REPLY"),
+    `copy markdown must not include trailing NO_REPLY, got ${JSON.stringify(s9)}`);
+
+  // Also verify while working is still true (brief window before working flips to false).
+  await page.evaluate(({ look, members, nowSec }) => {
+    window.SwarmChat.receive({
+      type: "setSession", sessionId: "as-trailing-noreply-preserve-live", state: "working", working: true, hasOlder: false, look, members,
+      items: [
+        { id: "u1", ord: 1, kind: "user", ts: nowSec - 240, text: "现在状态如何" },
+        { id: "a1", ord: 2, kind: "agent", ts: nowSec - 230, text: "两路孤立 Opus 进程都在稳步推进。" },
+        { id: "n1", ord: 3, kind: "note", ts: nowSec - 60, text: "Run worker: Notification timeout reached" },
+        { id: "a2", ord: 4, kind: "agent", ts: nowSec - 50, text: "NO_REPLY" },
+      ],
+    });
+  }, { look, members, nowSec });
+  await flushRender();
+  const s9Live = await page.evaluate(() => [...document.querySelectorAll(".agent-body")].map((el) => el.textContent.trim()));
+  assert(JSON.stringify(s9Live) === JSON.stringify(["两路孤立 Opus 进程都在稳步推进。"]),
+    `trailing NO_REPLY while working must not swallow earlier visible reply, got ${JSON.stringify(s9Live)}`);
+
+  // First internal assignment, no visible history. A timer is evidence of a wake, not its purpose.
+  const silentTask = {
+    sessionId: "silent-task", working: false, state: "idle", look, hasOlder: false,
+    nextWake: wakeSec, nextWakeTitle: "Internal routine poll", progress: silentProg,
+    items: [
+      { id: "i", ord: 1, kind: "inbox", sender: "turn-source", text: "Internal assignment", ts: nowSec - 100 },
+      { id: "c", ord: 2, kind: "commentary", text: "Checking records", ts: nowSec - 95 },
+      { id: "a", ord: 3, kind: "agent", text: "NO_REPLY", ts: nowSec - 80 },
+    ],
+  };
+  const taskStatus = async (fields) => {
+    await page.evaluate((msg) => window.SwarmChat.receive(msg), { type: "patch", sessionId: silentTask.sessionId, ...fields });
+    await flushRender();
+    return page.locator(".live-status:visible").allTextContents();
+  };
+  const scheduled = await taskStatus({ type: "setSession", ...silentTask });
+  assert(/^进度 3\/4，下次唤醒 (?:\d+\/\d+ )?\d\d:\d\d$/.test(scheduled.join()),
+    `empty silent task shows progress and factual wake time, got ${JSON.stringify(scheduled)}`);
+  assert(!/Internal|Checking records|NO_REPLY/.test(await page.locator("body").innerText()), "internal text stays hidden");
+  assert((await taskStatus({ nextWake: null })).join() === "进度 3/4", "cancelled wake leaves only progress");
+  const expiring = await taskStatus({ nextWake: Date.now() / 1000 + 1 });
+  assert(expiring.join().includes("下次唤醒"), "a newly scheduled wake appears without reopening");
+  await page.waitForFunction(() => document.querySelector(".live-status")?.innerText === "进度 3/4");
+  assert((await composerState(page))?.progress?.count === "3/4", "expired wake clears from the button label");
+  assert((await taskStatus({ hasOlder: true })).join() === "进度 3/4", "a chat with history shows its turn's progress too");
+  assert(!(await taskStatus({ hasOlder: false, progress: null, nextWake: wakeSec })).length, "wake alone stays quiet");
+  const finished = { ...silentProg, groups: silentProg.groups.map((g) => ({
+    ...g, steps: g.steps.map((step) => ({ ...step, status: "completed" })),
+  })) };
+  assert(!(await taskStatus({ progress: finished })).length, "finished progress stays quiet");
+  assert(!(await taskStatus({ progress: silentProg, upsert: [
+    { id: "a", ord: 3, kind: "agent", text: "Ready", ts: nowSec - 80 },
+  ] })).length, "a visible reply needs no fallback");
+
   await page.close();
   console.log("avatar status & silent turns: ok");
 }
 
+// Exercise the chat bridge and the actual hit target, including a steer immediately after commentary.
+async function runSummaryTurnTest(browser, baseUrl) {
+  const page = await webkitPage(browser, { viewport: { width: 390, height: 844 }, colorScheme: "light" });
+  await page.goto(`${baseUrl}/index.html?demo=none&platform=ios`, { waitUntil: "networkidle" });
+  await sendDock(page);
+  const send = async (msg) => {
+    await page.evaluate((m) => window.SwarmChat.receive({ sessionId: "summary-turn", type: "patch", ...m }), msg);
+    await page.waitForTimeout(380);
+    // renderHead removes the outgoing title on animation finish. Slow frames can leave
+    // both titles in the pane at 380 ms. Require cleanup before reading its full text.
+    await page.waitForSelector(".live-head-pane .live-head-row.leaving", { state: "detached", timeout: 2000 });
+  };
+  const state = () => page.evaluate(() => {
+    const area = document.querySelector(".live-area");
+    return {
+      height: area.offsetHeight,
+      // The native composer's top edge, and its progress button (`composerState`).
+      dockY: innerHeight - window.SwarmChat.getState().dock.covers,
+      button: String(Boolean(window.__composerState?.progress?.expanded)),
+      count: window.__composerState?.progress?.count,
+      recent: Boolean(area.querySelector(".recent-steps")),
+      expanded: String(!area.classList.contains("collapsed")),
+      head: area.querySelector(".live-head-pane").textContent.trim(),
+      rows: [...area.querySelectorAll(".live-row:not(.leaving)")].map((r) => r.textContent.trim()),
+      jumps: window.__swarmSent.filter((m) => ["openReasoning", "openStep"].includes(m.action)).length,
+    };
+  });
+  const user = (ord) => ({ id: "u" + ord, ord, kind: "user", text: "继续" });
+  const step = (ord, name = "read_file") => ({ id: "t" + ord, ord, kind: "tool",
+    tool: { name, status: "done", icon: "description", act: ["Read", "Read"], detail: "file" + ord } });
+  const reply = (ord) => ({ id: "a" + ord, ord, kind: "agent", text: "状态更新" });
+  await send({ type: "setSession", state: "working", working: true,
+    look: { shape: "cercle", face: "attentif", color: "#5E6AD2", state: "working" }, items: [user(1)] });
+  await page.evaluate(() => { window.__swarmSent = []; });
+  const positions = () => page.evaluate(() => [".user-text", ".live-head"].map((sel) =>
+    document.querySelector(sel).getBoundingClientRect().top));
+  // A preceding message can still be growing after 380 ms on a slow frame.
+  // Wait only before the baseline so a shift caused by the card itself still fails.
+  const waitForMessageGrowth = (lastId) => page.waitForFunction((id) => {
+    const blocks = document.querySelector(".transcript-blocks");
+    return blocks?.querySelector(`[data-block-id="${id}"]`) && [...blocks.children].every((block) =>
+      !block.getAnimations().some((a) => a.playState !== "finished" &&
+        a.effect.getKeyframes().some((frame) => "height" in frame)));
+  }, lastId, { timeout: 2000 });
+  const empty = await state();
+  const beforeOpen = await positions();
+  await sendCommand(page, "toggleProgress");
+  const opened = await state();
+  assert(JSON.stringify(beforeOpen) === JSON.stringify(await positions()), "Opening must not move messages or status");
+  await send({ upsert: [step(2)], liveSummary: { turnId: "u1", entries: [{ seq: 1, text: "检查文件" }] } });
+  const first = await state();
+  await send({ upsert: [reply(3)] });
+  const commentary = await state();
+  await send({ upsert: [user(4), user(5)], liveSummary: null });
+  const steered = await state();
+  await waitForMessageGrowth("u5");
+  const beforeProgress = await positions();
+  await send({ upsert: [step(6, "progress_step")],
+    progress: { groups: [{ steps: [{ id: "p", title: "核验输出", status: "completed" }] }] } });
+  const progress = await state();
+  assert(JSON.stringify(beforeProgress) === JSON.stringify(await positions()), "Switching Steps to Progress preserves all positions");
+  const card = await page.locator(".live-card").boundingBox();
+  assert(card && card.height > 26 && Math.abs(card.y + card.height + 8 - progress.dockY) < 1, "Progress floats directly above the composer");
+  await send({ upsert: [reply(7), step(8), user(9), user(10)] });
+  const again = await state();
+  await send({ working: false, state: "idle", upsert: [reply(11)] });
+  const idle = await state();
+  await waitForMessageGrowth("a11");
+  const beforeClose = await positions();
+  await sendCommand(page, "toggleProgress");
+  assert(JSON.stringify(beforeClose) === JSON.stringify(await positions()), "Closing does not move the chat");
+  const hidden = await state();
+  await sendCommand(page, "toggleProgress");
+  const reopened = await state();
+  await send({ working: true, state: "working", upsert: [user(12), step(13)] });
+  const next = await state();
+  await send({ upsert: [{ ...step(14), tool: { name: "exec", status: "done", act: ["Set progress", "Set progress"] } }],
+    progress: { groups: [{ steps: [{ id: "p2", title: "检查日志", status: "working" }] }] } });
+  await sendCommand(page, "toggleProgress");
+  await send({ upsert: [{ ...user(15), local: "sending", live: true, ts: Date.now() / 1000 }] });
+  const local = await state();
+  await send({ remove: ["u15"], upsert: [user(16), step(17)] });
+  const saved = await state();
+  await send({ working: false, state: "idle" });
+  await send({ working: true, state: "working", upsert: [user(18), step(19)] });
+  const restart = await state();
+  const samples = { empty, opened, hidden, first, commentary, steered, progress, again, idle, reopened, next, local, saved, restart };
+  console.log("Summary turn", JSON.stringify(samples));
+  assert(Object.values(samples).every((s) => s.height === empty.height && s.height === 36 && !s.jumps),
+    "The single status row stays fixed and the summary never navigates");
+  assert(Object.values(samples).every((s) => s.button === s.expanded && s.dockY === empty.dockY),
+    "Toolbar and card agree and the composer never moves");
+  assert(progress.count === "1/1" && again.count === "1/1" && next.count === "1/1", "Count follows the session");
+  assert(empty.expanded === "false" && opened.expanded === "true" && hidden.expanded === "false" && first.expanded === "true", "Empty summary toggles");
+  assert([first, commentary, steered].every((s) => s.rows.length === 1 && s.rows[0].includes("file2") && s.head === "检查文件"),
+    "Commentary and repeated steer preserve the summary and steps");
+  assert([progress, again].every((s) => s.rows.length === 1 && s.rows[0].includes("核验输出")), "Progress wins for this turn");
+  assert(next.head === "Read file13" && restart.head === "Read file19",
+    `Without an engine notice the head shows the raw current step, got ${JSON.stringify([next.head, restart.head])}`);
+  assert(idle.expanded === "true" && reopened.expanded === "true" && reopened.rows.length === 1 && reopened.rows[0].includes("核验输出"),
+    "Reopening the finished turn retains its completed checklist");
+  assert(next.rows.length === 1 && next.rows[0].includes("核验输出") && !next.recent, "The checklist alone stays across turns");
+  assert([local, saved].every((s) => s.expanded === "false" && s.rows.length === 1 && s.rows[0].includes("检查日志")),
+    "A Codex progress call and manual collapse survive local-to-saved steer replacement");
+  assert(restart.expanded === "false" && restart.rows.length === 1 && restart.rows[0].includes("检查日志") && !restart.recent,
+    "Idle preserves the checklist without a steps link");
+
+  // Reopen with only the persisted transcript. No running DOM state can disambiguate these snapshots.
+  const cold = async (sessionId, items, hasProgress = true) => {
+    await send({ type: "setSession", sessionId, working: true, state: "working", items,
+      progress: hasProgress ? { groups: [{ steps: [{ id: "p", title: "核验输出", status: "working" }] }] } : null });
+    return state();
+  };
+  const start = { ...user(1), turnStart: true };
+  const steer = { ...user(9), turnStart: false };
+  const newTurn = { ...user(9), turnStart: true };
+  const history = [start, step(2, "progress"), step(3), reply(8)];
+  const kept = await cold("cold-progress", [...history, steer, step(10)]);
+  const reset = await cold("cold-next", [...history, newTurn, step(10)]);
+  const interrupted = await cold("cold-abort", [...history, step(8.5), newTurn, step(10)]);
+  const steps = await cold("cold-steps", [start, ...[2, 3, 4, 5, 6, 7].map((i) => step(i)), reply(8), steer], false);
+  assert(kept.rows.length === 1 && kept.rows[0].includes("核验输出"), "Cold steer retains progress through commentary");
+  assert([reset, interrupted].every((s) => s.rows.length === 1 && s.rows[0].includes("核验输出") && !s.recent),
+    "New and aborted turns retain only progress on reload");
+  assert(steps.rows.length === 5 && steps.rows.every((row, i) => row.includes("file" + (7 - i))),
+    "Cold steer retains the last five steps in order");
+  await cold("cold-page", [steer, step(10)]);
+  await send({ sessionId: "cold-page", upsert: history });
+  const paged = await state();
+  assert(paged.rows.length === 1 && paged.rows[0].includes("核验输出"),
+    "Loading the original opener before a steer restores the earlier progress call");
+  // A list with only cancelled items still opens Progress even though it has no tally.
+  // What the composer's progress button shows: the tally, 进度 for a list without one, nothing for steps alone.
+  const badge = () => composerState(page).then((s) => s?.progress);
+  const single = await badge();
+  const updateList = async steps => send({ sessionId: "cold-page", progress: { groups: [{ steps }] } });
+  await updateList(Array.from({ length: 12 }, (_, i) => ({ id: String(i), title: "Item " + i, status: "completed" })));
+  const double = await badge();
+  await sendCommand(page, "toggleProgress");
+  await updateList([{ id: "cancel", title: "Cancelled item", status: "cancelled" }]);
+  const cancelled = await badge();
+  const cancelledRows = (await state()).rows;
+  await updateList([]);
+  const cleared = await badge();
+  const restored = (await state()).rows;
+  assert([single, double, cancelled, cleared].every(Boolean) && single.count === "0/1" && !single.wide &&
+    double.count === "12/12" && double.wide &&
+    cancelled.count === "进度" && cancelledRows.some(r => r.includes("Cancelled item")) &&
+    cleared.count === "" && restored.some(r => r.includes("file10")),
+    `one fixed Progress slot through updates and clear: ${JSON.stringify({single, double, cancelled, cleared, cancelledRows, restored})}`);
+  await page.close();
+}
+
+async function checkReadOnlyStatus(page, selector, expanded = false) {
+  const target = page.locator(selector);
+  const sent = await page.evaluate(() => window.__swarmSent.length);
+  await target.click({ timeout: 2500 });
+  const result = await page.evaluate((index) => {
+    const right = document.querySelector(".live-head-right");
+    const actions = window.__swarmSent.slice(index).filter(m => /^(open|agentMenu)/.test(m.action));
+    return {
+      actions, expanded: String(Boolean(window.__composerState?.progress?.expanded)),
+      collapsed: right.closest(".live-area").classList.contains("collapsed"),
+      interactive: [right, ...right.querySelectorAll("*")].some(el =>
+        el.matches("button, a, [role=button], [role=link], [tabindex], [data-open-member], [aria-expanded], [data-pressing], [data-press-fade]") ||
+        getComputedStyle(el).cursor === "pointer"),
+    };
+  }, sent);
+  assert(!result.actions.length && !result.interactive && result.expanded === String(expanded) && result.collapsed === !expanded,
+    `Read-only ${selector} must leave the card ${expanded ? "open" : "closed"}: ${JSON.stringify(result)}`);
+}
+
 // Incremental Chinese live summary beside the working avatar (the user, 2026-12-06):
-// - Thought-only turns keep raw thought lines beside the avatar with no card below (even if stale liveSummary exists).
+// - Thought-only turns keep raw thought lines beside the avatar above the Steps card.
 // - Once the first tool call arrives, liveSummary kicks in on .live-head-row with shimmer, plays unseen entries
 //   smoothly without extra progress bars/dots, and persists played seq in localStorage per session.
-// - Below-avatar Steps card caps at 5 rows (26px), shows lightbulb on thinking rows, spinner on running tools, and NO shimmer.
+// - Floating Steps card caps at 5 rows (26px), shows lightbulb on thinking rows, spinner on running tools, and NO shimmer.
 async function runLiveSummaryTest(browser, baseUrl, outDir) {
   const page = await webkitPage(browser, { viewport: { width: 390, height: 844 }, colorScheme: "light", deviceScaleFactor: 2 });
   const errors = [];
   page.on("pageerror", (e) => errors.push(`pageerror: ${e.message}`));
   await page.goto(`${baseUrl}/index.html?demo=none&platform=ios`, { waitUntil: "networkidle" });
+  await sendDock(page);
   const flush = () => page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
   const look = { shape: "cercle", face: "attentif", color: "#5E6AD2", state: "working", pose: "working" };
   const nowSec = Math.floor(Date.now() / 1000);
 
   // 1. Thought-only turn: shows raw thought before liveSummary arrives, then replaces with liveSummary
-  //    even with zero tool calls while keeping `.no-card` below (the user 2026-12-07).
+  //    even with zero tool calls with the thought retained in the card.
   await page.evaluate(({ look, nowSec }) => {
     localStorage.removeItem("agentix.liveSummary.played");
     window.__swarmSent = [];
@@ -4361,12 +4994,9 @@ async function runLiveSummaryTest(browser, baseUrl, outDir) {
     head: document.querySelector(".live-area .live-head-row:not(.leaving)")?.textContent.trim() || "",
     shimmer: Boolean(document.querySelector(".live-area .live-head-row.running")),
     noCard: Boolean(document.querySelector(".live-area")?.classList.contains("no-card")),
-    visEvents: (window.__swarmSent || []).filter((m) => m.action === "liveAvatarVisibility"),
   }));
   assert(s1Before.head === "Comparing lock types" && s1Before.shimmer && s1Before.noCard,
-    `thought-only turn before liveSummary shows raw thought beside avatar with shimmer and no card: ${JSON.stringify(s1Before)}`);
-  assert(s1Before.visEvents.some((m) => m.sessionId === "ls-turn-1" && m.visible === true),
-    `avatar visible in viewport reports liveAvatarVisibility=true: ${JSON.stringify(s1Before.visEvents)}`);
+    `thought-only turn before liveSummary shows raw thought beside avatar with shimmer above Steps: ${JSON.stringify(s1Before)}`);
 
   // Once liveSummary arrives for the pure-thinking turn, it replaces the raw thought line in place!
   await page.evaluate(({ nowSec }) => {
@@ -4382,7 +5012,14 @@ async function runLiveSummaryTest(browser, baseUrl, outDir) {
     noCard: Boolean(document.querySelector(".live-area")?.classList.contains("no-card")),
   }));
   assert(s1After.head === "对比互斥锁和可重入锁的差别" && s1After.shimmer && s1After.noCard,
-    `liveSummary replaces thought line even on pure-thinking turns without opening Steps card: ${JSON.stringify(s1After)}`);
+    `liveSummary replaces thought line even on pure-thinking turns without opening Steps: ${JSON.stringify(s1After)}`);
+
+  await checkReadOnlyStatus(page, ".live-head-row:not(.leaving) .live-head-text");
+
+  await sendCommand(page, "toggleProgress");
+  await page.waitForSelector(".live-card .live-row:not(.leaving)", { timeout: 2000 });
+  await checkReadOnlyStatus(page, ".live-head-row:not(.leaving) .live-head-text", true);
+  await sendCommand(page, "toggleProgress");
 
   // 2. First tool call kicks in liveSummary playback + 5-row Steps card below (lightbulb + spinner + no shimmer).
   await page.evaluate(({ look, nowSec }) => {
@@ -4407,6 +5044,10 @@ async function runLiveSummaryTest(browser, baseUrl, outDir) {
     });
   }, { look, nowSec });
   await flush();
+  await sendCommand(page, "toggleProgress");
+  await page.waitForTimeout(240);
+  // The card starts at scale(.98), where a 26 px row measures 25.48 px.
+  await page.locator(".live-card").evaluate(card => Promise.all(card.getAnimations().map(a => a.finished)));
   const s2First = await page.evaluate(() => {
     const rows = [...document.querySelectorAll(".live-area .live-card .live-row:not(.leaving)")];
     const head = document.querySelector(".live-area .live-head-row:not(.leaving)");
@@ -4498,9 +5139,9 @@ async function runLiveSummaryTest(browser, baseUrl, outDir) {
   assert(singleLineGuard.headH === 36 && singleLineGuard.h <= 28 && !singleLineGuard.overflowX,
     `overlong summary stays strictly single-line (never wraps to 2 lines): ${JSON.stringify(singleLineGuard)}`);
 
-  // 2b. Tapping `.live-avatar` collapses & expands the Steps card smoothly without opening Reasoning!
+  // 2b. Only the composer collapses & expands the Steps card smoothly without opening Reasoning!
   await page.evaluate(() => { window.__swarmSent = []; });
-  await page.click(".live-area .live-avatar");
+  await sendCommand(page, "toggleProgress");
   await page.waitForFunction(() => Math.round(document.querySelector(".live-area .live-card")?.getBoundingClientRect().height || 0) === 0, null, { timeout: 2000 });
   const afterCollapse = await page.evaluate(() => ({
     collapsed: document.querySelector(".live-area")?.classList.contains("collapsed"),
@@ -4509,8 +5150,9 @@ async function runLiveSummaryTest(browser, baseUrl, outDir) {
     reasoningClicks: (window.__swarmSent || []).filter((m) => m.action === "openReasoning").length,
   }));
   assert(afterCollapse.collapsed && afterCollapse.noCard && afterCollapse.cardH === 0 && afterCollapse.reasoningClicks === 0,
-    `tapping avatar collapses Steps card cleanly without opening Reasoning: ${JSON.stringify(afterCollapse)}`);
-  await page.click(".live-area .live-avatar");
+    `the composer collapses Steps card cleanly without opening Reasoning: ${JSON.stringify(afterCollapse)}`);
+  await checkReadOnlyStatus(page, ".live-area .live-head-right");
+  await sendCommand(page, "toggleProgress");
   await page.waitForFunction(() => Math.round(document.querySelector(".live-area .live-card")?.getBoundingClientRect().height || 0) > 100, null, { timeout: 2000 });
   const afterExpand = await page.evaluate(() => ({
     collapsed: document.querySelector(".live-area")?.classList.contains("collapsed"),
@@ -4518,50 +5160,14 @@ async function runLiveSummaryTest(browser, baseUrl, outDir) {
     cardH: Math.round(document.querySelector(".live-area .live-card")?.getBoundingClientRect().height || 0),
   }));
   assert(!afterExpand.collapsed && !afterExpand.noCard && afterExpand.cardH > 100,
-    `tapping avatar again smoothly expands Steps card: ${JSON.stringify(afterExpand)}`);
+    `the composer again smoothly expands Steps card: ${JSON.stringify(afterExpand)}`);
 
-  // 2b-menu. Right-click and touch long-press on `.live-avatar` open native AgentMenu without toggling Steps card or opening Reasoning.
+  await sendCommand(page, "toggleProgress");
+  // 2b-menu. A tap or right-click on `.live-avatar` opens the native AgentMenu, neither toggling the Steps card
+  //          nor opening the HTML context menu.
   await page.evaluate(() => { window.__swarmSent = []; });
-  await page.locator(".live-area .live-avatar").click({ button: "right" });
-  const afterRightClick = await page.evaluate(() => {
-    const sent = window.__swarmSent || [];
-    const menus = sent.filter((m) => m.action === "agentMenu");
-    return {
-      menus,
-      collapsed: document.querySelector(".live-area")?.classList.contains("collapsed"),
-      reasoningClicks: sent.filter((m) => m.action === "openReasoning").length,
-      htmlMenuOpen: !document.getElementById("msg-context-menu")?.hidden,
-    };
-  });
-  assert(
-    afterRightClick.menus.length === 1 &&
-      afterRightClick.menus[0].sessionId === "ls-turn-2" &&
-      afterRightClick.menus[0].rect?.w >= 28 &&
-      afterRightClick.menus[0].rect?.h >= 28 &&
-      !afterRightClick.collapsed &&
-      afterRightClick.reasoningClicks === 0 &&
-      !afterRightClick.htmlMenuOpen,
-    `right-clicking live avatar must dispatch native agentMenu without collapsing Steps card or opening HTML menu: ${JSON.stringify(afterRightClick)}`
-  );
-
-  // Touch long-press (> 420 ms) dispatches native agentMenu and swallows the following synthetic click so card stays expanded.
-  await page.evaluate(() => {
-    window.__swarmSent = [];
-    const av = document.querySelector(".live-area .live-avatar");
-    const r = av.getBoundingClientRect();
-    const pt = { identifier: 1, target: av, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 };
-    const ev = new Event("touchstart", { bubbles: true, cancelable: true });
-    Object.defineProperty(ev, "touches", { value: [pt] });
-    av.dispatchEvent(ev);
-  });
-  await page.waitForFunction(() => (window.__swarmSent || []).some((m) => m.action === "agentMenu"), null, { timeout: 1500 });
-  const afterLongPress = await page.evaluate(() => {
-    const av = document.querySelector(".live-area .live-avatar");
-    const endEv = new Event("touchend", { bubbles: true, cancelable: true });
-    Object.defineProperty(endEv, "touches", { value: [] });
-    av.dispatchEvent(endEv);
-    // Simulate WebKit synthetic click right after touchend — must be swallowed so card does not collapse.
-    av.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+  await page.locator(".live-area .live-avatar").click();
+  const afterShortTap = await page.evaluate(() => {
     const sent = window.__swarmSent || [];
     return {
       menus: sent.filter((m) => m.action === "agentMenu"),
@@ -4570,38 +5176,36 @@ async function runLiveSummaryTest(browser, baseUrl, outDir) {
     };
   });
   assert(
-    afterLongPress.menus.length === 1 &&
-      afterLongPress.menus[0].sessionId === "ls-turn-2" &&
-      !afterLongPress.collapsed &&
-      afterLongPress.reasoningClicks === 0,
-    `touch long-press on live avatar must dispatch native agentMenu and swallow post-hold click: ${JSON.stringify(afterLongPress)}`
+    afterShortTap.menus.length === 1 &&
+      afterShortTap.menus[0].sessionId === "ls-turn-2" &&
+      afterShortTap.menus[0].rect?.w >= 28 &&
+      afterShortTap.menus[0].rect?.h >= 28 &&
+      afterShortTap.collapsed &&
+      afterShortTap.reasoningClicks === 0,
+    `short tapping live avatar must dispatch native agentMenu without toggling Steps card: ${JSON.stringify(afterShortTap)}`
   );
 
-  // Touch drag (> 10 px) cancels pending long-press without dispatching agentMenu.
-  await page.evaluate(() => {
-    window.__swarmSent = [];
-    const av = document.querySelector(".live-area .live-avatar");
-    const r = av.getBoundingClientRect();
-    const startPt = { identifier: 2, target: av, clientX: r.left + 16, clientY: r.top + 16 };
-    const startEv = new Event("touchstart", { bubbles: true, cancelable: true });
-    Object.defineProperty(startEv, "touches", { value: [startPt] });
-    av.dispatchEvent(startEv);
-    const movePt = { identifier: 2, target: av, clientX: r.left + 32, clientY: r.top + 16 };
-    const moveEv = new Event("touchmove", { bubbles: true, cancelable: true });
-    Object.defineProperty(moveEv, "touches", { value: [movePt] });
-    av.dispatchEvent(moveEv);
+  await page.evaluate(() => { window.__swarmSent = []; });
+  await page.locator(".live-area .live-avatar").click({ button: "right" });
+  const afterRightClick = await page.evaluate(() => {
+    const sent = window.__swarmSent || [];
+    return {
+      menus: sent.filter((m) => m.action === "agentMenu"),
+      other: sent.filter((m) => m.action !== "agentMenu").map((m) => m.action),
+      collapsed: document.querySelector(".live-area")?.classList.contains("collapsed"),
+      htmlMenuOpen: !document.getElementById("msg-context-menu")?.hidden,
+    };
   });
-  await page.waitForTimeout(480);
-  const afterDragCancel = await page.evaluate(() => {
-    const av = document.querySelector(".live-area .live-avatar");
-    const endEv = new Event("touchend", { bubbles: true, cancelable: true });
-    Object.defineProperty(endEv, "touches", { value: [] });
-    av.dispatchEvent(endEv);
-    return (window.__swarmSent || []).filter((m) => m.action === "agentMenu").length;
-  });
-  assert(afterDragCancel === 0, `dragging past slop must cancel avatar long-press: got ${afterDragCancel}`);
+  assert(
+    afterRightClick.menus.length === 1 &&
+      afterRightClick.menus[0].sessionId === "ls-turn-2" &&
+      afterRightClick.other.length === 0 &&
+      afterRightClick.collapsed &&
+      !afterRightClick.htmlMenuOpen,
+    `right-clicking live avatar must open the native AgentMenu without collapsing Steps card or opening the HTML menu: ${JSON.stringify(afterRightClick)}`
+  );
 
-  // Resting avatar (no card, `.live-area.rest`): right-click still opens native AgentMenu, plain tap does NOT open Reasoning.
+  // Resting avatar (no card, `.live-area.rest`): tap and right-click both open AgentMenu.
   await page.evaluate(({ look, nowSec }) => {
     window.__swarmSent = [];
     window.SwarmChat.receive({
@@ -4629,36 +5233,11 @@ async function runLiveSummaryTest(browser, baseUrl, outDir) {
     };
   });
   assert(
-    restMenuCheck.menus.length === 1 &&
-      restMenuCheck.menus[0].sessionId === "ls-rest-menu" &&
+    restMenuCheck.menus.length === 2 &&
+      restMenuCheck.menus.every((m) => m.sessionId === "ls-rest-menu") &&
       restMenuCheck.reasoningClicks === 0,
-    `resting live avatar must allow right-click AgentMenu and ignore plain tap: ${JSON.stringify(restMenuCheck)}`
+    `resting live avatar must open AgentMenu on tap and on right-click: ${JSON.stringify(restMenuCheck)}`
   );
-
-  // 2c. Scrolling far above the avatar reports liveAvatarVisibility=false so backend stops summarizing offscreen.
-  await page.evaluate(({ look, nowSec }) => {
-    const items = [];
-    for (let i = 1; i <= 25; i++) {
-      items.push({ id: `su${i}`, ord: i * 2 - 1, kind: "user", ts: nowSec - 1000 + i * 20, text: `Long history message ${i} to create scrollable transcript.` });
-      items.push({ id: `sa${i}`, ord: i * 2, kind: "agent", ts: nowSec - 995 + i * 20, text: `Detailed response ${i} with enough content to push the live avatar offscreen when scrolled to top.` });
-    }
-    items.push({ id: "su26", ord: 60, kind: "user", ts: nowSec - 5, text: "now check" });
-    items.push({ id: "st26", ord: 61, kind: "tool", ts: nowSec - 2, tool: { name: "read_file", status: "running", icon: "description", act: ["Read", "Read"], detail: "app.js" } });
-    window.__swarmSent = [];
-    window.SwarmChat.receive({ type: "setSession", sessionId: "ls-scroll", state: "working", working: true, hasOlder: false, look, items });
-  }, { look, nowSec });
-  await page.waitForFunction(() => !document.getElementById("root")?.classList.contains("arriving"), null, { timeout: 2000 });
-  await page.evaluate(() => {
-    window.dispatchEvent(new WheelEvent("wheel", { deltaY: -80 }));
-    window.scrollTo(0, 0);
-  });
-  await page.waitForFunction(() => {
-    const evs = (window.__swarmSent || []).filter((m) => m.action === "liveAvatarVisibility" && m.sessionId === "ls-scroll");
-    return evs.length >= 1 && evs[evs.length - 1].visible === false;
-  }, null, { timeout: 2000 });
-  const visScroll = await page.evaluate(() => (window.__swarmSent || []).filter((m) => m.action === "liveAvatarVisibility" && m.sessionId === "ls-scroll").map((m) => m.visible));
-  assert(visScroll.length >= 1 && visScroll[visScroll.length - 1] === false,
-    `scrolling away from live avatar reports liveAvatarVisibility=false: ${JSON.stringify(visScroll)}`);
 
   // 3. Re-opening the same session skips already-played seq 1-2 and lands directly on seq 3.
   await page.evaluate(({ look, nowSec }) => {
@@ -4707,6 +5286,60 @@ async function runLiveSummaryTest(browser, baseUrl, outDir) {
   const multiHead = await page.evaluate(() => document.querySelector(".live-area .live-head-row:not(.leaving)")?.textContent.trim() || "");
   assert(multiHead === "已核验门禁并准备合并", `multi-post board wake renders Chinese summary instead of raw English thought: ${JSON.stringify(multiHead)}`);
 
+  // 4. app-bugs#275 regression: send a message, switch away while the turn finishes in the background,
+  //    return with `working: false` + stale previous-turn `liveSummary`, wait >3s (AFTER_TEXT_MS):
+  //    the resting avatar must stay `.rest` with ZERO `.live-head-row.running` shimmer and ZERO stale summary!
+  await page.evaluate(({ look, nowSec }) => {
+    window.SwarmChat.receive({
+      type: "setSession", sessionId: "ls-bug275", state: "idle", working: false, hasOlder: false,
+      look: { ...look, state: "idle", pose: "idle" },
+      liveSummary: { turnId: "u0", entries: [{ seq: 1, text: "对比两波种子指标，发现过半精英已失效", ts: nowSec - 120 }] },
+      items: [
+        { id: "u0", ord: 1, kind: "user", ts: nowSec - 130, text: "看下这两波结果" },
+        { id: "a0", ord: 2, kind: "agent", ts: nowSec - 110, text: "已整理完结论，要同步给子代理吗？" },
+      ],
+    });
+    // User sends "可以" (records sendPhasesBy entry while working is still false)
+    window.SwarmChat.receive({
+      type: "patch", sessionId: "ls-bug275",
+      upsert: [{ id: "local-275", ord: 3000000001, kind: "user", live: true, local: "sending", ts: nowSec - 5, text: "可以" }],
+    });
+  }, { look, nowSec });
+  await flush();
+  // User immediately switches to another chat while "可以" finishes in the background
+  await page.evaluate(({ look, nowSec }) => {
+    window.SwarmChat.receive({
+      type: "setSession", sessionId: "ls-other-275", state: "idle", working: false, hasOlder: false,
+      look: { ...look, state: "idle", pose: "idle" },
+      items: [{ id: "uo", ord: 1, kind: "user", ts: nowSec - 10, text: "hi" }, { id: "ao", ord: 2, kind: "agent", ts: nowSec - 5, text: "hi" }],
+    });
+  }, { look, nowSec });
+  await flush();
+  // User switches back to `ls-bug275` after the turn already finished (`working: false`, saved reply, stale `u0` liveSummary)
+  await page.evaluate(({ look, nowSec }) => {
+    window.SwarmChat.receive({
+      type: "setSession", sessionId: "ls-bug275", state: "idle", working: false, hasOlder: false,
+      look: { ...look, state: "idle", pose: "idle" },
+      liveSummary: { turnId: "u0", entries: [{ seq: 1, text: "对比两波种子指标，发现过半精英已失效", ts: nowSec - 120 }] },
+      items: [
+        { id: "u0", ord: 1, kind: "user", ts: nowSec - 130, text: "看下这两波结果" },
+        { id: "a0", ord: 2, kind: "agent", ts: nowSec - 110, text: "已整理完结论，要同步给子代理吗？" },
+        { id: "u1", ord: 3, kind: "user", ts: nowSec - 5, text: "可以" },
+        { id: "a1", ord: 4, kind: "agent", ts: nowSec - 1, text: "已同步给子代理执行。" },
+      ],
+    });
+  }, { look, nowSec });
+  await page.waitForTimeout(3400);
+  const afterReturn275 = await page.evaluate(() => ({
+    rest: Boolean(document.querySelector(".live-area.rest")),
+    runningHeads: document.querySelectorAll(".live-area .live-head-row.running").length,
+    headText: document.querySelector(".live-area .live-head-row:not(.leaving)")?.textContent.trim() || "",
+  }));
+  assert(
+    afterReturn275.rest && afterReturn275.runningHeads === 0 && !afterReturn275.headText.includes("对比两波种子指标"),
+    `app-bugs#275: returning to a background-finished session stays resting with no shimmer or stale summary: ${JSON.stringify(afterReturn275)}`
+  );
+
   await page.close();
   assert(errors.length === 0, `live summary test errors: ${errors.join(", ")}`);
   console.log("live summary test: PASSED");
@@ -4730,16 +5363,23 @@ async function runAgentIdTest(browser, baseUrl) {
   const page = await webkitPage(browser, { viewport: { width: 420, height: 900 } });
   const out = { name: "onpolicy-scale-1203", label: "On-policy 蒸馏扩量冲刺", session: "conv-onp", retired: "conv-onp-old",
     shape: "hexagone", face: "attentif", color: "#3b5bdb" };
+  // An unrelated agent whose display label happens to be "Codex" (app-bugs#381): `@Codex 异源审计`
+  // must never hijack this agent by label or draw a ghost chip.
+  const decoy = { name: "verav", label: "Codex", session: "conv-verav", shape: "capsule", face: "neutre", color: "#7950f2" };
   const mine = { name: "train-eval", label: "Swarm 停滞与异常看门狗", conversation: "conv-te", shape: "triangle", face: "neutre", color: "#e152b0" };
-  await page.addInitScript((out) => {
-    window.webkit = { messageHandlers: { swarm: { postMessage() {} } } };
+  await page.addInitScript(({ out, decoy }) => {
+    window.webkit = { messageHandlers: { swarm: { postMessage(m) { window.__swarmSent?.push(m); } } } };
     window.SwarmDemoComplete = (path) => {
       if (!path.startsWith("/v1/agent-labels")) return null;
       const row = { shape: out.shape, face: out.face, color: out.color, name: out.name, label: out.label, conversation: out.session };
+      const decoyRow = { shape: decoy.shape, face: decoy.face, color: decoy.color, name: decoy.name, label: decoy.label, conversation: decoy.session };
       // `Mentions.labels` keys an agent by its id, its conversation and every conversation it has left behind.
-      return { labels: { [out.name]: out.label }, looks: { [out.name]: row, [out.session]: row, [out.retired]: row } };
+      return {
+        labels: { [out.name]: out.label, [decoy.name]: decoy.label },
+        looks: { [out.name]: row, [out.session]: row, [out.retired]: row, [decoy.name]: decoyRow, [decoy.session]: decoyRow },
+      };
     };
-  }, out);
+  }, { out, decoy });
   await page.goto(`${baseUrl}/index.html?demo=none&platform=ios`, { waitUntil: "networkidle" });
   await page.waitForTimeout(200);
   const filler = "目前组内只保留在跑或常驻成员，如果这类常驻的你也想暂时收起来、";
@@ -4748,7 +5388,7 @@ async function runAgentIdTest(browser, baseUrl) {
       window.SwarmChat.receive({ type: "setSession", sessionId: "conv-lead", state: "working", hasOlder: false, members: [Object.assign({ state: "waiting", pose: "" }, member)],
         items: [
           { id: "a1", ord: 1, kind: "agent", ts: 1763700000,
-            text: `${filler}@train-eval 和 @onpolicy-scale-1203 在跑，\`@train-eval\` 也是，\`@types/node\` 与 \`@gone-agent\` 原样，@gone-agent 不认识。` },
+            text: `${filler}@train-eval 和 @onpolicy-scale-1203 在跑，\`@train-eval\` 也是，\`@types/node\` 与 \`@gone-agent\` 原样，@gone-agent 不认识，@Codex 也不应命中别名。` },
           // A mention written straight after Chinese, and the link an older message still carries from the days
           // the runner wrote the conversation of the moment into the text (app-bugs#114).
           { id: "a5", ord: 2, kind: "agent", ts: 1763700001,
@@ -4756,6 +5396,8 @@ async function runAgentIdTest(browser, baseUrl) {
           { id: "u2", ord: 3, kind: "user", text: "看看" },
           { id: "t3", ord: 4, kind: "tool", tool: { name: "read_conversation", status: "done", icon: "forum", act: ["Read conversation", "Read conversation"], detail: "`@onpolicy-scale-1203`" } },
           { id: "t4", ord: 5, kind: "tool", tool: { name: "post_message", status: "running", icon: "send", act: ["Post to @gone-agent", "Post to @gone-agent"], detail: "done" } },
+          { id: "t5", ord: 6, kind: "tool", tool: { name: "read_conversation", status: "failed", icon: "forum", act: ["Read conversation", "Read conversation"], detail: "@Codex 异源审计" } },
+          { id: "t6", ord: 7, kind: "tool", tool: { name: "read_conversation", status: "failed", icon: "forum", act: ["Read conversation", "Read conversation"], detail: "Codex 异源审计" } },
         ] });
     }, { member, filler, out });
     await page.waitForTimeout(500);
@@ -4791,11 +5433,16 @@ async function runAgentIdTest(browser, baseUrl) {
   assert(got.text.filter((c) => c.name === mine.label).length === 2, `a known @id alone in inline code is its chip: ${JSON.stringify(got.text)}`);
   assert(JSON.stringify(got.code) === JSON.stringify(["@types/node", "@gone-agent"]), `other inline code stays literal: ${JSON.stringify(got.code)}`);
   assert(!byName(got.text, "gone-agent"), `an unknown @word in a reply stays text: ${JSON.stringify(got.text)}`);
+  assert(!byName(got.text, decoy.label), `a display label after @ does not hijack an unrelated agent in a reply: ${JSON.stringify(got.text)}`);
   assert(got.text.every((c) => c.oneLine), `no chip breaks between its mark and name: ${JSON.stringify(got.text)}`);
-  assert(byName(got.tools, out.label) && byName(got.tools, out.label).key === want, `a board tool's target is its chip: ${JSON.stringify(got.tools)} ${JSON.stringify(got.toolText)}`);
-  const gone = byName(got.tools, "gone-agent");
-  assert(gone && gone.unknown && gone.key === "disc", `a deleted agent in a tool row is a gray mark and its id: ${JSON.stringify(got.tools)}`);
-  assert(got.toolText.every((t) => !/@(onpolicy|gone)|`/.test(t)), `no raw @id (or its backticks) in a tool row: ${JSON.stringify(got.toolText)}`);
+  assert(byName(got.tools, out.label) && byName(got.tools, out.label).key === want, `a board tool's known target is its chip: ${JSON.stringify(got.tools)} ${JSON.stringify(got.toolText)}`);
+  assert(!byName(got.tools, "gone-agent"), `an unknown @id in a board tool stays plain text (no ghost chip): ${JSON.stringify(got.tools)}`);
+  assert(!byName(got.tools, decoy.label), `a failed read_conversation with @Codex 异源审计 never renders a ghost/decoy chip: ${JSON.stringify(got.tools)}`);
+  assert(got.tools.length === 1, `only the one known board tool target renders a chip: ${JSON.stringify(got.tools)}`);
+  assert(got.toolText.every((t) => !/@onpolicy|`/.test(t)), `no raw known @id (or its backticks) in a tool row: ${JSON.stringify(got.toolText)}`);
+  assert(got.toolText.some((t) => t.includes("@gone-agent")), `unknown @gone-agent stays literal in tool row: ${JSON.stringify(got.toolText)}`);
+  assert(got.toolText.some((t) => t.includes("@Codex 异源审计")), `legacy @Codex 异源审计 stays literal in tool row: ${JSON.stringify(got.toolText)}`);
+  assert(got.toolText.some((t) => t.includes("Codex 异源审计") && !t.includes("@Codex 异源审计")), `cleaned Codex 异源审计 stays plain text in tool row: ${JSON.stringify(got.toolText)}`);
   // An @id written straight after Chinese is the agent too: the character before it is not a word before an id.
   const afterCJK = byName(got.older, mine.label);
   assert(afterCJK && afterCJK.key === `${mine.shape}/${mine.face}/${mine.color}` && afterCJK.open === mine.conversation,
@@ -4822,46 +5469,39 @@ async function runAgentIdTest(browser, baseUrl) {
     assert(!broken, `a chip broke across lines at width ${w}`);
   }
   await assertAgentSpans(page, "agent id", 5);
+  await page.evaluate(({ out, decoy }) => {
+    window.__swarmSent = [];
+    window.SwarmChat.receive({ type: "patch", sessionId: "conv-lead", progress: { groups: [{ steps: [
+      { id: "1", title: `Other team: @${out.name}`, status: "working" },
+      { id: "2", title: `Reserved: @${decoy.label}`, status: "pending" },
+    ] }] } });
+  }, { out, decoy });
+  await page.waitForTimeout(30);
+  await sendDock(page);
+  if (!(await composerState(page))?.progress?.expanded) await sendCommand(page, "toggleProgress");
+  const assigned = page.locator(".progress-row").first();
+  const unavailable = page.locator(".progress-row").last();
+  await assigned.locator(".member-ref").click({ timeout: 2500 });
+  await unavailable.click({ timeout: 2500 });
+  const targets = await page.evaluate(() => window.__swarmSent.filter(m => m.action === "openMember").map(m => m.sessionId));
+  assert(targets.length === 1 && targets[0] === out.session && await assigned.locator("svg.bloub").getAttribute("data-bk") === want,
+    "Only the real board id in a step title resolves to its worker: " + JSON.stringify(targets));
+  assert(await unavailable.locator(".glyph.pending").count() === 1 && await unavailable.locator(".member-ref").count() === 0,
+    "A display name in a step title stays plain text without a dead link");
   await page.context().close();
   console.log("agent id test: PASSED");
 }
 
-// Focus survives the page switching from Home to a chat: the app sends `focus` while Home is showing and
-// the chat's bootstrap right after (opening a chat from the sidebar or the command center).
-async function runFocusSwitchTest(browser, baseUrl) {
-  const page = await webkitPage(browser, { viewport: { width: 1100, height: 900 } });
-  await page.goto(`${baseUrl}/index.html?demo=home&platform=mac`, { waitUntil: "networkidle" });
-  await page.waitForTimeout(300);
-  const A = JSON.parse(fs.readFileSync(path.join(webRoot, "demo", "chat.json"), "utf8"));
-  const B = JSON.parse(fs.readFileSync(path.join(webRoot, "demo", "work.json"), "utf8"));
-  const active = () => page.evaluate(() => {
-    const a = document.activeElement;
-    return a ? `${a.tagName}.${a.className}` : "none";
-  });
-  const run = async (label, before, after) => {
-    await page.evaluate(before);
-    await page.waitForTimeout(400);
-    const got = await active();
-    console.log(`focus switch ${label}: ${got}`);
-    return got.includes("composer-input");
-  };
-  const results = [];
-  results.push(["home focus, then chat", await run("home focus, then chat",
-    () => window.SwarmChat.receive({ type: "command", name: "focus" }), null)]);
-  results.push(["chat bootstrap after focus", await run("chat bootstrap after focus",
-    (A) => window.SwarmChat.receive(A), null)]);
-  await page.evaluate((A) => { window.SwarmChat.receive({ type: "command", name: "focus" }); window.SwarmChat.receive(A); }, B);
-  await page.waitForTimeout(400);
-  const sw = await active();
-  console.log(`focus switch chat to chat: ${sw}`);
-  results.push(["chat to chat", sw.includes("composer-input")]);
-  const bad = results.filter(([, ok]) => !ok).map(([l]) => l);
-  assert(bad.length === 0, `focus lost on: ${bad.join(", ")}`);
-  console.log("focus switch test: PASSED");
-}
-
 async function runChatSwitchTest(browser, baseUrl) {
   const page = await webkitPage(browser, { viewport: { width: 1100, height: 900 } });
+  await page.addInitScript(() => {
+    window.labelRequests = 0;
+    window.SwarmDemoComplete = (path) => {
+      if (path !== "/v1/agent-labels") return null;
+      window.labelRequests++;
+      return { labels: {}, looks: {} };
+    };
+  });
   await page.goto(`${baseUrl}/index.html?demo=none&platform=mac`, { waitUntil: "networkidle" });
   const demo = (n) => JSON.parse(fs.readFileSync(path.join(webRoot, "demo", `${n}.json`), "utf8"));
   const A = demo("chat");
@@ -4906,6 +5546,8 @@ async function runChatSwitchTest(browser, baseUrl) {
     }
     return out;
   }, B);
+  const labelRequests = await page.evaluate(() => window.labelRequests);
+  assert(labelRequests === 1, `chat switch: expected one shared agent lookup, got ${labelRequests}`);
   const shown = frames.filter((f) => !f.hidden);
   const hiddenFrames = frames.length - shown.length;
   assert(shown.length >= 12, `chat switch: expected >= 12 shown frames, got ${shown.length}`);
@@ -4943,6 +5585,21 @@ async function runChatSwitchTest(browser, baseUrl) {
   assert(fresh.whileStale, "chat switch: a refreshing transcript showed before the fetched one");
   assert(!fresh.afterFresh, "chat switch: the fetched transcript stayed hidden");
   assert(!fresh.capped, "chat switch: a refresh that never lands kept the transcript hidden past 500 ms");
+  const timing = await page.evaluate(async () => {
+    async function open(id, state, error) {
+      window.__swarmSent = [];
+      const start = performance.now();
+      window.SwarmChat.receive({ type: "setSession", sessionId: id, state, items: [], error, refreshing: false });
+      while (document.querySelector("#root.arriving") && performance.now() - start < 1500) {
+        await new Promise(requestAnimationFrame);
+      }
+      const arrival = window.__swarmSent.find(m => m.action === "arrived");
+      return { elapsed: Math.round(performance.now() - start), session: arrival?.sessionId };
+    }
+    return [await open("empty", "idle"), await open("offline", "error", "Offline")];
+  });
+  assert(timing.every((r, i) => r.session === ["empty", "offline"][i] && r.elapsed < 500),
+    `chat switch: empty and failed chats should report their own first frame without a loading delay: ${JSON.stringify(timing)}`);
   await page.close();
   console.log(`chat switch test: PASSED (hidden ${hiddenFrames} frames)`);
 }
@@ -5055,7 +5712,7 @@ async function runBoardTest(browser, baseUrl) {
         { id: "u1", ord: 1, kind: "user", ts: 1796024000, text: "2ep 如何" },
         { id: "s4784", ord: 2, kind: "inbox", ts: 1796024844, sender: "coordinator", seq: 1414,
           title: "急查：433601 (2ep) / 433602 (1ep) 哪个刚完赛及终盘分数",
-          text: "@selfcheck-exp-design the user 刚看到有个评测任务完成了，问是不是 `2ep`（`433601`）。\n\n回帖 @team。" },
+          text: "@selfcheck-exp-design the user 刚看到有个评测任务完成了，问是不是 `2ep`（`433601`）。\n\n回帖 @project-a。" },
         { id: "s4785", ord: 3, kind: "inbox", ts: 1796024845, sender: "", text: "an input in a board format this build does not know" },
       ],
     });
@@ -5151,6 +5808,7 @@ async function runTurnTest(browser, baseUrl) {
   page.on("pageerror", (e) => errors.push(`pageerror: ${e.message}`));
   await page.goto(`${baseUrl}/index.html?demo=chat&platform=ios`, { waitUntil: "networkidle" });
   await page.evaluate(() => { document.documentElement.style.setProperty("--safe-top", "116px"); document.documentElement.style.setProperty("--safe-bottom", "34px"); });
+  await sendDock(page);
   await page.waitForTimeout(300);
   const run = (reading) => page.evaluate(async (reading) => {
     const wait = (ms) => new Promise((res) => setTimeout(res, ms));
@@ -5219,11 +5877,12 @@ async function runTurnTest(browser, baseUrl) {
 
     phase = "send";
     if (!reading) {
-      const input = document.querySelector(".composer-input");
-      input.focus();
-      document.execCommand("insertText", false, "first line of a prompt\nsecond line\nthird line");
+      // The native composer grows to three lines (`dock`), then sends and shrinks back.
+      const dock = (height) => window.SwarmChat.receive({ type: "dock", height, keyboard: 0, panel: [16, innerWidth - 32, height - 8] });
+      dock(168);
       await wait(400);
-      document.querySelector(".send-btn").click();
+      window.SwarmChat.receive({ type: "composerSent" });
+      dock(120);
       await wait(20);
     }
     send({ working: true, state: "working", upsert: [{ id: "local1", ord: 3e9, kind: "user", live: true, local: "sending", text: "first line of a prompt\nsecond line\nthird line" }] });
@@ -5572,6 +6231,15 @@ async function runPendingTrayTest(browser, baseUrl, outDir) {
       });
 
       await page.goto(`${baseUrl}/index.html?demo=chat&platform=${c.platform}`, { waitUntil: "networkidle" });
+      // The native composer spans the text column.
+      await page.evaluate(() => {
+        const root = document.getElementById("root");
+        const cs = getComputedStyle(root);
+        const r = root.getBoundingClientRect();
+        const x = r.left + parseFloat(cs.paddingLeft);
+        window.SwarmChat.receive({ type: "dock", height: 120, keyboard: 0,
+          panel: [x, r.right - parseFloat(cs.paddingRight) - x, 112] });
+      });
       await page.waitForTimeout(200);
       await page.evaluate(() => {
         window.SwarmChat.receive({
@@ -5628,11 +6296,12 @@ async function runPendingTrayTest(browser, baseUrl, outDir) {
       const layout = await page.evaluate(() => {
         const tray = document.getElementById("pending-tray");
         const cards = [...tray.querySelectorAll(".pending-card")];
-        const box = document.querySelector(".composer-box");
         const dock = document.getElementById("composer-dock");
+        const { covers, panel } = window.SwarmChat.getState().dock;
         const userBubble = document.querySelector("#root .block-user .user-text");
         const trayRect = tray.getBoundingClientRect();
-        const boxRect = box.getBoundingClientRect();
+        // The native composer's frame, from the app's `dock`.
+        const boxRect = { top: window.innerHeight - covers, left: panel[0], right: panel[0] + panel[1] };
         const cardRects = cards.map((el) => el.getBoundingClientRect());
         const clippedCards = cards.filter((el) => el.scrollHeight > el.clientHeight + 2).length;
         const retryEl = tray.querySelector("[data-retry]");
@@ -5642,7 +6311,6 @@ async function runPendingTrayTest(browser, baseUrl, outDir) {
         const discardRect = discardEl ? discardEl.getBoundingClientRect() : null;
         const cardStyle = getComputedStyle(cards[0]);
         const surfaceStyle = getComputedStyle(cards[0].querySelector(".pending-surface"));
-        const boxStyle = getComputedStyle(box);
         const userStyle = userBubble ? getComputedStyle(userBubble) : null;
         const root = document.getElementById("root");
         const rootStyle = getComputedStyle(root);
@@ -5669,19 +6337,11 @@ async function runPendingTrayTest(browser, baseUrl, outDir) {
           trayBottom: trayRect.bottom,
           boxTop: boxRect.top,
           boxRight: boxRect.right,
-          boxLeft: boxRect.left,
-          readW: parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--read-w")),
-          rootTextLeft: document.getElementById("root").getBoundingClientRect().left + parseFloat(getComputedStyle(document.getElementById("root")).paddingLeft),
-          rootTextRight: document.getElementById("root").getBoundingClientRect().right - parseFloat(getComputedStyle(document.getElementById("root")).paddingRight),
           maxCardRight: Math.max(...cardRects.map((r) => r.right)),
           maxCardWidth: Math.max(...cardRects.map((r) => r.width)),
           expectedMaxWidth,
           actualMaxCardWidth,
           cardOverflow: cardStyle.overflow,
-          cardBoxShadow: cardStyle.boxShadow,
-          boxBoxShadow: boxStyle.boxShadow,
-          cardBg: cardStyle.backgroundColor,
-          boxBg: boxStyle.backgroundColor,
           cardRadius: cardStyle.borderRadius,
           userRadius: userStyle ? userStyle.borderRadius : null,
           surfacePadding: surfaceStyle.padding,
@@ -5712,14 +6372,7 @@ async function runPendingTrayTest(browser, baseUrl, outDir) {
       assert(layout.trayBottom <= layout.boxTop - 4, `${c.name}-${scheme}: tray (${layout.trayBottom}) must sit above composer (${layout.boxTop})`);
       assert(Math.abs(layout.maxCardRight - layout.boxRight) <= 2, `${c.name}-${scheme}: pending cards right edge (${layout.maxCardRight}) must align with composer (${layout.boxRight})`);
       assert(Math.abs(layout.actualMaxCardWidth - layout.expectedMaxWidth) <= 1, `${c.name}-${scheme}: pending max-width (${layout.actualMaxCardWidth}) must match .user-text max-width (${layout.expectedMaxWidth})`);
-      if (c.platform === "mac") {
-        // A wide window: messages and the composer share one centred column of --read-w.
-        assert(Math.abs(layout.boxRight - layout.boxLeft - layout.readW) <= 1, `${c.name}-${scheme}: composer width (${layout.boxRight - layout.boxLeft}) must be --read-w (${layout.readW})`);
-        assert(Math.abs(layout.boxLeft - layout.rootTextLeft) <= 1 && Math.abs(layout.boxRight - layout.rootTextRight) <= 1, `${c.name}-${scheme}: composer (${layout.boxLeft}-${layout.boxRight}) must line up with the text column (${layout.rootTextLeft}-${layout.rootTextRight})`);
-      }
       assert(layout.cardOverflow === "visible", `${c.name}-${scheme}: .pending-card overflow must be visible for Liquid Glass (got ${layout.cardOverflow})`);
-      assert(layout.cardBoxShadow === layout.boxBoxShadow, `${c.name}-${scheme}: .pending-card glass shadow (${layout.cardBoxShadow}) must match .composer-box (${layout.boxBoxShadow})`);
-      assert(layout.cardBg === layout.boxBg, `${c.name}-${scheme}: .pending-card glass background (${layout.cardBg}) must match .composer-box (${layout.boxBg})`);
       if (layout.userRadius) {
         assert(layout.cardRadius === layout.userRadius, `${c.name}-${scheme}: .pending-card radius (${layout.cardRadius}) must match .user-text (${layout.userRadius})`);
         assert(layout.surfacePadding === layout.userPadding, `${c.name}-${scheme}: .pending-surface padding (${layout.surfacePadding}) must match .user-text (${layout.userPadding})`);
@@ -5745,6 +6398,7 @@ async function runPendingTrayTest(browser, baseUrl, outDir) {
     if (m.type() === "error") errors.push(`pending-fn: console.error ${m.text()}`);
   });
   await page.goto(`${baseUrl}/index.html?demo=chat&platform=ios`, { waitUntil: "networkidle" });
+  await sendDock(page);
   await page.waitForTimeout(160);
 
   // Initial demo chat has s9 (queued: true) -> must be in #pending-tray, NOT in #root
@@ -5965,6 +6619,8 @@ async function runPendingTrayTest(browser, baseUrl, outDir) {
   console.log("pending tray test: ALL PASSED");
 }
 
+// The fade under the native composer (#composer-mask): from the panel's midline to the foot of the
+// page, in the page's own paper, never taking a tap, and following the panel as the app reports it.
 async function runComposerMaskTest(browser, baseUrl, outDir) {
   fs.mkdirSync(outDir, { recursive: true });
   const errors = [];
@@ -6006,16 +6662,18 @@ async function runComposerMaskTest(browser, baseUrl, outDir) {
           }],
         });
       }, { safeTop: c.safeTop, safeBottom: c.safeBottom });
+      // The panel and the margin under it (the home indicator's on an iPhone).
+      const dock = (ph) => sendDock(page, { height: ph + c.safeBottom + 8, panel: [16, c.width - 32, ph] });
+      await dock(112);
       await page.waitForTimeout(250);
 
       // Scroll so dense text sits both behind the composer's upper/lower halves and under its bottom edge.
       await page.evaluate(() => {
         const dense = document.querySelector('[data-block-id="s-mask-dense"]');
-        const box = document.querySelector(".composer-box");
-        if (dense && box) {
+        if (dense) {
           const dr = dense.getBoundingClientRect();
-          const br = box.getBoundingClientRect();
-          const targetY = Math.max(0, window.scrollY + dr.top - (br.top - 90));
+          const boxTop = window.innerHeight - window.SwarmChat.getState().dock.covers;
+          const targetY = Math.max(0, window.scrollY + dr.top - (boxTop - 90));
           window.dispatchEvent(new Event("touchstart"));
           window.scrollTo(0, targetY);
           window.dispatchEvent(new Event("touchend"));
@@ -6030,11 +6688,13 @@ async function runComposerMaskTest(browser, baseUrl, outDir) {
       const baseCheck = await page.evaluate(() => {
         const mask = document.getElementById("composer-mask");
         const dock = document.getElementById("composer-dock");
-        const box = document.querySelector(".composer-box");
         const maskCs = getComputedStyle(mask);
         const dockCs = getComputedStyle(dock);
         const maskRect = mask.getBoundingClientRect();
-        const boxRect = box.getBoundingClientRect();
+        // The native panel's frame, from the app's `dock`.
+        const { covers, panel } = window.SwarmChat.getState().dock;
+        const top = window.innerHeight - covers;
+        const boxRect = { top, height: panel[2], bottom: top + panel[2] };
         const midY = boxRect.top + boxRect.height / 2;
 
         // Resolve --paper via a probe element so we compare exact computed rgb() values.
@@ -6044,7 +6704,7 @@ async function runComposerMaskTest(browser, baseUrl, outDir) {
         const paperRgb = getComputedStyle(probe).backgroundColor;
         probe.remove();
 
-        // Hit-test inside the mask outside .composer-box (under bottom margin & left corner gap).
+        // Hit-test inside the mask outside the panel (under bottom margin & left corner gap).
         const underY = Math.min(window.innerHeight - 2, boxRect.bottom + 4);
         const underHit = document.elementFromPoint(Math.round(window.innerWidth / 2), Math.round(underY));
         const cornerHit = document.elementFromPoint(4, Math.round(boxRect.bottom - 2));
@@ -6096,27 +6756,27 @@ async function runComposerMaskTest(browser, baseUrl, outDir) {
       assert(!baseCheck.underHitIsMask && !baseCheck.cornerHitIsMask,
         `${c.name}-${scheme}: mask must never intercept hit-testing`);
 
-      // Dynamic checks: pending tray exclusion, multiline + quote growth, readonly-pill
-      const dynCheck = await page.evaluate(async () => {
+      // Dynamic checks: pending tray exclusion, a taller panel, the read-only pill
+      const dynCheck = await page.evaluate(async (safeBottom) => {
         const wait = (ms) => new Promise((r) => setTimeout(r, ms));
-        const measure = (sel) => {
+        const measure = () => {
           const mask = document.getElementById("composer-mask");
-          const el = document.querySelector(sel);
           const mr = mask.getBoundingClientRect();
-          const er = el ? el.getBoundingClientRect() : null;
+          const { covers, panel } = window.SwarmChat.getState().dock;
           return {
             hidden: mask.hidden,
             maskTop: mr.top,
             maskBottom: mr.bottom,
-            elHeight: er ? er.height : 0,
-            midY: er ? er.top + er.height / 2 : 0,
+            elHeight: panel[2],
+            midY: window.innerHeight - covers + panel[2] / 2,
             vh: window.innerHeight,
           };
         };
+        const dock = (ph) => window.SwarmChat.receive({ type: "dock", height: ph + safeBottom + 8, keyboard: 0, panel: [16, innerWidth - 32, ph] });
 
-        const before = measure(".composer-box");
+        const before = measure();
 
-        // 1. Add pending tray cards above composer -> mask must stay on .composer-box midline
+        // 1. Add pending tray cards above composer -> mask must stay on the panel midline
         window.SwarmChat.receive({
           type: "patch",
           sessionId: "demo-chat-1",
@@ -6126,31 +6786,25 @@ async function runComposerMaskTest(browser, baseUrl, outDir) {
           ],
         });
         await wait(140);
-        const withTray = measure(".composer-box");
+        const withTray = measure();
 
-        // 2. Add quote + 4 lines of text -> .composer-box grows and mask midline follows
-        window.SwarmChat.receive({
-          type: "command",
-          name: "replySelection",
-          payload: "Quoted snippet to grow the composer card height",
-        });
-        const input = document.querySelector(".composer-input");
-        input.textContent = "Line 1\nLine 2\nLine 3\nLine 4";
-        input.dispatchEvent(new Event("input", { bubbles: true }));
+        // 2. A quote and four lines make the panel taller -> the mask midline follows
+        dock(112 + 96);
         await wait(160);
-        const grown = measure(".composer-box");
+        const grown = measure();
 
-        // 3. Read-only mode -> mask aligns to .readonly-pill midline
+        // 3. Read-only mode: the panel is the read-only pill -> mask aligns to its midline
         window.SwarmChat.receive({
           type: "patch",
           sessionId: "demo-chat-1",
           readOnly: true,
         });
+        dock(40);
         await wait(140);
-        const readOnly = measure(".readonly-pill");
+        const readOnly = measure();
 
         return { before, withTray, grown, readOnly };
-      });
+      }, c.safeBottom);
 
       assert(Math.abs(dynCheck.withTray.maskTop - dynCheck.withTray.midY) < 1 &&
         Math.abs(dynCheck.withTray.maskTop - dynCheck.before.maskTop) < 1,
@@ -6193,6 +6847,7 @@ async function runInitialWorkingTest(browser, baseUrl, outDir) {
       });
 
       await page.goto(`${baseUrl}/index.html?demo=chat&platform=${c.platform}`, { waitUntil: "networkidle" });
+      await sendDock(page);
       await page.waitForTimeout(200);
 
       // 1. Previous turn ended with an agent reply; session enters working before any new user
@@ -6209,13 +6864,22 @@ async function runInitialWorkingTest(browser, baseUrl, outDir) {
       });
       await page.waitForTimeout(160);
 
-      const stateAfterWakeup = await page.evaluate(() => {
-        const tailNodes = document.querySelectorAll('.working-tail, [data-slot="working"]').length;
-        const straySpinners = [...document.querySelectorAll("#root .spinner")].filter(
-          (sp) => !sp.closest(".member-ref-spin, .member-ref, .board-who, .step-state, .board-foot, .state-glyph, .empty-state, .live-row, .live-head")
-        ).length;
-        return { tailNodes, straySpinners };
+      await page.evaluate(() => {
+        window.auditSpinners = () => {
+          const tailNodes = document.querySelectorAll('.working-tail, [data-slot="working"]').length;
+          const loose = [...document.querySelectorAll("#root .spinner")].filter(
+            (sp) => !sp.closest(".member-ref-spin, .member-ref, .board-who, .step-state, .board-foot, .state-glyph, .empty-state, .live-row, .live-head")
+          );
+          // The earlier-messages loader must be the sole unowned spinner and precede the transcript.
+          const header = document.querySelector("#root .transcript > .earlier-wrap:first-child");
+          const loader = header?.querySelector(":scope > .earlier-wait > .spinner");
+          if (!loader || !header.nextElementSibling?.matches(".transcript-blocks") || !loose.includes(loader)) {
+            throw new Error("Missing earlier-messages spinner above transcript");
+          }
+          return { tailNodes, straySpinners: loose.filter((sp) => sp !== loader).length };
+        };
       });
+      const stateAfterWakeup = await page.evaluate(() => window.auditSpinners());
       assert(stateAfterWakeup.tailNodes === 0 && stateAfterWakeup.straySpinners === 0,
         `${c.name}-${scheme}: working after previous agent reply must not render trailing bottom spinner: ${JSON.stringify(stateAfterWakeup)}`);
 
@@ -6231,6 +6895,7 @@ async function runInitialWorkingTest(browser, baseUrl, outDir) {
             id: "u-init-work-1",
             ord: 900,
             kind: "user",
+            turnStart: true, // New request after wakeup, not a Steer into the demo's pending tool calls.
             text: "Check the composer mask and initial working state.",
           }],
         });
@@ -6254,14 +6919,7 @@ async function runInitialWorkingTest(browser, baseUrl, outDir) {
           return pred();
         };
         const send = (m) => window.SwarmChat.receive(Object.assign({ type: "patch", sessionId: "demo-chat-1" }, m));
-        const auditSpinners = () => {
-          const tailNodes = document.querySelectorAll('.working-tail, [data-slot="working"]').length;
-          const straySpinners = [...document.querySelectorAll("#root .spinner")].filter(
-            (sp) => !sp.closest(".member-ref-spin, .member-ref, .board-who, .step-state, .board-foot, .state-glyph, .empty-state, .live-row, .live-head")
-          ).length;
-          return { tailNodes, straySpinners };
-        };
-
+        const { auditSpinners } = window;
         const initial = auditSpinners();
 
         send({ upsert: [{ id: "th-init-1", ord: 901, kind: "thought", live: true, text: "**Inspecting CSS**\n\nChecking the mask." }] });
@@ -6345,6 +7003,7 @@ async function runInitialWorkingTest(browser, baseUrl, outDir) {
     });
 
     await page.goto(`${baseUrl}/index.html?demo=chat&platform=${c.platform}`, { waitUntil: "networkidle" });
+    await sendDock(page);
     await page.waitForTimeout(160);
 
     const fadeAudit = await page.evaluate(async () => {
@@ -6458,21 +7117,13 @@ async function runInitialWorkingTest(browser, baseUrl, outDir) {
       });
       await wait(160);
 
-      // Step C: Real composer send (type + submit via Enter on Mac / send-btn on iOS) ->
+      // Step C: A composer send (the native composer empties: `composerSent`, its `dock` back to one line) ->
       //         local pending -> live pending -> DB commit -> live working turn -> idle,
       //         plus a bulk-patch guard check (multiple blocks entering at once must not fade).
       window.__swarmSent = [];
-      const composerInput = document.querySelector(".composer-input");
-      composerInput.focus();
-      composerInput.textContent = "Real end-to-end prompt";
-      composerInput.dispatchEvent(new Event("input", { bubbles: true }));
-      if (document.documentElement.dataset.platform === "mac") {
-        composerInput.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
-      } else {
-        document.querySelector(".send-btn").click();
-      }
+      window.SwarmChat.receive({ type: "composerSent" });
+      window.SwarmChat.receive({ type: "dock", height: 120, keyboard: 0, panel: [16, innerWidth - 32, 112] });
       await wait(40);
-      const sentFromComposer = (window.__swarmSent || []).filter((m) => m.action === "send").length;
       window.SwarmChat.receive({
         type: "patch",
         sessionId: sid,
@@ -6545,7 +7196,6 @@ async function runInitialWorkingTest(browser, baseUrl, outDir) {
         allStillConnected,
         newSyncedFadeClass,
         newSyncedOpacity,
-        sentFromComposer,
         bulkFadeClasses,
         rootOpacity,
         transcriptOpacity,
@@ -6561,7 +7211,6 @@ async function runInitialWorkingTest(browser, baseUrl, outDir) {
       `${c.name}: existing blocks must stay opacity=1 without fade-in/leaving animations: ${JSON.stringify(fadeAudit)}`);
     assert(!fadeAudit.newSyncedFadeClass && fadeAudit.newSyncedOpacity >= 0.999,
       `${c.name}: same-session setSession snapshot sync must not replay fade-in animation: ${JSON.stringify(fadeAudit)}`);
-    assert(fadeAudit.sentFromComposer === 1, `${c.name}: composer send must emit 1 send action: ${JSON.stringify(fadeAudit)}`);
     assert(fadeAudit.bulkFadeClasses === 0 && fadeAudit.rootOpacity >= 0.999 && fadeAudit.transcriptOpacity >= 0.999,
       `${c.name}: bulk patch must not trigger full-screen fade-in or opacity dip: ${JSON.stringify(fadeAudit)}`);
     assert(fadeAudit.tailNodes === 0, `${c.name}: zero .working-tail slots after idle reconnect + send`);
@@ -6571,365 +7220,6 @@ async function runInitialWorkingTest(browser, baseUrl, outDir) {
 
   assert(errors.length === 0, `Initial working & no-fade test errors:\n${errors.join("\n")}`);
   console.log("initial working & no-fade test: ALL PASSED");
-}
-
-// The composer's parts share one centre line, and nothing
-// drawn as glass overhangs its box (WebKit paints the glass over the hit area, so a round button
-// with a larger ::after turns into a rounded square on the device).
-// The composer panel (2026-11-30): on iPhone the same panel at the bottom of the screen and above the
-// keyboard (one transition between the two), the model picker (no location/folder chip since 2026-12-04),
-// and "@member" written into the draft.
-async function runComposerPanelTest(browser, baseUrl, outDir) {
-  const shot = async (page, name) => {
-    const file = path.join(outDir, `panel-${name}.png`);
-    await page.screenshot({ path: file });
-    console.log("wrote", file);
-  };
-  const agy = [
-    ["gemini-4-neon-low", "Gemini 4 Neon (Low)"], ["gemini-4-neon-medium", "Gemini 4 Neon (Medium)"],
-    ["gemini-4-neon-high", "Gemini 4 Neon (High)"], ["gemini-4-neon-xhigh", "Gemini 4 Neon (XHigh)"],
-    ["gemini-4-carbon-low", "Gemini 4 Carbon (Low)"], ["gemini-4-carbon-high", "Gemini 4 Carbon (High)"],
-    ["gemini-3.8-flash-medium", "Gemini 3.8 Flash (Medium)"],
-  ].map(([id, name]) => ({ id, name }));
-  const claude = [["opus@high", "Opus 5.5 (High)"], ["opus@medium", "Opus 5.5 (Medium)"], ["sonnet@high", "Sonnet 5.5 (High)"]].map(([id, name]) => ({ id, name }));
-  const home = {
-    type: "setHome", mode: "chat",
-    model: "gemini-4-neon-high", models: agy,
-    engines: [
-      { mode: "chat", name: "Antigravity", models: agy, model: "gemini-4-neon-high" },
-      { mode: "claude", name: "Claude Code", models: claude, model: "opus@high" },
-    ],
-    active: [], sending: false, error: null, draft: "",
-  };
-
-  for (const scheme of ["light", "dark"]) {
-    const page = await browser.newPage({ viewport: { width: 393, height: 852 }, colorScheme: scheme, deviceScaleFactor: 2 });
-    const errors = [];
-    page.on("pageerror", (e) => errors.push(e.message));
-    await page.goto(`${baseUrl}/index.html?demo=home&platform=ios`, { waitUntil: "networkidle" });
-    await page.evaluate(({ msg }) => {
-      window.SwarmChat.receive({ type: "init", platform: "ios", phone: true, screenRadius: 55, keyboardOpen: false, keyboardOffset: 0 });
-      window.SwarmChat.receive(msg);
-    }, { msg: home });
-    await page.waitForTimeout(450);
-    // Keyboard down: standalone circular + and single-row capsule rest concentrically inset (~28 pt on 55 pt screen).
-    const geo = () => page.evaluate(() => {
-      const plus = document.querySelector(".plus-btn");
-      const b = document.querySelector(".composer-box");
-      const pr = plus.getBoundingClientRect();
-      const r = b.getBoundingClientRect();
-      return {
-        left: pr.left, right: innerWidth - r.right, bottom: innerHeight - r.bottom,
-        plusW: pr.width, plusH: pr.height, boxW: r.width, h: r.height,
-        radius: parseFloat(getComputedStyle(b).borderTopLeftRadius),
-        hasLocChip: Boolean(document.querySelector("[data-picker='location'], [data-slot='location-chip']")),
-        chips: document.querySelectorAll(".tool-chip").length,
-      };
-    });
-    const rest = await geo();
-    assert(Math.abs(rest.left - 28) < 1 && Math.abs(rest.right - 28) < 1 && Math.abs(rest.bottom - 28) < 1 && rest.radius === 22 && Math.abs(rest.h - 44) < 1,
-      `the Messages composer rests concentrically at the bottom: ${JSON.stringify(rest)}`);
-    assert(!rest.hasLocChip && rest.chips === 0,
-      `no inline tool-chip or location chip in the minimal Messages composer: ${JSON.stringify(rest)}`);
-    if (scheme === "light") await shot(page, "1-rest");
-
-    // The keyboard comes up: side margins tighten 28 -> 16 pt so the capsule widens by +24 pt in one smooth transition.
-    const frames = await page.evaluate(async () => {
-      const box = document.querySelector(".composer-box");
-      const frame = () => new Promise((r) => requestAnimationFrame(() => r()));
-      document.querySelector(".composer-input").focus();
-      window.SwarmChat.receive({ type: "viewport", keyboardOpen: true, keyboardOffset: 336, busyMs: 400 });
-      const anims = document.getAnimations().filter((a) => a.playState === "running");
-      anims.forEach((a) => a.pause());
-      const duration = Math.max(0, ...anims.map((a) => a.effect.getComputedTiming().endTime));
-      const out = [];
-      for (let i = 0; i <= 12; i++) {
-        anims.forEach((a) => { a.currentTime = duration * i / 12; });
-        await frame();
-        out.push(Math.round((innerHeight - box.getBoundingClientRect().bottom) * 10) / 10);
-      }
-      anims.forEach((a) => a.finish());
-      await frame();
-      return { out, n: anims.length, duration };
-    });
-    const steps = frames.out;
-    const total = steps[steps.length - 1] - steps[0];
-    const maxStep = Math.max(...steps.slice(1).map((h, i) => Math.abs(h - steps[i])));
-    assert(frames.n > 0 && total > 300 && new Set(steps).size > 8 && maxStep < total * 0.45 && steps.every((h, i) => i === 0 || h >= steps[i - 1] - 0.5),
-      `the composer rises with the keyboard in one transition: ${JSON.stringify({ total, maxStep, steps, n: frames.n, duration: frames.duration })}`);
-    const up = await geo();
-    assert(Math.abs(up.bottom - 346) < 1 && Math.abs(up.left - 16) < 1 && Math.abs(up.right - 16) < 1 && up.radius === 22 && Math.abs(up.h - rest.h) < 1 && up.boxW > rest.boxW + 20,
-      `above the keyboard the composer widens to 16 pt margins (+24 pt): ${JSON.stringify({ up, rest })}`);
-    await shot(page, `2-panel-${scheme}`);
-
-    // Single-row geometry: + sits to the left of the capsule, waveform sits inside capsule right, send is hidden when empty.
-    const tb = await page.evaluate(() => {
-      const plus = document.querySelector(".plus-btn").getBoundingClientRect();
-      const box = document.querySelector(".composer-box").getBoundingClientRect();
-      const input = document.querySelector(".composer-input").getBoundingClientRect();
-      const voice = document.querySelector(".voice-btn");
-      const send = document.querySelector(".send-btn");
-      const vr = voice.getBoundingClientRect();
-      return {
-        plusLeftOfBox: plus.right < box.left && box.left - plus.right >= 8,
-        inputInside: input.left >= box.left && input.right <= vr.left + 1,
-        voiceInside: !voice.hidden && vr.right <= box.right + 0.5 && vr.bottom <= box.bottom + 0.5,
-        sendHidden: send.hidden,
-      };
-    });
-    assert(tb.plusLeftOfBox && tb.inputInside && tb.voiceInside && tb.sendHidden,
-      `single-row Messages composer layout: ${JSON.stringify(tb)}`);
-
-    // A plain browser has no system menu: + opens its menu with Model, which opens the two-level picker.
-    await page.click(".plus-btn");
-    await page.waitForTimeout(200);
-    await page.click("[data-slot='model-menu-row']");
-    await page.waitForTimeout(300);
-    const roots = await page.evaluate(() => [...document.querySelectorAll(".picker-row")].map((r) => r.textContent.trim()));
-    assert(roots.length === 2 && roots[0].startsWith("Antigravity") && roots[1].startsWith("Claude Code"), `engines first: ${roots}`);
-    await page.click(".picker-row[data-picker-page='chat']");
-    await page.waitForTimeout(400);
-    await page.click(".picker-row[data-pick-family='Gemini 4 Carbon']");
-    await page.waitForTimeout(100);
-    const picked = await page.evaluate(() => (window.__swarmSent || []).filter((m) => m.action === "setModel").map((m) => m.model));
-    assert(picked[picked.length - 1] === "gemini-4-carbon-high", `a family keeps the nearest effort: ${picked}`);
-    // Another engine's model switches the engine first.
-    await page.click("[data-picker-back]");
-    await page.waitForTimeout(350);
-    await page.click(".picker-row[data-picker-page='claude']");
-    await page.waitForTimeout(350);
-    await page.click(".picker-row[data-pick-family='Sonnet 5.5']");
-    await page.waitForTimeout(100);
-    const sent = await page.evaluate(() => (window.__swarmSent || []).filter((m) => m.action === "setMode" || m.action === "setModel").slice(-2));
-    assert(sent[0].action === "setMode" && sent[0].mode === "claude" && sent[1].model === "sonnet@high", `engine then model: ${JSON.stringify(sent)}`);
-    // A tap outside closes the menu.
-    await page.mouse.click(196, 200);
-    await page.waitForTimeout(250);
-    assert(await page.evaluate(() => document.querySelector("[data-slot='picker-pop']").hidden), "a tap outside closes the menu");
-    await page.click(".composer-input");
-    await page.waitForTimeout(600);
-
-    // The keyboard goes down: back to concentric rest inset through the same transition.
-    const settle = await page.evaluate(async () => {
-      const box = document.querySelector(".composer-box");
-      const frame = () => new Promise((r) => requestAnimationFrame(() => r()));
-      document.querySelector(".composer-input").blur();
-      window.SwarmChat.receive({ type: "viewport", keyboardOpen: false, keyboardOffset: 0, busyMs: 400 });
-      const anims = document.getAnimations().filter((a) => a.playState === "running");
-      anims.forEach((a) => a.pause());
-      const duration = Math.max(0, ...anims.map((a) => a.effect.getComputedTiming().endTime));
-      anims.forEach((a) => { a.currentTime = duration * 0.5; });
-      await frame();
-      const mid = Math.round((innerHeight - box.getBoundingClientRect().bottom) * 10) / 10;
-      anims.forEach((a) => a.finish());
-      await frame();
-      return { mid, n: anims.length };
-    });
-    const down = await geo();
-    assert(settle.n > 0 && settle.mid > 28 && settle.mid < 340 && Math.abs(down.bottom - 28) < 1 && Math.abs(down.left - 28) < 1 && down.radius === 22,
-      `the composer settles back concentrically at the bottom: ${JSON.stringify({ settle, down })}`);
-    assert(errors.length === 0, `panel errors: ${errors}`);
-    await page.close();
-  }
-
-  // iPad and Mac in a browser: + -> Model opens the same floating menu above +; the capsule keeps its size.
-  for (const c of [{ name: "ipad", platform: "ios", width: 1024, height: 1366 }, { name: "mac", platform: "mac", width: 1100, height: 760 }]) {
-    const page = await browser.newPage({ viewport: { width: c.width, height: c.height }, deviceScaleFactor: 2 });
-    await page.goto(`${baseUrl}/index.html?demo=home&platform=${c.platform}`, { waitUntil: "networkidle" });
-    await page.evaluate((msg) => window.SwarmChat.receive(msg), home);
-    await page.waitForTimeout(300);
-    const boxH = await page.evaluate(() => document.querySelector(".composer-box").getBoundingClientRect().height);
-    await page.click(".plus-btn");
-    await page.waitForTimeout(200);
-    await page.click("[data-slot='model-menu-row']");
-    await page.waitForTimeout(350);
-    const pop = await page.evaluate(() => {
-      const p = document.querySelector("[data-slot='picker-pop']");
-      const r = p.getBoundingClientRect();
-      const box = document.querySelector(".composer-box").getBoundingClientRect();
-      const plus = document.querySelector(".plus-btn").getBoundingClientRect();
-      return { shown: !p.hidden, bottom: r.bottom, boxTop: box.top, boxH: box.height, left: r.left, plusLeft: plus.left, rows: p.querySelectorAll(".picker-row").length };
-    });
-    assert(pop.shown && pop.bottom <= pop.boxTop && Math.abs(pop.boxH - boxH) < 1 && Math.abs(pop.left - pop.plusLeft) < 2 && pop.rows === 2,
-      `${c.name}: the model picker floats above +: ${JSON.stringify(pop)}`);
-    await shot(page, `8-pop-${c.name}-root`);
-    await page.click(".picker-row[data-picker-page='claude']");
-    await page.waitForTimeout(350);
-    assert(await page.locator("[data-slot='picker-pop'] [data-picker-back]").isVisible(), `${c.name}: the second level has a back button`);
-    await shot(page, `8-pop-${c.name}-claude`);
-    await page.click(".picker-row[data-pick-family='Sonnet 5.5']");
-    await page.waitForTimeout(300);
-    await page.mouse.click(c.width / 2, 80);
-    await page.waitForTimeout(250);
-    assert(await page.evaluate(() => document.querySelector("[data-slot='picker-pop']").hidden), `${c.name}: a tap outside closes the menu`);
-    await page.close();
-  }
-
-  // In the app the + button opens one native system menu with Photos, Files, and an inline Model submenu.
-  for (const c of [{ platform: "mac", width: 1100, height: 760 }, { platform: "ios", width: 393, height: 852, phone: true }]) {
-    const page = await browser.newPage({ viewport: { width: c.width, height: c.height } });
-    await page.addInitScript(() => {
-      window.__nativePosts = [];
-      window.webkit = { messageHandlers: { swarm: { postMessage(m) { window.__nativePosts.push(m); } } } };
-    });
-    await page.goto(`${baseUrl}/index.html?demo=home&platform=${c.platform}`, { waitUntil: "networkidle" });
-    await page.evaluate(({ msg, c }) => {
-      if (c.phone) window.SwarmChat.receive({ type: "init", platform: "ios", phone: true, keyboardOpen: false, keyboardOffset: 0 });
-      window.SwarmChat.receive(msg);
-    }, { msg: home, c });
-    await page.waitForTimeout(250);
-    await page.click(".plus-btn");
-    await page.waitForTimeout(100);
-    const menu = await page.evaluate(() => window.__nativePosts.filter((m) => m.action === "menu").pop());
-    const modelSec = menu && menu.items.find((i) => i.inline && i.children && i.children[0] && i.children[0].title === "Model");
-    const modelSub = modelSec && modelSec.children[0];
-    const agy = modelSub && modelSub.children[0];
-    assert(menu && menu.menu === "plus" && menu.items[0].title === "Photos" && menu.items[1].title === "Files"
-      && modelSub && modelSub.children.length === 2 && agy.title === "Antigravity" && agy.children.length === 2
-      && agy.children[0].children.find((r) => r.checked).title === "High" && agy.children[1].children[0].checked,
-      `the + menu holds Photos, Files, and the native Model submenu: ${JSON.stringify(menu)}`);
-    assert(!(await page.locator("[data-slot='picker-pop']").isVisible()), "no web menu next to the native one");
-    const sonnet = modelSub.children[1].children.flatMap((sec) => sec.children).find((r) => r.title === "Sonnet 5.5");
-    await page.evaluate((id) => window.SwarmChat.receive({ type: "command", name: "menuPick", payload: { menu: "plus", id } }), sonnet.id);
-    await page.waitForTimeout(100);
-    const picked = await page.evaluate(() => window.__nativePosts.filter((m) => m.action === "setMode" || m.action === "setModel").map((m) => m.mode || m.model));
-    assert(picked.join() === "claude,sonnet@high", `picking from the native + Model submenu: ${picked}`);
-    await page.close();
-  }
-
-  // A chat: a leading "@name " stays in the message and sends to the current chat.
-  const page = await browser.newPage({ viewport: { width: 393, height: 852 }, deviceScaleFactor: 2 });
-  await page.goto(`${baseUrl}/index.html?demo=chat&platform=ios`, { waitUntil: "networkidle" });
-  await page.evaluate(() => window.SwarmChat.receive({ type: "init", platform: "ios", phone: true, keyboardOpen: false, keyboardOffset: 0 }));
-  await page.waitForTimeout(300);
-  await page.click(".composer-input");
-  await page.keyboard.type("@ui-researcher check the iPad width");
-  await page.waitForTimeout(100);
-  await shot(page, "7-chat-target");
-  await page.click(".send-btn");
-  await page.waitForTimeout(150);
-  const send = await page.evaluate(() => (window.__swarmSent || []).filter((m) => m.action === "send").pop());
-  assert(send && !send.targetId && send.text === "@ui-researcher check the iPad width",
-    `leading @ sends to the current chat with the mention intact: ${JSON.stringify(send)}`);
-  await page.close();
-  console.log("composer panel test: PASSED");
-}
-
-// Neither Home nor Chat renders a location/folder chip or inline model chip in the minimal
-// single-row Messages composer: + stands left of the capsule, empty shows waveform (and Stop while
-// working in chat), and non-empty swaps to the horizontal blue arrow.up Send pill.
-async function runNoLocationChipTest(browser, baseUrl, outDir) {
-  const inspect = (page) => page.evaluate(() => {
-    const box = document.querySelector(".composer-box").getBoundingClientRect();
-    const r = (q) => {
-      const el = document.querySelector(q);
-      return el && !el.hidden ? el.getBoundingClientRect() : null;
-    };
-    const plus = r(".plus-btn");
-    const voice = r(".voice-btn");
-    const send = r(".send-btn");
-    return {
-      hasLoc: Boolean(document.querySelector("[data-slot='location-chip'], [data-picker='location']")),
-      chips: document.querySelectorAll(".tool-chip").length,
-      plus, voice, send, box,
-    };
-  });
-  for (const [platform, width, height] of [["ios", 393, 852], ["mac", 980, 760]]) {
-    for (const scheme of ["light", "dark"]) {
-      const page = await browser.newPage({ viewport: { width, height }, colorScheme: scheme, deviceScaleFactor: 2 });
-      await page.goto(`${baseUrl}/index.html?demo=chat&platform=${platform}`, { waitUntil: "networkidle" });
-      await page.evaluate(() => {
-        window.SwarmChat.receive({
-          type: "setSession", sessionId: "demo-chat-1",
-          folder: "infra", machine: "cloud-host",
-          model: "gemini-4-neon-high",
-          models: [{ id: "gemini-4-neon-high", name: "Gemini 4 Neon (High)" }],
-        });
-      });
-      await page.waitForTimeout(80);
-      const chat = await inspect(page);
-      assert(!chat.hasLoc && chat.chips === 0, `${platform}/${scheme} chat must not render location or inline model chip: ${JSON.stringify(chat)}`);
-      assert(chat.plus && chat.voice && !chat.send, `${platform}/${scheme} empty idle chat shows + and waveform only: ${JSON.stringify(chat)}`);
-      assert(chat.plus.right < chat.box.left && chat.box.right - chat.voice.right <= 14, `${platform}/${scheme} chat single-row layout: ${JSON.stringify(chat)}`);
-
-      // Working + empty chat shows waveform + Stop side-by-side (the user picked Option A).
-      await page.evaluate(() => window.SwarmChat.receive({ type: "patch", sessionId: "demo-chat-1", state: "working", working: true }));
-      await page.waitForTimeout(60);
-      const working = await inspect(page);
-      assert(working.voice && working.send && working.voice.right <= working.send.left + 0.5 && working.box.right - working.send.right <= 14,
-        `${platform}/${scheme} working empty chat shows waveform + Stop side-by-side: ${JSON.stringify(working)}`);
-
-      await page.evaluate(() => {
-        window.SwarmChat.receive({
-          type: "setHome", mode: "chat",
-          folders: ["/Users/w/Repos/infra"],
-          selectedFolder: "/Users/w/Repos/infra",
-          model: "gemini-4-neon-high",
-          models: [{ id: "gemini-4-neon-high", name: "Gemini 4 Neon (High)" }],
-          active: [], sending: false, error: null, draft: "",
-        });
-      });
-      await page.waitForTimeout(80);
-      const home = await inspect(page);
-      assert(!home.hasLoc && home.chips === 0, `${platform}/${scheme} home must not render location or inline model chip: ${JSON.stringify(home)}`);
-      assert(home.plus && home.voice && !home.send, `${platform}/${scheme} empty home shows + and waveform only: ${JSON.stringify(home)}`);
-      assert(home.plus.right < home.box.left && home.box.right - home.voice.right <= 14, `${platform}/${scheme} home layout: ${JSON.stringify(home)}`);
-      await page.screenshot({ path: path.join(outDir, `noloc-home-${platform}-${scheme}.png`), clip: { x: 0, y: height - 120, width, height: 120 } });
-      await page.close();
-    }
-  }
-  console.log("no location chip: OK");
-}
-
-async function runComposerGeometryTest(browser, baseUrl) {
-  const cases = [
-    { name: "mac", platform: "mac", width: 980, height: 820 },
-    { name: "iphone", platform: "ios", width: 393, height: 852 },
-    { name: "iphone-402", platform: "ios", width: 402, height: 874 },
-    { name: "ipad-pane", platform: "ios", width: 360, height: 900 },
-    { name: "ipad", platform: "ios", width: 820, height: 1180 },
-    { name: "home-mac", platform: "mac", width: 980, height: 820, demo: "home" },
-    { name: "home-iphone", platform: "ios", width: 393, height: 852, demo: "home" },
-    { name: "home-iphone-402", platform: "ios", width: 402, height: 874, demo: "home" },
-  ];
-  for (const c of cases) {
-    const page = await browser.newPage({ viewport: { width: c.width, height: c.height }, deviceScaleFactor: 2 });
-    await page.goto(`${baseUrl}/index.html?demo=${c.demo || "chat"}&platform=${c.platform}`, { waitUntil: "networkidle" });
-    await page.waitForSelector(".composer-input", { timeout: 5000 });
-    await page.waitForTimeout(200);
-    const m = await page.evaluate(() => {
-      const box = (sel) => {
-        const e = document.querySelector(sel);
-        if (!e || e.hidden) return null;
-        const r = e.getBoundingClientRect();
-        return r.width && r.height ? { left: r.left, right: r.right, top: r.top, bottom: r.bottom, h: r.height, w: r.width, cy: r.top + r.height / 2 } : null;
-      };
-      const overhang = [...document.querySelectorAll(".glass")].filter((e) => {
-        const a = getComputedStyle(e, "::after");
-        return a.content !== "none" && a.position === "absolute" && [a.top, a.left].some((v) => parseFloat(v) < 0);
-      }).map((e) => e.className);
-      const input = document.querySelector(".composer-input");
-      return {
-        plus: box(".plus-btn"), box: box(".composer-box"), voice: box(".voice-btn"), send: box(".send-btn"), input: box(".composer-input"),
-        inner: box(".composer-inner"),
-        placeholderClipped: input.scrollWidth > input.clientWidth + 1,
-        overhang,
-      };
-    });
-    const tag = c.name;
-    const near = (a, b, what) => assert(Math.abs(a - b) <= 0.6, `${tag}: ${what} (${a} vs ${b})`);
-    // Standalone + and capsule together span .composer-inner.
-    assert(m.plus && m.box && m.inner && Math.abs((m.box.right - m.plus.left) - m.inner.w) <= 2,
-      `${tag}: + and .composer-box span .composer-inner (${m.plus && m.plus.left}..${m.box && m.box.right} vs ${m.inner && m.inner.w})`);
-    near(m.box.h, m.plus.h, "single-line capsule matches + height");
-    near(m.voice.cy, m.plus.cy, "waveform and + share a centre line");
-    assert(m.plus.right < m.box.left, `${tag}: + sits outside left of the capsule`);
-    assert(m.input.left >= m.box.left && m.input.right <= m.voice.left + 1, `${tag}: input sits inline left of waveform`);
-    assert(Math.abs(m.plus.w - m.plus.h) < 0.5, `${tag}: + is round`);
-    assert(m.overhang.length === 0, `${tag}: glass with an overhanging ::after: ${m.overhang.join(", ")}`);
-    await page.close();
-  }
-  console.log("composer geometry: ALL PASSED");
 }
 
 // Mobile & desktop Markdown table regression suite: reproduces the 3-col skill table
@@ -7243,7 +7533,7 @@ async function runRichArtifactsTest(browser, baseUrl, outDir) {
     "| Surface | Mode | Scroll | Theme |",
     "| --- | --- | --- | --- |",
     "| Mac Catalyst | Right Pane Level 2 | Document | Auto / Live |",
-    "| iPhone | PhoneCoverHost | Document | Auto / Live |",
+    "| iPhone | ModalHost | Document | Auto / Live |",
   ].join("\n");
 
   for (const cfg of [
@@ -7592,1175 +7882,6 @@ async function runRichArtifactsTest(browser, baseUrl, outDir) {
   console.log("rich markdown, embeds & artifact host: ALL PASSED");
 }
 
-// The / and @ menus: agy's commands and skills after a leading /, every board agent after @ (ranked
-// by the app, `Mentions.swift`; here a stand-in answers). No files.
-async function runCompleteTest(browser, baseUrl, outDir) {
-  const errors = [];
-  const page = await browser.newPage({ viewport: { width: 1024, height: 760 }, colorScheme: "light", deviceScaleFactor: 2 });
-  page.on("pageerror", (e) => errors.push(`complete: pageerror ${e.message}`));
-  await page.addInitScript(() => {
-    window.SwarmDemoComplete = (path) => {
-      if (path.startsWith("/v1/complete/commands")) {
-        return { commands: [
-          { name: "goal", description: "Run until the specified goal is completely finished." },
-          { name: "grill-me", description: "Interview me to align on a plan." },
-          { name: "plan", description: "Plan carefully before executing a task." },
-          { name: "agy-customizations", description: "Guide to rules, skills, plugins." },
-        ] };
-      }
-      window.__agentQueries = (window.__agentQueries || []).concat([path]);
-      if (!path.startsWith("/v1/complete/agents")) return null;
-      const q = decodeURIComponent((/[?&]q=([^&]*)/.exec(path) || [])[1] || "").toLowerCase();
-      // What the app answers: name, id and pinyin initials match (the ranking is unit-tested in Swift).
-      const all = [
-        { name: "reviewer", label: "reviewer", detail: "审阅改动", keys: "reviewer", shape: "goutte", face: "neutre", color: "#FF9500" },
-        { name: "swipe-quote", label: "滑动引用", detail: "左滑一行加引用", keys: "swipe-quote hdyy", session: "c-swipe", shape: "round", face: "neutre", color: "#34C759" },
-        { name: "kenil", label: "Infra", detail: "管理和开发 infra", keys: "kenil infra", session: "c-kenil", shape: "round", face: "neutre", color: "#B8309A" },
-      ];
-      return { items: all.filter((it) => !q || it.keys.split(" ").some((k) => k.startsWith(q)) || it.label.toLowerCase().startsWith(q)) };
-    };
-  });
-  await page.goto(`${baseUrl}/index.html?demo=chat&platform=mac`, { waitUntil: "networkidle" });
-  await page.waitForTimeout(150);
-  await page.evaluate(() => { window.__swarmSent = []; });
-  const input = page.locator(".composer-input");
-  const menu = page.locator(".complete-menu");
-  const text = () => page.evaluate(() => document.querySelector(".composer-input").innerText.replace(/ /g, " "));
-  await input.click();
-  await page.evaluate(() => { document.querySelector(".composer-input").textContent = ""; });
-
-  await page.keyboard.type("/g");
-  await page.waitForTimeout(60);
-  assert(await menu.isVisible(), "slash menu opens after /g");
-  let titles = await page.locator(".complete-title").allInnerTexts();
-  assert(titles[0] === "/goal" && titles.includes("/grill-me") && !titles.includes("/plan"), `slash ranking: ${titles}`);
-  assert(titles.includes("/agy-customizations") === false, `prefix filter: ${titles}`);
-  await page.screenshot({ path: path.join(outDir, "complete-slash.png") });
-  await page.keyboard.press("ArrowDown");
-  await page.keyboard.press("Enter");
-  await page.waitForTimeout(40);
-  assert((await text()) === "/grill-me ", `slash pick inserts the command: ${JSON.stringify(await text())}`);
-  assert(!(await menu.isVisible()), "menu closes after a pick");
-  let sends = await page.evaluate(() => window.__swarmSent.filter((m) => m.action === "send").length);
-  assert(sends === 0, "Enter on the menu picks instead of sending");
-
-  // A cross-group agent by name, by pinyin, by id; ⌃N and ⌃P move through the menu.
-  await page.keyboard.type("what about @hd");
-  await page.waitForTimeout(150);
-  assert(await menu.isVisible(), "mention menu opens after @hd");
-  titles = await page.locator(".complete-title").allInnerTexts();
-  assert(titles[0] === "滑动引用", `@ by pinyin: ${titles}`);
-  const asked = await page.evaluate(() => window.__agentQueries.filter((p) => p.startsWith("/v1/complete/agents")).pop());
-  assert(/[?&]q=hd(&|$)/.test(asked), `the page asks the app for agents: ${asked}`);
-  await page.keyboard.press("Tab");
-  await page.waitForTimeout(40);
-  assert((await text()) === "/grill-me what about @滑动引用 ", `the draft shows the name: ${JSON.stringify(await text())}`);
-  const used = await page.evaluate(() => (window.__swarmSent || []).filter((m) => m.action === "mentioned").pop());
-  assert(used && used.name === "swipe-quote" && used.session === "c-swipe", `a pick counts as use: ${JSON.stringify(used)}`);
-
-  await page.keyboard.type("and @");
-  await page.waitForTimeout(150);
-  titles = await page.locator(".complete-title").allInnerTexts();
-  assert(titles.join() === "reviewer,滑动引用,Infra", `empty @ lists agents only, no files: ${titles}`);
-  const icons = await page.evaluate(() => [...document.querySelectorAll(".complete-icon")].every((e) => e.querySelector("svg")));
-  assert(icons, "every row shows the agent's mark");
-  await page.keyboard.press("Control+n");
-  await page.keyboard.press("Control+n");
-  await page.keyboard.press("Control+p");
-  let active = await page.locator(".complete-item.active .complete-title").innerText();
-  assert(active === "滑动引用", `⌃N ⌃N ⌃P lands on the second row: ${active}`);
-  await page.keyboard.press("ArrowDown");
-  active = await page.locator(".complete-item.active .complete-title").innerText();
-  assert(active === "Infra", `↓ moves too: ${active}`);
-  await page.screenshot({ path: path.join(outDir, "complete-mention.png") });
-  await page.keyboard.press("Escape");
-  await page.waitForTimeout(40);
-  assert(!(await menu.isVisible()), "Escape closes the menu");
-  await page.keyboard.type("x");
-  await page.waitForTimeout(150);
-  assert(await menu.isVisible() === false, "a dismissed menu stays closed while the token grows");
-  await page.keyboard.press("Backspace");
-  await page.keyboard.press("Backspace");
-  await page.keyboard.press("Backspace");
-  await page.keyboard.type(" also @kenil");
-  await page.waitForTimeout(150);
-  titles = await page.locator(".complete-title").allInnerTexts();
-  assert(titles[0] === "Infra", `@ by id: ${titles}`);
-  await page.keyboard.press("Escape");
-  await page.keyboard.type(" ok");
-  await page.keyboard.press("Enter");
-  await page.waitForTimeout(80);
-  const sent = await page.evaluate(() => window.__swarmSent.filter((m) => m.action === "send").pop());
-  assert(sent && sent.text === "/grill-me what about @swipe-quote and also @kenil ok", `picked names go out as ids, a typed @id stays: ${JSON.stringify(sent && sent.text)}`);
-
-  // The sent message reads as @name with a highlighted command; an old @[/path] stays plain text.
-  await page.evaluate(() => {
-    const st = window.SwarmChat.getState();
-    window.SwarmChat.receive({ type: "patch", sessionId: st.sessionId, upsert: [
-      { id: "u-complete", ord: 999999, kind: "user", text: "/goal fix @[/repo/src/app/main.py] now", ts: Date.now() / 1000 },
-    ] });
-  });
-  await page.waitForTimeout(120);
-  const bubble = await page.evaluate(() => {
-    const el = [...document.querySelectorAll(".user-text")].pop();
-    return el ? { text: el.innerText, chip: !!el.querySelector(".mention-chip"), slash: !!el.querySelector(".slash-chip") } : null;
-  });
-  assert(bubble && bubble.text === "/goal fix @[/repo/src/app/main.py] now" && !bubble.chip && bubble.slash, `bubble: ${JSON.stringify(bubble)}`);
-  assert(errors.length === 0, errors.join("\n"));
-  await page.close();
-  console.log("complete test: PASSED");
-}
-
-async function runHardwareKeyboardTest(browser, baseUrl) {
-  const errors = [];
-
-  // 1. iPad (platform=ios) with hardware keyboard: Enter steer, Shift/Alt+Enter newline,
-  //    Cmd+Enter queue, IME protection, Cocoa Ctrl bindings, Escape, Reply into the draft,
-  //    disconnect -> soft keyboard fallback -> reconnect, and no composer black hole.
-  const page = await browser.newPage({
-    viewport: { width: 1024, height: 1366 },
-    colorScheme: "dark",
-    deviceScaleFactor: 2,
-  });
-  page.on("pageerror", (e) => errors.push(`hwkb: pageerror ${e.message}`));
-  page.on("console", (m) => {
-    if (m.type() === "error") errors.push(`hwkb: console.error ${m.text()}`);
-  });
-
-  await page.goto(`${baseUrl}/index.html?demo=chat&platform=ios`, { waitUntil: "networkidle" });
-  await page.waitForTimeout(150);
-
-  // Verify CSS uses any-hover: hover so iPad trackpad/mouse hover works without sticky touch hover
-  const cssText = fs.readFileSync(path.join(webRoot, "app.css"), "utf8");
-  assert(cssText.includes("@media (any-hover: hover)"), "app.css must use @media (any-hover: hover)");
-  assert(!cssText.includes("@media (hover: hover)"), "app.css must not keep @media (hover: hover)");
-
-  // Simulate Swift init with hardwareKeyboard: true and keyboardOpen: false
-  await page.evaluate(() => {
-    window.__swarmSent = [];
-    window.SwarmChat.receive({
-      type: "init",
-      platform: "ios",
-      hardwareKeyboard: true,
-      keyboardOpen: false,
-      keyboardOffset: 0,
-    });
-  });
-
-  let st = await page.evaluate(() => window.SwarmChat.getState());
-  assert(st.platform === "ios" && st.hardwareKeyboard === true && st.hasHardwareKeyboard === true,
-    `Expected ios + hardwareKeyboard=true, got ${JSON.stringify(st)}`);
-  assert((await page.evaluate(() => document.documentElement.dataset.hwKeyboard)) === "1", "data-hw-keyboard should be 1");
-
-  // Focus composer with hardware keyboard: no keyboard-open class, zero --kb-offset, dock flush at bottom
-  const input = page.locator(".composer-input");
-  await input.click();
-  await page.evaluate(() => {
-    window.SwarmChat.receive({
-      type: "viewport",
-      busyMs: 0,
-      keyboardOpen: false,
-      keyboardOffset: 0,
-      settled: true,
-    });
-  });
-  await page.waitForTimeout(80);
-  const dockGeom = await page.evaluate(() => {
-    const dock = document.getElementById("composer-dock");
-    const r = dock.getBoundingClientRect();
-    return {
-      kbOpenClass: document.documentElement.classList.contains("keyboard-open"),
-      kbOffset: getComputedStyle(document.documentElement).getPropertyValue("--kb-offset").trim(),
-      bottomGap: Math.round(window.innerHeight - r.bottom),
-    };
-  });
-  assert(!dockGeom.kbOpenClass && dockGeom.kbOffset === "0px" && Math.abs(dockGeom.bottomGap) <= 1,
-    `iPad hardware keyboard must not lift composer dock: ${JSON.stringify(dockGeom)}`);
-
-  // Shift+Enter and Alt+Enter insert newline without submitting; plain Enter submits (steer)
-  await page.keyboard.type("iPad line 1");
-  await page.keyboard.press("Shift+Enter");
-  await page.keyboard.type("iPad line 2");
-  await page.keyboard.press("Alt+Enter");
-  await page.keyboard.type("iPad line 3");
-  let sends = await page.evaluate(() => (window.__swarmSent || []).filter((m) => m.action === "send"));
-  assert(sends.length === 0, `Shift/Alt+Enter must not submit (got ${sends.length})`);
-
-  await page.keyboard.press("Enter");
-  sends = await page.evaluate(() => (window.__swarmSent || []).filter((m) => m.action === "send"));
-  assert(sends.length === 1 && sends[0].mode === "steer", `iPad hwkb Enter must submit steer (got ${JSON.stringify(sends)})`);
-  assert(sends[0].text.includes("iPad line 1") && sends[0].text.includes("iPad line 2") && sends[0].text.includes("iPad line 3"),
-    `Multiline text lost on iPad hwkb Enter: ${JSON.stringify(sends[0].text)}`);
-
-  // Cmd+Enter submits queue
-  await page.keyboard.type("queued on iPad");
-  await page.keyboard.press("Meta+Enter");
-  sends = await page.evaluate(() => (window.__swarmSent || []).filter((m) => m.action === "send"));
-  assert(sends.length === 2 && sends[1].mode === "queue", `iPad Cmd+Enter must submit queue (got ${JSON.stringify(sends[1])})`);
-
-  // IME protection: isComposing, keyCode 229, compositionstart..compositionend + <80ms post-end guard
-  await page.keyboard.type("中文输入");
-  await page.evaluate(() => {
-    const el = document.querySelector(".composer-input");
-    el.focus();
-    el.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", isComposing: true, bubbles: true, cancelable: true }));
-    const ev229 = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true });
-    Object.defineProperty(ev229, "keyCode", { get: () => 229 });
-    el.dispatchEvent(ev229);
-    el.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
-    el.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
-    el.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true }));
-    // Immediate post-compositionend Enter (<80ms) must also be blocked
-    el.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
-  });
-  sends = await page.evaluate(() => (window.__swarmSent || []).filter((m) => m.action === "send"));
-  assert(sends.length === 2, `IME Enter events must never submit (got ${sends.length})`);
-
-  // After 80ms cooldown, real Enter submits the composed text
-  await page.waitForTimeout(100);
-  await page.keyboard.press("Enter");
-  sends = await page.evaluate(() => (window.__swarmSent || []).filter((m) => m.action === "send"));
-  assert(sends.length === 3 && sends[2].text === "中文输入", `Post-IME Enter must submit normally (got ${JSON.stringify(sends[2])})`);
-
-  // Cocoa/Emacs Ctrl bindings work on iPad hardware keyboard
-  await page.keyboard.type("hello ipad");
-  await page.keyboard.press("Control+a");
-  await page.keyboard.type("A");
-  await page.keyboard.press("Control+e");
-  await page.keyboard.type("Z");
-  const emacsVal = await page.evaluate(() => document.querySelector(".composer-input").innerText);
-  assert(emacsVal === "Ahello ipadZ", `Ctrl-A/Ctrl-E must work on iPad hwkb (got ${JSON.stringify(emacsVal)})`);
-  await page.evaluate(() => { document.querySelector(".composer-input").textContent = ""; });
-
-  // Reply on the iPad's hardware keyboard: the quote goes into the draft and the caret under it
-  await page.evaluate(() => {
-    window.SwarmChat.receive({ type: "command", name: "replySelection", payload: "quoted for iPad" });
-  });
-  await page.keyboard.type("ok");
-  const ipadQuote = await page.evaluate(() => document.querySelector(".composer-input").innerText.replace(/\u200b/g, ""));
-  assert(ipadQuote === "> quoted for iPad\nok", `Reply puts the quote in the draft with the caret below (got ${JSON.stringify(ipadQuote)})`);
-  await page.evaluate(() => { document.querySelector(".composer-input").textContent = ""; });
-
-
-  // Disconnect hardware keyboard dynamically -> plain Enter falls back to newline (touch soft keyboard)
-  await page.evaluate(() => {
-    window.SwarmChat.receive({ type: "hardwareKeyboard", connected: false });
-  });
-  st = await page.evaluate(() => window.SwarmChat.getState());
-  assert(st.hardwareKeyboard === false && st.hasHardwareKeyboard === false,
-    `Expected hardwareKeyboard=false after disconnect, got ${JSON.stringify(st)}`);
-  assert((await page.evaluate(() => document.documentElement.dataset.hwKeyboard)) === "0", "data-hw-keyboard should be 0");
-
-  await input.click();
-  await page.keyboard.type("soft line 1");
-  await page.keyboard.press("Enter");
-  await page.keyboard.type("soft line 2");
-  sends = await page.evaluate(() => (window.__swarmSent || []).filter((m) => m.action === "send"));
-  assert(sends.length === 3, `Plain Enter must NOT submit after hwkb disconnect (got ${sends.length})`);
-  const softVal = await page.evaluate(() => document.querySelector(".composer-input").innerText);
-  assert(softVal.includes("soft line 1") && softVal.includes("soft line 2"), `Soft Enter must insert newline (got ${JSON.stringify(softVal)})`);
-
-  // Send button still submits in soft-keyboard mode
-  await page.click(".send-btn");
-  sends = await page.evaluate(() => (window.__swarmSent || []).filter((m) => m.action === "send"));
-  assert(sends.length === 4 && sends[3].text.includes("soft line 1"), "Send button submits in soft-keyboard mode");
-
-  // Soft keyboard open/close viewport transition still toggles keyboard-open cleanly
-  await page.evaluate(() => {
-    window.SwarmChat.receive({ type: "viewport", busyMs: 0, keyboardOpen: true, keyboardOffset: 0, settled: true });
-  });
-  assert(await page.evaluate(() => document.documentElement.classList.contains("keyboard-open")),
-    "Touch soft keyboard open must toggle html.keyboard-open");
-  await page.evaluate(() => {
-    window.SwarmChat.receive({ type: "viewport", busyMs: 0, keyboardOpen: false, keyboardOffset: 0, settled: true });
-  });
-  assert(!(await page.evaluate(() => document.documentElement.classList.contains("keyboard-open"))),
-    "Touch soft keyboard close must remove html.keyboard-open");
-
-  // Reconnect hardware keyboard dynamically -> plain Enter submits again
-  await page.evaluate(() => {
-    window.SwarmChat.receive({ type: "hardwareKeyboard", connected: true });
-  });
-  await input.click();
-  await page.keyboard.type("reconnected submit");
-  await page.keyboard.press("Enter");
-  sends = await page.evaluate(() => (window.__swarmSent || []).filter((m) => m.action === "send"));
-  assert(sends.length === 5 && sends[4].text === "reconnected submit",
-    `Reconnected hwkb Enter must submit (got ${JSON.stringify(sends[4])})`);
-
-  await page.close();
-
-  // 2. Native iPad WKWebView selection-reply pill: hidden for touch, shown above selection for mouse/trackpad
-  const nativePage = await browser.newPage({
-    viewport: { width: 1024, height: 900 },
-    colorScheme: "dark",
-    deviceScaleFactor: 2,
-  });
-  nativePage.on("pageerror", (e) => errors.push(`hwkb-native: pageerror ${e.message}`));
-  nativePage.on("console", (m) => {
-    if (m.type() === "error") errors.push(`hwkb-native: console.error ${m.text()}`);
-  });
-  await nativePage.addInitScript(() => {
-    window.__nativePosts = [];
-    window.webkit = {
-      messageHandlers: {
-        swarm: {
-          postMessage(msg) { window.__nativePosts.push(msg); },
-        },
-      },
-    };
-  });
-  await nativePage.goto(`${baseUrl}/index.html`, { waitUntil: "networkidle" });
-  await nativePage.evaluate(() => {
-    window.SwarmChat.receive({ type: "init", platform: "ios", hardwareKeyboard: true, keyboardOpen: false, keyboardOffset: 0 });
-    window.SwarmChat.receive({
-      type: "setSession",
-      sessionId: "ipad-sel-test",
-      state: "idle",
-      items: [
-        { id: "u1", ord: 1, kind: "user", text: "Check iPad selection" },
-        { id: "a1", ord: 2, kind: "agent", text: "Trackpad drag selection should reveal the floating Reply pill on iPadOS." },
-      ],
-    });
-  });
-  await nativePage.waitForTimeout(100);
-
-  // Touch selection -> pill must stay hidden (system touch callout handles Reply)
-  await nativePage.evaluate(() => {
-    const p = document.querySelector(".agent-body p");
-    p.dispatchEvent(new PointerEvent("pointerdown", { pointerType: "touch", bubbles: true }));
-    const range = document.createRange();
-    range.selectNodeContents(p);
-    const sel = window.getSelection();
-    sel.removeAllRanges();
-    sel.addRange(range);
-    document.dispatchEvent(new Event("selectionchange"));
-  });
-  await nativePage.waitForTimeout(80);
-  const touchPillHidden = await nativePage.evaluate(() => document.getElementById("selection-reply").hidden);
-  assert(touchPillHidden, "Native iPad touch selection must keep #selection-reply hidden");
-
-  // Mouse/trackpad selection -> pill must appear above selection
-  await nativePage.evaluate(() => {
-    const p = document.querySelector(".agent-body p");
-    p.dispatchEvent(new PointerEvent("pointerdown", { pointerType: "mouse", bubbles: true }));
-    const range = document.createRange();
-    range.selectNodeContents(p);
-    const sel = window.getSelection();
-    sel.removeAllRanges();
-    sel.addRange(range);
-    document.dispatchEvent(new Event("selectionchange"));
-  });
-  await nativePage.waitForSelector("#selection-reply.visible", { timeout: 3000 });
-  const mousePillPos = await nativePage.evaluate(() => {
-    const pill = document.getElementById("selection-reply").getBoundingClientRect();
-    const p = document.querySelector(".agent-body p").getBoundingClientRect();
-    return { pillBottom: Math.round(pill.bottom), textTop: Math.round(p.top), hidden: document.getElementById("selection-reply").hidden };
-  });
-  assert(!mousePillPos.hidden && mousePillPos.pillBottom <= mousePillPos.textTop + 2,
-    `Native iPad mouse/trackpad selection pill must show above selection: ${JSON.stringify(mousePillPos)}`);
-
-  await nativePage.close();
-
-  assert(errors.length === 0, `Hardware keyboard test errors:\n${errors.join("\n")}`);
-  console.log("hardware keyboard & iPad pointer tests: ALL PASSED");
-}
-
-async function runVoiceInputTest(browser, baseUrl, outDir) {
-  fs.mkdirSync(outDir, { recursive: true });
-  const errors = [];
-  const devices = [
-    { name: "iphone", platform: "ios", width: 393, height: 852 },
-    { name: "ipad", platform: "ios", width: 1180, height: 820 },
-    { name: "mac", platform: "mac", width: 980, height: 760 },
-  ];
-  const waveLevels = [0.24, 0.42, 0.68, 0.94, 0.72, 0.52, 0.86, 0.98, 0.66, 0.48, 0.79, 0.88];
-  const utterances = [
-    { text: "Summarize the streaming ASR benchmark results across all three recordings, ", definite: true },
-    { text: "and check whether the hotword list covers Swarm and Board.", definite: false },
-  ];
-  const partialText = utterances.map((u) => u.text).join("");
-  const sent = (p, action) => p.evaluate((a) => (window.__swarmSent || []).filter((m) => m.action === a), action);
-  const voiceState = (p) => p.evaluate(() => window.SwarmChat.getState().voice);
-  const setDraft = (p, text) => p.evaluate((t) => {
-    const inp = document.querySelector(".composer-input");
-    inp.textContent = t;
-    inp.dispatchEvent(new Event("input", { bubbles: true }));
-    const sel = window.getSelection();
-    if (sel && document.activeElement === inp) {
-      const r = document.createRange();
-      r.selectNodeContents(inp);
-      r.collapse(false);
-      sel.removeAllRanges();
-      sel.addRange(r);
-    }
-    window.__swarmSent = [];
-  }, text);
-
-  for (const d of devices) {
-    for (const scheme of ["light", "dark"]) {
-      const tag = `voice-${d.name}-${scheme}`;
-      const p = await browser.newPage({ viewport: { width: d.width, height: d.height }, colorScheme: scheme, deviceScaleFactor: 2 });
-      p.on("pageerror", (e) => errors.push(`${tag}: pageerror ${e.message}`));
-      p.on("console", (m) => { if (m.type() === "error") errors.push(`${tag}: console.error ${m.text()}`); });
-      await p.goto(`${baseUrl}/index.html?demo=chat&platform=${d.platform}`, { waitUntil: "networkidle" });
-      await p.waitForTimeout(200);
-
-      // Empty state shows the waveform SF Symbol on the right and hides Send.
-      const idle = await p.evaluate(() => {
-        const mic = document.querySelector(".voice-btn");
-        const send = document.querySelector(".send-btn");
-        const box = document.querySelector(".composer-box").getBoundingClientRect();
-        const mr = mic.getBoundingClientRect();
-        return {
-          visible: !mic.hidden && getComputedStyle(mic).display !== "none" && mr.width > 20,
-          sendHidden: send.hidden,
-          pinnedRight: box.right - mr.right <= 14,
-          // The composer box is .glass: anything painting past it grows the glass (build 99).
-          noOverhang: getComputedStyle(mic, "::after").content === "none" || getComputedStyle(mic, "::after").content === "normal",
-          sf: Boolean(mic.querySelector('.sf-icon[data-sf="waveform"]')),
-        };
-      });
-      assert(idle.visible && idle.sendHidden && idle.pinnedRight && idle.sf && idle.noOverhang, `${tag}: waveform button layout ${JSON.stringify(idle)}`);
-      if (scheme === "light") {
-        const f = path.join(outDir, `voice-idle-${d.name}.png`);
-        await p.screenshot({ path: f });
-        console.log("wrote", f);
-      }
-
-      // With draft text, waveform hides and the horizontal blue arrow.up Send pill takes its place;
-      // mouse-holding on non-empty input stays native (does not start voice).
-      await setDraft(p, "Existing draft");
-      const withText = await p.evaluate(() => {
-        const mic = document.querySelector(".voice-btn");
-        const send = document.querySelector(".send-btn");
-        const sr = send.getBoundingClientRect();
-        return {
-          voiceHidden: mic.hidden,
-          sendVisible: !send.hidden && !send.disabled,
-          isPill: sr.width > sr.height,
-          sfArrow: Boolean(send.querySelector('.sf-icon[data-sf="arrow.up"]')),
-        };
-      });
-      assert(withText.voiceHidden && withText.sendVisible && withText.isPill && withText.sfArrow,
-        `${tag}: non-empty draft swaps waveform for horizontal arrow.up Send pill ${JSON.stringify(withText)}`);
-      const inRect = await p.locator(".composer-input").boundingBox();
-      await p.mouse.move(inRect.x + inRect.width * 0.5, inRect.y + inRect.height * 0.5);
-      await p.mouse.down();
-      await p.waitForTimeout(500);
-      await p.mouse.up();
-      let v = await voiceState(p);
-      assert(v.phase === "idle", `${tag}: mouse-holding non-empty input must not start voice (got ${JSON.stringify(v)})`);
-
-      // Empty tap waveform: recording stays single-line until words arrive, voiceStart posted, zero horizontal jump.
-      await setDraft(p, "");
-      const boxBeforeEmpty = await p.locator(".composer-box").boundingBox();
-      await p.locator(".voice-btn").click();
-      v = await voiceState(p);
-      assert(v.phase === "recording" && v.preDraft === "", `${tag}: tap waveform must record (got ${JSON.stringify(v)})`);
-      assert((await sent(p, "voiceStart")).length === 1, `${tag}: voiceStart not posted`);
-      const boxDuringEmpty = await p.locator(".composer-box").boundingBox();
-      assert(Math.abs(boxDuringEmpty.x - boxBeforeEmpty.x) <= 0.5 && Math.abs(boxDuringEmpty.width - boxBeforeEmpty.width) <= 0.5, `${tag}: composer moved sideways`);
-      assert(Math.abs(boxDuringEmpty.height - boxBeforeEmpty.height) <= 0.5 && Math.abs(boxDuringEmpty.y - boxBeforeEmpty.y) <= 0.5,
-        `${tag}: empty recording must keep single-row capsule height: ${JSON.stringify({ before: boxBeforeEmpty, during: boxDuringEmpty })}`);
-      const bar = await p.evaluate(() => {
-        const b = document.querySelector(".composer-voice-bar");
-        const buttons = [...b.querySelectorAll("button")].map((x) => x.dataset.voiceAction);
-        return { shown: !b.hidden, buttons };
-      });
-      assert(bar.shown && JSON.stringify(bar.buttons) === JSON.stringify(["cancel", "stop", "send"]), `${tag}: recording bar ${JSON.stringify(bar)}`);
-      await p.locator('.composer-voice-bar [data-voice-action="cancel"]').click();
-
-      // With existing draft, toggleVoice (⌘D) records while keeping draft aside and shows live preview above wave bar.
-      await setDraft(p, "Existing draft");
-      await p.evaluate(() => window.SwarmChat.receive({ type: "command", name: "toggleVoice" }));
-      await p.evaluate(({ levels, text, utterances }) => {
-        for (const l of levels) window.SwarmChat.receive({ type: "voice", kind: "level", level: l });
-        window.SwarmChat.receive({ type: "voice", kind: "partial", text, utterances });
-      }, { levels: waveLevels, text: partialText, utterances });
-      await p.waitForTimeout(200);
-      const preview = await p.evaluate(() => ({
-        confirmed: document.querySelector(".composer-voice-preview .voice-confirmed")?.textContent || "",
-        pending: document.querySelector(".composer-voice-preview .voice-pending")?.textContent || "",
-        bars: [...document.querySelectorAll(".voice-wave-bar")].map((b) => b.style.transform),
-        overflow: document.documentElement.scrollWidth > window.innerWidth + 1,
-        dockBottom: Math.round(document.getElementById("composer-dock").getBoundingClientRect().bottom),
-      }));
-      assert(preview.confirmed.includes("Existing draft") && preview.confirmed.includes("benchmark") && preview.pending.includes("hotword"),
-        `${tag}: preview ${JSON.stringify(preview)}`);
-      assert(preview.bars.some((t) => t && !t.includes("0.140")), `${tag}: wave must follow levels`);
-      assert(!preview.overflow && preview.dockBottom <= d.height + 1, `${tag}: overflow or clipped dock`);
-      const fRec = path.join(outDir, `voice-recording-${d.name}-${scheme}.png`);
-      await p.screenshot({ path: fRec });
-      console.log("wrote", fRec);
-
-      // Cancel restores the draft.
-      await p.locator('.composer-voice-bar [data-voice-action="cancel"]').click();
-      const afterCancel = await p.evaluate(() => ({
-        phase: window.SwarmChat.getState().voice.phase,
-        text: document.querySelector(".composer-input").textContent,
-        cancels: (window.__swarmSent || []).filter((m) => m.action === "voiceCancel").length,
-        barHidden: document.querySelector(".composer-voice-bar").hidden,
-      }));
-      assert(afterCancel.phase === "idle" && afterCancel.text === "Existing draft" && afterCancel.cancels === 1 && afterCancel.barHidden,
-        `${tag}: cancel ${JSON.stringify(afterCancel)}`);
-
-      // Send: finalizing, then the final text (joined to the draft) is sent.
-      await setDraft(p, "Existing draft");
-      await p.evaluate(() => window.SwarmChat.receive({ type: "command", name: "toggleVoice" }));
-      await p.locator('.composer-voice-bar [data-voice-action="send"]').click();
-      v = await voiceState(p);
-      const ends = await sent(p, "voiceEnd");
-      assert(v.phase === "finalizing" && ends.length === 1 && ends[0].mode === "send", `${tag}: send ${JSON.stringify({ v, ends })}`);
-      if (scheme === "light") {
-        const f = path.join(outDir, `voice-finalizing-${d.name}.png`);
-        await p.screenshot({ path: f });
-        console.log("wrote", f);
-      }
-      await p.evaluate(() => window.SwarmChat.receive({ type: "voice", kind: "final", mode: "send", text: "run the tests." }));
-      await p.waitForTimeout(40);
-      const sends = await sent(p, "send");
-      assert(sends.length === 1 && sends[0].text === "Existing draft run the tests.", `${tag}: final send ${JSON.stringify(sends)}`);
-
-      // Stop: the final text joins the draft in the editor, nothing is sent.
-      await setDraft(p, "Existing draft");
-      await p.evaluate(() => window.SwarmChat.receive({ type: "command", name: "toggleVoice" }));
-      await p.locator('.composer-voice-bar [data-voice-action="stop"]').click();
-      v = await voiceState(p);
-      const stopEnds = (await sent(p, "voiceEnd")).filter((m) => m.mode === "stop");
-      const stopUi = await p.evaluate(() => ({
-        stopSpin: !!document.querySelector(".voice-stop .spinner"),
-        sendSpin: !!document.querySelector(".voice-send .spinner"),
-      }));
-      assert(v.phase === "finalizing" && v.finishMode === "stop" && stopEnds.length === 1 && stopUi.stopSpin && !stopUi.sendSpin,
-        `${tag}: stop ${JSON.stringify({ v, stopEnds, stopUi })}`);
-      await p.evaluate(() => window.SwarmChat.receive({ type: "voice", kind: "final", mode: "stop", text: "keep editing." }));
-      await p.waitForTimeout(40);
-      const stopped = await p.evaluate(() => ({
-        phase: window.SwarmChat.getState().voice.phase,
-        text: document.querySelector(".composer-input").textContent,
-        sends: (window.__swarmSent || []).filter((m) => m.action === "send").length,
-        barHidden: document.querySelector(".composer-voice-bar").hidden,
-      }));
-      assert(stopped.phase === "idle" && stopped.text === "Existing draft keep editing." && stopped.sends === 0 && stopped.barHidden,
-        `${tag}: stop final ${JSON.stringify(stopped)}`);
-
-      // A long transcript that keeps the recording's height: the panel stays on the window's foot
-      // (ending voice input measured the shorter idle panel in between, and it hung below, build 314).
-      await setDraft(p, "");
-      await p.locator(".voice-btn").click();
-      const longText = "Summarize the streaming ASR benchmark results across all three recordings and check the hotword list. ".repeat(3);
-      await p.evaluate((t) => window.SwarmChat.receive({ type: "voice", kind: "partial", text: t, utterances: [{ text: t, definite: true }] }), longText);
-      await p.waitForTimeout(60);
-      await p.locator('.composer-voice-bar [data-voice-action="stop"]').click();
-      // Measured in the same task as the transcript: --dock-height must already follow the text, not
-      // wait for the next frame (a headless frame can come 60 ms late, so a timed wait was flaky).
-      const foot = await p.evaluate((t) => {
-        window.SwarmChat.receive({ type: "voice", kind: "final", mode: "stop", text: t });
-        return Math.round(document.getElementById("composer-dock").getBoundingClientRect().bottom - window.innerHeight);
-      }, longText);
-      assert(Math.abs(foot) <= 1, `${tag}: after a long transcript the composer sits ${foot}px off the window's foot`);
-      // On touch alone the stop button leaves the field unfocused (no keyboard); with a keyboard (the Mac)
-      // it puts the cursor back. A tap on the wave area while empty recording stops it and goes on to edit.
-      const focusedInput = () => p.evaluate(() => document.activeElement === document.querySelector(".composer-input"));
-      assert((await focusedInput()) === (d.platform === "mac"),
-        `${tag}: the stop button focuses the field only with a keyboard`);
-      await setDraft(p, "");
-      await p.evaluate(() => document.activeElement && document.activeElement.blur());
-      await p.locator(".voice-btn").click();
-      await p.locator(".voice-center").click();
-      await p.evaluate(() => window.SwarmChat.receive({ type: "voice", kind: "final", mode: "stop", text: "edit me." }));
-      await p.waitForTimeout(40);
-      assert(await focusedInput(), `${tag}: a tap on the wave area ends recording into editing`);
-      assert((await p.evaluate(() => document.querySelector(".composer-input").getAttribute("data-placeholder"))) === "Ask anything", `${tag}: the placeholder is Ask anything`);
-      await p.evaluate(() => document.activeElement && document.activeElement.blur());
-
-      // Send Audio as Attachment: the recording path rides at the end of the sent text.
-      await setDraft(p, "");
-      await p.locator(".voice-btn").click();
-      await p.locator('.composer-voice-bar [data-voice-action="send"]').click();
-      await p.evaluate(() => window.SwarmChat.receive({ type: "voice", kind: "final", mode: "send", text: "听一下录音。", audioPath: "/u/voice/a1.wav" }));
-      await p.waitForTimeout(40);
-      const audioSend = (await sent(p, "send")).pop();
-      assert(audioSend && /^听一下录音。\n\n<voice-recording>\n[\s\S]*\/u\/voice\/a1\.wav\n[\s\S]*<\/voice-recording>$/.test(audioSend.text),
-        `${tag}: audio attachment ${JSON.stringify(audioSend)}`);
-
-      // Empty result sends nothing and puts the draft back.
-      await setDraft(p, "Keep me");
-      await p.evaluate(() => window.SwarmChat.receive({ type: "command", name: "toggleVoice" }));
-      await p.locator('.composer-voice-bar [data-voice-action="send"]').click();
-      await p.evaluate(() => window.SwarmChat.receive({ type: "voice", kind: "final", mode: "send", text: "  " }));
-      await p.waitForTimeout(40);
-      const empty = await p.evaluate(() => ({
-        text: document.querySelector(".composer-input").textContent,
-        sends: (window.__swarmSent || []).filter((m) => m.action === "send").length,
-      }));
-      assert(empty.text === "Keep me" && empty.sends === 0, `${tag}: empty final ${JSON.stringify(empty)}`);
-
-      // Errors restore the draft and show the message.
-      await setDraft(p, "Keep me");
-      await p.evaluate(() => window.SwarmChat.receive({ type: "command", name: "toggleVoice" }));
-      await p.evaluate(() => window.SwarmChat.receive({ type: "voice", kind: "error", message: "Microphone access denied" }));
-      await p.waitForTimeout(40);
-      const err = await p.evaluate(() => ({
-        phase: window.SwarmChat.getState().voice.phase,
-        text: document.querySelector(".composer-input").textContent,
-        err: document.querySelector(".composer-error")?.textContent || "",
-      }));
-      assert(err.phase === "idle" && err.text === "Keep me" && err.err === "Microphone access denied", `${tag}: error ${JSON.stringify(err)}`);
-
-      // Recordings kept on the device: a row each above the composer, retry and discard post back,
-      // and their text arriving later (no recording in progress) joins the draft and is acknowledged.
-      await setDraft(p, "Draft");
-      await p.evaluate(() => window.SwarmChat.receive({ type: "voice", kind: "drafts", items: [
-        { id: "d1", seconds: 83, state: "transcribing" },
-        { id: "d2", seconds: 125, state: "failed" },
-      ] }));
-      await p.waitForTimeout(60);
-      const rows = await p.evaluate(() => [...document.querySelectorAll(".voice-draft")].map((r) => ({
-        id: r.dataset.id,
-        text: r.textContent.replace(/\s+/g, " ").trim(),
-        buttons: [...r.querySelectorAll("[data-voice-draft]")].map((b) => b.dataset.voiceDraft),
-      })));
-      assert(rows.length === 2 && rows[0].text.includes("Recording 1:23") && rows[0].text.includes("Transcribing")
-        && rows[0].buttons.join() === "discard" && rows[1].text.includes("2:05") && rows[1].buttons.join() === "transcribe,discard",
-        `${tag}: drafts ${JSON.stringify(rows)}`);
-      {
-        const f = path.join(outDir, `voice-drafts-${d.name}-${scheme}.png`);
-        await p.screenshot({ path: f });
-        console.log(`Saved ${f}`);
-      }
-      await p.locator('.voice-draft[data-id="d2"] [data-voice-draft="transcribe"]').click();
-      await p.locator('.voice-draft[data-id="d1"] [data-voice-draft="discard"]').click();
-      const ops = (await sent(p, "voiceDraft")).map((m) => `${m.id}:${m.op}`);
-      assert(ops.join() === "d2:transcribe,d1:discard", `${tag}: draft ops ${JSON.stringify(ops)}`);
-      await p.evaluate(() => window.SwarmChat.receive({ type: "voice", kind: "final", mode: "stop", text: "找回来的话。", draftId: "d2" }));
-      await p.evaluate(() => window.SwarmChat.receive({ type: "voice", kind: "drafts", items: [] }));
-      await p.waitForTimeout(40);
-      const recovered = await p.evaluate(() => ({
-        text: document.querySelector(".composer-input").textContent,
-        rows: document.querySelectorAll(".voice-draft").length,
-        acks: (window.__swarmSent || []).filter((m) => m.action === "voiceDelivered").map((m) => m.draftId),
-        sends: (window.__swarmSent || []).filter((m) => m.action === "send").length,
-      }));
-      assert(recovered.text === "Draft找回来的话。" && recovered.rows === 0 && recovered.acks.join() === "d2" && recovered.sends === 0,
-        `${tag}: recovered final ${JSON.stringify(recovered)}`);
-
-      // Cursor insertion and selection replacement (app-bugs#37): dictating in the middle of a draft
-      // inserts at the caret (and replaces any selected range), keeping the live preview in place and
-      // leaving the caret right after the inserted text.
-      const setCaret = (start, end = start) => p.evaluate(({ s, e }) => {
-        const inp = document.querySelector(".composer-input");
-        inp.focus();
-        const node = inp.firstChild;
-        const r = document.createRange();
-        r.setStart(node, s);
-        r.setEnd(node, e);
-        const sel = window.getSelection();
-        sel.removeAllRanges();
-        sel.addRange(r);
-        document.dispatchEvent(new Event("selectionchange"));
-      }, { s: start, e: end });
-      const readCaret = () => p.evaluate(() => {
-        const inp = document.querySelector(".composer-input");
-        const sel = window.getSelection();
-        if (!sel || !sel.rangeCount || !inp.contains(sel.anchorNode)) return -1;
-        return sel.getRangeAt(0).startOffset;
-      });
-
-      // 1) Chinese mid-sentence insert via ⌘D (toggleVoice) while text exists (waveform icon is hidden).
-      await setDraft(p, "我今天去买菜");
-      await setCaret(4);
-      await p.evaluate(() => window.SwarmChat.receive({ type: "command", name: "toggleVoice" }));
-      await p.evaluate(() => window.SwarmChat.receive({ type: "voice", kind: "partial", text: "超市", utterances: [{ text: "超市", definite: false }] }));
-      const midPreview = await p.evaluate(() => document.querySelector(".composer-voice-preview")?.textContent || "");
-      assert(midPreview === "我今天去超市买菜", `${tag}: mid-cursor preview ${JSON.stringify(midPreview)}`);
-      await p.evaluate(() => window.SwarmChat.receive({ type: "command", name: "voiceEnter" }));
-      v = await voiceState(p);
-      assert(v.phase === "finalizing" && v.finishMode === "stop", `${tag}: voiceEnter command ${JSON.stringify(v)}`);
-      await p.evaluate(() => window.SwarmChat.receive({ type: "voice", kind: "final", mode: "stop", text: "超市" }));
-      await p.waitForTimeout(40);
-      const midDone = await p.evaluate(() => document.querySelector(".composer-input").textContent);
-      const midCaret = await readCaret();
-      assert(midDone === "我今天去超市买菜" && midCaret === 6,
-        `${tag}: mid-cursor final ${JSON.stringify({ midDone, midCaret })}`);
-
-      // 2) Replace selected Chinese text via ⌘D (toggleVoice) and keep caret after replacement.
-      await setDraft(p, "把红色改成蓝色");
-      await setCaret(1, 3);
-      await p.evaluate(() => window.SwarmChat.receive({ type: "command", name: "toggleVoice" }));
-      await p.evaluate(() => window.SwarmChat.receive({ type: "command", name: "voiceEnter" }));
-      await p.evaluate(() => window.SwarmChat.receive({ type: "voice", kind: "final", mode: "stop", text: "绿色" }));
-      await p.waitForTimeout(40);
-      const repDone = await p.evaluate(() => document.querySelector(".composer-input").textContent);
-      const repCaret = await readCaret();
-      assert(repDone === "把绿色改成蓝色" && repCaret === 3,
-        `${tag}: selection replace ${JSON.stringify({ repDone, repCaret })}`);
-
-      // 3) English mid-sentence insert adds single spaces cleanly, and empty final keeps selection intact.
-      await setDraft(p, "hello world");
-      await setCaret(5);
-      await p.evaluate(() => window.SwarmChat.receive({ type: "command", name: "toggleVoice" }));
-      await p.evaluate(() => window.SwarmChat.receive({ type: "command", name: "voiceEnter" }));
-      await p.evaluate(() => window.SwarmChat.receive({ type: "voice", kind: "final", mode: "stop", text: "beautiful" }));
-      await p.waitForTimeout(40);
-      const enMid = await p.evaluate(() => document.querySelector(".composer-input").textContent);
-      const enCaret = await readCaret();
-      assert(enMid === "hello beautiful world" && enCaret === 15,
-        `${tag}: English mid-insert ${JSON.stringify({ enMid, enCaret })}`);
-
-      await setDraft(p, "hello bad world");
-      await setCaret(6, 9);
-      await p.evaluate(() => window.SwarmChat.receive({ type: "command", name: "toggleVoice" }));
-      await p.evaluate(() => window.SwarmChat.receive({ type: "command", name: "voiceEnter" }));
-      await p.evaluate(() => window.SwarmChat.receive({ type: "voice", kind: "final", mode: "stop", text: "" }));
-      await p.waitForTimeout(40);
-      const emptyKeep = await p.evaluate(() => document.querySelector(".composer-input").textContent);
-      assert(emptyKeep === "hello bad world", `${tag}: empty final must keep selection ${JSON.stringify(emptyKeep)}`);
-
-      // 4) iPadOS trackpad pointer-capture regression (app-bugs#60):
-      //    - Clicking .voice-btn with mouse (including iPadOS's mouse+touch dual pointerdown) must
-      //      never call setPointerCapture on .voice-btn, and clicking .composer-voice-preview or
-      //      .composer-input afterward must work normally without triggering voiceStart.
-      //    - Defense-in-depth: a click targeted at .voice-btn whose pointer coordinates lie outside
-      //      the button (e.g. inside .composer-input) must not start dictation, while programmatic
-      //      .voice-btn.click() (keyboard / wander-click with (0,0)) still works.
-      await setDraft(p, "");
-      await p.evaluate(() => {
-        window.__captureCalls = [];
-        const orig = Element.prototype.setPointerCapture;
-        window.__origSetPointerCapture = orig;
-        Element.prototype.setPointerCapture = function (id) {
-          window.__captureCalls.push({ cls: this.className || this.tagName, id });
-          return orig.call(this, id);
-        };
-      });
-      try {
-        const pts = await p.evaluate(() => {
-          const vb = document.querySelector(".voice-btn").getBoundingClientRect();
-          const inp = document.querySelector(".composer-input").getBoundingClientRect();
-          return {
-            vb: { x: vb.left + vb.width / 2, y: vb.top + vb.height / 2 },
-            inp: { x: inp.left + inp.width / 2, y: inp.top + inp.height / 2 },
-          };
-        });
-        // Simulate iPadOS trackpad dual pointerdown (mouse id=1 + touch id=2) on .voice-btn, then click.
-        await p.evaluate(({ x, y }) => {
-          const vb = document.querySelector(".voice-btn");
-          vb.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, pointerId: 1, pointerType: "mouse", button: 0, buttons: 1, clientX: x, clientY: y }));
-          vb.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, pointerId: 2, pointerType: "touch", button: 0, buttons: 1, clientX: x, clientY: y }));
-          vb.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, pointerId: 1, pointerType: "mouse", button: 0, buttons: 0, clientX: x, clientY: y }));
-          vb.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, pointerId: 2, pointerType: "touch", button: 0, buttons: 0, clientX: x, clientY: y }));
-          vb.dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 1, button: 0, clientX: x, clientY: y }));
-        }, pts.vb);
-        v = await voiceState(p);
-        const capCalls = await p.evaluate(() => window.__captureCalls);
-        assert(capCalls.length === 0, `${tag}: .voice-btn must not call setPointerCapture ${JSON.stringify(capCalls)}`);
-        assert(v.phase === "recording", `${tag}: trackpad click on .voice-btn starts recording ${JSON.stringify(v)}`);
-        // Clicking the preview while recording stops dictation (not swallowed by hidden .voice-btn).
-        await p.mouse.click(pts.inp.x, pts.inp.y);
-        v = await voiceState(p);
-        assert(v.phase === "finalizing" && v.finishMode === "stop", `${tag}: mouse click on preview stops recording ${JSON.stringify(v)}`);
-        await p.evaluate(() => window.SwarmChat.receive({ type: "voice", kind: "final", mode: "stop", text: "" }));
-        await p.waitForTimeout(40);
-        // Subsequent mouse click on .composer-input focuses it and does NOT start voice.
-        await p.evaluate(() => { window.__swarmSent = []; document.activeElement && document.activeElement.blur(); });
-        await p.mouse.click(pts.inp.x, pts.inp.y);
-        await p.waitForTimeout(40);
-        const afterInputClick = await p.evaluate(() => ({
-          phase: window.SwarmChat.getState().voice.phase,
-          focused: document.activeElement === document.querySelector(".composer-input"),
-          starts: (window.__swarmSent || []).filter((m) => m.action === "voiceStart").length,
-        }));
-        assert(afterInputClick.phase === "idle" && afterInputClick.focused && afterInputClick.starts === 0,
-          `${tag}: clicking input after voice must focus input, not start voice ${JSON.stringify(afterInputClick)}`);
-        // Defense-in-depth: a retargeted click on .voice-btn with coordinates inside .composer-input is ignored.
-        await p.evaluate(({ x, y }) => {
-          window.__swarmSent = [];
-          const vb = document.querySelector(".voice-btn");
-          vb.dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 1, button: 0, clientX: x, clientY: y }));
-        }, pts.inp);
-        const hijacked = await p.evaluate(() => ({
-          phase: window.SwarmChat.getState().voice.phase,
-          starts: (window.__swarmSent || []).filter((m) => m.action === "voiceStart").length,
-        }));
-        assert(hijacked.phase === "idle" && hijacked.starts === 0,
-          `${tag}: out-of-bounds click on .voice-btn must be ignored ${JSON.stringify(hijacked)}`);
-        // Programmatic / keyboard click (0, 0) on .voice-btn still works.
-        await p.evaluate(() => document.querySelector(".voice-btn").click());
-        v = await voiceState(p);
-        assert(v.phase === "recording", `${tag}: programmatic .voice-btn.click() still starts recording ${JSON.stringify(v)}`);
-        await p.evaluate(() => window.SwarmChat.receive({ type: "voice", kind: "cancelled" }));
-        await p.waitForTimeout(40);
-      } finally {
-        await p.evaluate(() => {
-          if (window.__origSetPointerCapture) Element.prototype.setPointerCapture = window.__origSetPointerCapture;
-        });
-      }
-
-      if (d.platform === "mac") {
-        // Enter stops and keeps the text with the cursor at its end (even if a voice button has focus);
-        // a second Enter sends. Escape cancels, right-click opens the microphone menu.
-        await setDraft(p, "");
-        await p.locator(".voice-btn").click();
-        await p.evaluate(() => document.querySelector('.composer-voice-bar [data-voice-action="cancel"]')?.focus());
-        await p.keyboard.press("Enter");
-        v = await voiceState(p);
-        assert(v.phase === "finalizing" && v.finishMode === "stop", `${tag}: Enter ${JSON.stringify(v)}`);
-        await p.evaluate(() => window.SwarmChat.receive({ type: "voice", kind: "final", mode: "stop", text: "dictated" }));
-        await p.waitForTimeout(40);
-        const afterEnter = await p.evaluate(() => ({
-          text: document.querySelector(".composer-input").textContent,
-          focused: document.activeElement === document.querySelector(".composer-input"),
-          sends: (window.__swarmSent || []).filter((m) => m.action === "send").length,
-        }));
-        assert(afterEnter.text === "dictated" && afterEnter.focused && afterEnter.sends === 0,
-          `${tag}: Enter keeps the text in a focused field ${JSON.stringify(afterEnter)}`);
-        // With the cursor elsewhere, Enter sends the waiting draft.
-        await p.evaluate(() => document.activeElement && document.activeElement.blur());
-        await p.keyboard.press("Enter");
-        await p.waitForTimeout(40);
-        const unfocusedSends = await sent(p, "send");
-        assert(unfocusedSends.length === 1, `${tag}: Enter with no field focused sends ${JSON.stringify(unfocusedSends)}`);
-        await setDraft(p, "Keep on Esc");
-        await p.evaluate(() => window.SwarmChat.receive({ type: "command", name: "toggleVoice" }));
-        await p.keyboard.press("Escape");
-        await p.waitForTimeout(40);
-        const esc = await p.evaluate(() => ({
-          phase: window.SwarmChat.getState().voice.phase,
-          text: document.querySelector(".composer-input").textContent,
-          focused: document.activeElement === document.querySelector(".composer-input"),
-        }));
-        assert(esc.phase === "idle" && esc.text === "Keep on Esc" && esc.focused,
-          `${tag}: Escape cancels and returns focus ${JSON.stringify(esc)}`);
-        // Native voiceCancel command (Mac Catalyst / iPadOS Escape monitor while blurred) does the same.
-        await setDraft(p, "Keep on native Esc");
-        await p.evaluate(() => window.SwarmChat.receive({ type: "command", name: "toggleVoice" }));
-        await p.evaluate(() => {
-          document.activeElement && document.activeElement.blur();
-          window.SwarmChat.receive({ type: "command", name: "voiceCancel" });
-        });
-        await p.waitForTimeout(40);
-        const nativeEsc = await p.evaluate(() => ({
-          phase: window.SwarmChat.getState().voice.phase,
-          text: document.querySelector(".composer-input").textContent,
-          focused: document.activeElement === document.querySelector(".composer-input"),
-        }));
-        assert(nativeEsc.phase === "idle" && nativeEsc.text === "Keep on native Esc" && nativeEsc.focused,
-          `${tag}: native voiceCancel cancels and restores focus ${JSON.stringify(nativeEsc)}`);
-        await setDraft(p, "");
-        await p.locator(".voice-btn").click({ button: "right" });
-        const menus = await sent(p, "voiceInputMenu");
-        v = await voiceState(p);
-        assert(menus.length === 1 && v.phase === "idle", `${tag}: right-click ${JSON.stringify({ menus, v })}`);
-      }
-
-      // 5) Press-and-hold composer three-way magnetic snap (Design A, pure icons matching existing sizes):
-      //    left = stop & keep text, right = send, outside (above/sides) = cancel.
-      await setDraft(p, "Existing draft");
-      await p.evaluate(() => { document.activeElement && document.activeElement.blur(); window.__swarmSent = []; });
-      const holdBox = await p.locator(".composer-box").boundingBox();
-      const splitX = holdBox.x + holdBox.width * 0.5;
-      const midY = holdBox.y + holdBox.height * 0.5;
-
-      // Native voiceGesture began on right side -> hold mode, send zone, stop moved to left edge, zero extra text labels.
-      await p.evaluate(({ x, y }) => window.SwarmChat.receive({ type: "voiceGesture", phase: "began", x, y }),
-        { x: splitX + 40, y: midY });
-      await p.evaluate(({ levels, text, utterances }) => {
-        for (const l of levels) window.SwarmChat.receive({ type: "voice", kind: "level", level: l });
-        window.SwarmChat.receive({ type: "voice", kind: "partial", text, utterances });
-      }, { levels: waveLevels, text: partialText, utterances });
-      await p.waitForTimeout(80);
-      const holdSendState = await p.evaluate(() => {
-        const box = document.querySelector(".composer-box");
-        const stopBtn = box.querySelector(".voice-stop");
-        const sendBtn = box.querySelector(".voice-send");
-        const cancelInBar = box.querySelector(".voice-cancel");
-        const cancelFloat = document.querySelector(".voice-cancel-float");
-        const stopR = stopBtn.getBoundingClientRect();
-        const sendR = sendBtn.getBoundingClientRect();
-        return {
-          voice: window.SwarmChat.getState().voice,
-          holdClass: box.classList.contains("voice-hold"),
-          zoneAttr: box.dataset.voiceZone,
-          cancelHiddenInBar: getComputedStyle(cancelInBar).display === "none",
-          stopOnLeft: stopR.left < sendR.left - 40,
-          stopText: stopBtn.textContent.trim(),
-          sendText: sendBtn.textContent.trim(),
-          cancelFloatText: cancelFloat ? cancelFloat.textContent.trim() : "",
-          sendSnapped: sendBtn.classList.contains("snapped"),
-          stopDimmed: stopBtn.classList.contains("dimmed"),
-          boxH: Math.round(box.getBoundingClientRect().height),
-        };
-      });
-      assert(holdSendState.holdClass && holdSendState.voice.interaction === "hold" && holdSendState.voice.zone === "send"
-        && holdSendState.cancelHiddenInBar && holdSendState.stopOnLeft
-        && holdSendState.stopText === "" && holdSendState.sendText === "" && holdSendState.cancelFloatText === ""
-        && holdSendState.sendSnapped && holdSendState.stopDimmed,
-        `${tag}: hold-send layout ${JSON.stringify(holdSendState)}`);
-      if (d.name !== "ipad") {
-        await p.screenshot({ path: path.join(outDir, `voice-hold-send-${d.name}-${scheme}.png`) });
-      }
-
-      // Drag left past hysteresis (splitX - 14) -> snaps to stop; moving back to splitX + 6 stays stop; splitX + 20 snaps back to send.
-      await p.evaluate(({ x, y }) => window.SwarmChat.receive({ type: "voiceGesture", phase: "changed", x, y }),
-        { x: splitX - 24, y: midY });
-      await p.waitForTimeout(60);
-      assert((await voiceState(p)).zone === "stop", `${tag}: drag left must snap to stop`);
-      if (d.name !== "ipad") {
-        await p.screenshot({ path: path.join(outDir, `voice-hold-stop-${d.name}-${scheme}.png`) });
-      }
-      await p.evaluate(({ x, y }) => window.SwarmChat.receive({ type: "voiceGesture", phase: "changed", x, y }),
-        { x: splitX + 6, y: midY });
-      assert((await voiceState(p)).zone === "stop", `${tag}: within hysteresis band must hold stop`);
-      await p.evaluate(({ x, y }) => window.SwarmChat.receive({ type: "voiceGesture", phase: "changed", x, y }),
-        { x: splitX + 22, y: midY });
-      assert((await voiceState(p)).zone === "send", `${tag}: past hysteresis must snap back to send`);
-
-      // Drag above current composer box -> cancel zone, floating pure-icon circle appears without changing --dock-height.
-      const curHoldBox = await p.locator(".composer-box").boundingBox();
-      const dockHBeforeCancel = await p.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue("--dock-height").trim());
-      await p.evaluate(({ x, y }) => window.SwarmChat.receive({ type: "voiceGesture", phase: "changed", x, y }),
-        { x: splitX, y: curHoldBox.y - 40 });
-      await p.waitForTimeout(80);
-      const cancelFloatState = await p.evaluate(() => {
-        const cf = document.querySelector(".voice-cancel-float");
-        return {
-          zone: window.SwarmChat.getState().voice.zone,
-          visible: cf && !cf.hidden && cf.classList.contains("visible"),
-          engaged: cf && cf.classList.contains("engaged"),
-          text: cf ? cf.textContent.trim() : "",
-          dockH: getComputedStyle(document.documentElement).getPropertyValue("--dock-height").trim(),
-        };
-      });
-      assert(cancelFloatState.zone === "cancel" && cancelFloatState.visible && cancelFloatState.engaged
-        && cancelFloatState.text === "" && cancelFloatState.dockH === dockHBeforeCancel,
-        `${tag}: hold-cancel float ${JSON.stringify({ cancelFloatState, dockHBeforeCancel })}`);
-      if (d.name !== "ipad") {
-        await p.screenshot({ path: path.join(outDir, `voice-hold-cancel-${d.name}-${scheme}.png`) });
-      }
-      await p.evaluate(({ x, y }) => window.SwarmChat.receive({ type: "voiceGesture", phase: "ended", x, y }),
-        { x: splitX, y: curHoldBox.y - 40 });
-      await p.waitForTimeout(40);
-      const afterHoldCancel = await p.evaluate(() => ({
-        phase: window.SwarmChat.getState().voice.phase,
-        text: document.querySelector(".composer-input").textContent,
-        cancels: (window.__swarmSent || []).filter((m) => m.action === "voiceCancel").length,
-      }));
-      assert(afterHoldCancel.phase === "idle" && afterHoldCancel.text === "Existing draft" && afterHoldCancel.cancels === 1,
-        `${tag}: hold cancel restores draft ${JSON.stringify(afterHoldCancel)}`);
-
-      // Hold release on left -> stop & keep text in editor; hold release on right -> direct send.
-      await setDraft(p, "Existing draft");
-      await p.evaluate(({ x, y }) => window.SwarmChat.receive({ type: "voiceGesture", phase: "began", x, y }),
-        { x: splitX - 50, y: midY });
-      assert((await voiceState(p)).zone === "stop", `${tag}: initial touchdown well left snaps to stop`);
-      await p.evaluate(({ x, y }) => window.SwarmChat.receive({ type: "voiceGesture", phase: "ended", x, y }),
-        { x: splitX - 50, y: midY });
-      await p.evaluate(() => window.SwarmChat.receive({ type: "voice", kind: "final", mode: "stop", text: "kept from hold." }));
-      await p.waitForTimeout(40);
-      const afterHoldStop = await p.evaluate(() => ({
-        text: document.querySelector(".composer-input").textContent,
-        focused: document.activeElement === document.querySelector(".composer-input"),
-        sends: (window.__swarmSent || []).filter((m) => m.action === "send").length,
-      }));
-      assert(afterHoldStop.text === "Existing draft kept from hold." && afterHoldStop.sends === 0
-        && afterHoldStop.focused === (d.platform === "mac"),
-        `${tag}: hold stop keeps text ${JSON.stringify(afterHoldStop)}`);
-
-      // app-bugs#187: after voice stop writes text while input is unfocused, tapping trailing blank space
-      // on the right must put the caret at the end (even if WKWebView collapses initial focus to offset 0),
-      // while tapping the middle of the text still places the caret in the middle.
-      await setDraft(p, "");
-      await p.evaluate(() => { document.activeElement && document.activeElement.blur(); });
-      await p.evaluate(({ x, y }) => window.SwarmChat.receive({ type: "voiceGesture", phase: "began", x, y }),
-        { x: splitX - 50, y: midY });
-      await p.evaluate(({ x, y }) => window.SwarmChat.receive({ type: "voiceGesture", phase: "ended", x, y }),
-        { x: splitX - 50, y: midY });
-      await p.evaluate(() => window.SwarmChat.receive({ type: "voice", kind: "final", mode: "stop", text: "你好世界测试一下" }));
-      await p.waitForTimeout(40);
-      await p.evaluate(() => { document.activeElement && document.activeElement.blur(); });
-      const caretRightResult = await p.evaluate(() => {
-        const el = document.querySelector(".composer-input");
-        const box = el.getBoundingClientRect();
-        const r = document.createRange();
-        r.selectNodeContents(el);
-        const textRect = r.getClientRects()[0];
-        const tapX = Math.min(box.right - 8, textRect.right + 40);
-        const tapY = textRect.top + textRect.height / 2;
-        el.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, clientX: tapX, clientY: tapY, pointerType: "touch" }));
-        // Simulate iOS WKWebView collapsing initial selection to offset 0 on focus before click.
-        el.focus();
-        const sel = window.getSelection();
-        const z = document.createRange();
-        z.setStart(el.firstChild, 0);
-        z.collapse(true);
-        sel.removeAllRanges();
-        sel.addRange(z);
-        el.dispatchEvent(new MouseEvent("click", { bubbles: true, clientX: tapX, clientY: tapY }));
-        const cur = sel.getRangeAt(0);
-        const pre = document.createRange();
-        pre.selectNodeContents(el);
-        pre.setEnd(cur.startContainer, cur.startOffset);
-        return { textLen: el.textContent.length, caret: pre.toString().length };
-      });
-      assert(caretRightResult.caret === caretRightResult.textLen,
-        `${tag}: tapping trailing blank space after voice stop must place caret at end ${JSON.stringify(caretRightResult)}`);
-
-      // Tapping the middle of the unfocused text keeps the caret in the middle (not forced to end).
-      await p.evaluate(() => { document.activeElement && document.activeElement.blur(); });
-      const caretMidResult = await p.evaluate(() => {
-        const el = document.querySelector(".composer-input");
-        const r = document.createRange();
-        r.selectNodeContents(el);
-        const textRect = r.getClientRects()[0];
-        const tapX = textRect.left + textRect.width * 0.5;
-        const tapY = textRect.top + textRect.height / 2;
-        el.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, clientX: tapX, clientY: tapY, pointerType: "touch" }));
-        el.focus();
-        const sel = window.getSelection();
-        const z = document.createRange();
-        z.setStart(el.firstChild, 0);
-        z.collapse(true);
-        sel.removeAllRanges();
-        sel.addRange(z);
-        el.dispatchEvent(new MouseEvent("click", { bubbles: true, clientX: tapX, clientY: tapY }));
-        const cur = sel.getRangeAt(0);
-        const pre = document.createRange();
-        pre.selectNodeContents(el);
-        pre.setEnd(cur.startContainer, cur.startOffset);
-        return { textLen: el.textContent.length, caret: pre.toString().length };
-      });
-      assert(caretMidResult.caret > 0 && caretMidResult.caret < caretMidResult.textLen,
-        `${tag}: tapping middle of text must place caret in middle ${JSON.stringify(caretMidResult)}`);
-
-      // Web pointer press-and-hold on empty input (280 ms) starts hold voice and releases to send.
-      await setDraft(p, "");
-      await p.evaluate(() => { document.activeElement && document.activeElement.blur(); window.__swarmSent = []; });
-      await p.waitForTimeout(80);
-      const emptyBox = await p.locator(".composer-input").boundingBox();
-      await p.mouse.move(emptyBox.x + emptyBox.width * 0.75, emptyBox.y + emptyBox.height * 0.5);
-      await p.mouse.down();
-      await p.waitForFunction(() => window.SwarmChat.getState().voice.phase === "recording", null, { timeout: 1500 });
-      v = await voiceState(p);
-      assert(v.phase === "recording" && v.interaction === "hold" && v.zone === "send",
-        `${tag}: mouse hold on empty input starts hold voice ${JSON.stringify(v)}`);
-      await p.mouse.up();
-      await p.evaluate(() => window.SwarmChat.receive({ type: "voice", kind: "final", mode: "send", text: "sent from empty hold." }));
-      await p.waitForTimeout(40);
-      const emptyHoldSends = await sent(p, "send");
-      assert(emptyHoldSends.length === 1 && emptyHoldSends[0].text === "sent from empty hold.",
-        `${tag}: empty input hold send ${JSON.stringify(emptyHoldSends)}`);
-
-      await p.close();
-    }
-  }
-
-  // app-bugs#215: with the native WKWebView bridge active (isNative=true), transient --vv-top shifts
-  // during session-switch scroll jumps (+8157px / -126px) must never pollute voiceMetrics rects or
-  // hold-zone geometry, and resetting --vv-top via swarm:viewport keeps synced rects at stable visual Y.
-  {
-    const np = await browser.newPage({ viewport: { width: 393, height: 852 }, colorScheme: "light", deviceScaleFactor: 2 });
-    np.on("pageerror", (e) => errors.push(`voice-vv-top: pageerror ${e.message}`));
-    np.on("console", (m) => { if (m.type() === "error") errors.push(`voice-vv-top: console.error ${m.text()}`); });
-    await np.addInitScript(() => {
-      window.__swarmSent = [];
-      window.webkit = { messageHandlers: { swarm: { postMessage: (m) => window.__swarmSent.push(m) } } };
-    });
-    await np.goto(`${baseUrl}/index.html`, { waitUntil: "networkidle" });
-    await np.evaluate(() => {
-      window.SwarmChat.receive({ type: "init", platform: "ios", hardwareKeyboard: false });
-      window.SwarmChat.receive({ type: "setSession", sessionId: "vv-test", state: "idle", working: false, hasOlder: false, items: [] });
-    });
-    await np.waitForTimeout(160);
-    const baseBox = await np.locator(".composer-box").boundingBox();
-    const baseY = Math.round(baseBox.y);
-    const vvCheck = await np.evaluate(async (expectedY) => {
-      const root = document.documentElement;
-      const waitRaf = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-      const lastMetrics = () => (window.__swarmSent || []).filter((m) => m.action === "voiceMetrics").pop() || null;
-
-      // 1. Force a fresh baseline voiceMetrics (toggle recording -> cancelled so dedup key resets).
-      window.__swarmSent = [];
-      window.SwarmChat.receive({ type: "voiceGesture", phase: "began", x: 100, y: expectedY + 20 });
-      await waitRaf();
-      window.SwarmChat.receive({ type: "voiceGesture", phase: "cancelled", x: 0, y: 0 });
-      await waitRaf();
-      const baseline = lastMetrics();
-
-      // 2. Simulate +8157px scroll_jump transient --vv-top and force a voiceMetrics sync.
-      window.__swarmSent = [];
-      root.style.setProperty("--vv-top", "8157px");
-      window.dispatchEvent(new Event("swarm:viewport"));
-      window.SwarmChat.receive({ type: "voiceGesture", phase: "began", x: 100, y: expectedY + 20 });
-      const zoneUnderPositiveVv = window.SwarmChat.getState().voice.zone;
-      await waitRaf();
-      window.SwarmChat.receive({ type: "voiceGesture", phase: "cancelled", x: 0, y: 0 });
-      await waitRaf();
-      const posMetrics = lastMetrics();
-
-      // 3. Simulate -126px short-session scroll_jump transient --vv-top and force a voiceMetrics sync.
-      window.__swarmSent = [];
-      root.style.setProperty("--vv-top", "-126px");
-      window.dispatchEvent(new Event("swarm:viewport"));
-      window.SwarmChat.receive({ type: "voiceGesture", phase: "began", x: 100, y: expectedY + 20 });
-      await waitRaf();
-      window.SwarmChat.receive({ type: "voiceGesture", phase: "cancelled", x: 0, y: 0 });
-      await waitRaf();
-      const negMetrics = lastMetrics();
-
-      // 4. Reset --vv-top to 0px and emit swarm:viewport.
-      root.style.setProperty("--vv-top", "0px");
-      window.dispatchEvent(new Event("swarm:viewport"));
-      await waitRaf();
-      // 5. Focused non-empty single-row capsule must STILL report a hold rect (excluding .send-btn)
-      //    so long-press dictation works while editing text, and drop canHold while text is selected.
-      window.__swarmSent = [];
-      const inp = document.querySelector(".composer-input");
-      inp.focus();
-      inp.textContent = "编辑中的文字";
-      inp.dispatchEvent(new Event("input", { bubbles: true }));
-      await waitRaf();
-      const focusedWithText = lastMetrics();
-      const selR = document.createRange();
-      selR.setStart(inp.firstChild, 0);
-      selR.setEnd(inp.firstChild, 3);
-      const selObj = window.getSelection();
-      selObj.removeAllRanges();
-      selObj.addRange(selR);
-      document.dispatchEvent(new Event("selectionchange"));
-      await waitRaf();
-      const withSelection = lastMetrics();
-      selObj.removeAllRanges();
-      return {
-        expectedY,
-        baseRectY: baseline?.rects?.[0]?.y ?? null,
-        posRectY: posMetrics?.rects?.[0]?.y ?? null,
-        posExclY: posMetrics?.excluded?.[0]?.y ?? null,
-        negRectY: negMetrics?.rects?.[0]?.y ?? null,
-        zoneUnderPositiveVv,
-        focusedHoldable: Boolean(focusedWithText?.canHold && focusedWithText?.rects?.length === 1 && focusedWithText?.excluded?.length >= 1),
-        selectionDisablesHold: Boolean(withSelection && !withSelection.canHold),
-      };
-    }, baseY);
-    assert(
-      vvCheck.baseRectY !== null &&
-      Math.abs(vvCheck.baseRectY - baseY) <= 2 &&
-      Math.abs(vvCheck.posRectY - baseY) <= 2 &&
-      Math.abs(vvCheck.negRectY - baseY) <= 2 &&
-      (vvCheck.posExclY === null || Math.abs(vvCheck.posExclY - baseY) <= 120) &&
-      vvCheck.zoneUnderPositiveVv !== "cancel" &&
-      vvCheck.focusedHoldable &&
-      vvCheck.selectionDisablesHold,
-      `voice-vv-top & focused-text hold metrics check failed: ${JSON.stringify(vvCheck)}`
-    );
-    await np.close();
-  }
-
-  assert(errors.length === 0, `Voice input test errors:\n${errors.join("\n")}`);
-  console.log("voice input tests: ALL PASSED");
-}
-
 async function launchBrowser() {
   if (process.env.WEBKIT) return await playwright.webkit.launch();
   try {
@@ -8870,176 +7991,6 @@ async function runChecklistTest(browser, baseUrl) {
   console.log("checklist test: PASSED");
 }
 
-// The Board pane and the Overview map (index.html?mode=board, Web/board.js): the map as the page with
-// flows, hover cards, focus and positions that hold still; the Board as posts by day newest first,
-// open in place, #seq jumps, and a new post arriving as an append.
-async function runBoardPaneTest(browser, baseUrl) {
-  const now = new Date();
-  const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
-  const at = (minAgo) => {
-    const raw = now.getTime() - minAgo * 60000;
-    const d = new Date(minAgo < 60 ? Math.max(todayStart, raw) : raw);
-    const p = (n) => String(n).padStart(2, "0");
-    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:00`;
-  };
-  const board = [
-    { seq: 1, agent: "coordinator", kind: "brief", text: "@alpha Build the parser.\n\nDetails follow.", time: at(3000) },
-    { seq: 2, agent: "alpha", text: "@coordinator [done] Parser done.\n\nSecond paragraph with more.", time: at(2990) },
-    { seq: 3, agent: "coordinator", text: "@beta Review #2 please.", time: at(30) },
-    { seq: 4, agent: "beta", text: "@alpha One question about `#2` and #2.", time: at(20) },
-  ];
-  const ts = Math.floor(now.getTime() / 1000);
-  const members = [
-    { name: "alpha", state: "working", conversation: "c-alpha", recent: [
-      { kind: "thought", text: "The tokenizer needs a lookahead.", ts: ts - 120 },
-      { kind: "tool", text: "Running pytest -q", icon: "terminal", ts: ts - 30, running: true },
-    ] },
-    { name: "beta", state: "waiting", conversation: "c-beta", activity: "Waiting for alpha", recent: [] },
-    { name: "gamma", state: "killed", conversation: "c-gamma" },
-  ];
-  const coordinator = { name: "coordinator", conversation: "sw", state: "waiting" };
-
-  // ---- The map (Overview): the whole page, the live members in one row, lines on rails, flows, focus.
-  {
-    const page = await webkitPage(browser, { viewport: { width: 393, height: 112 } });
-    const errors = [];
-    page.on("pageerror", (e) => errors.push(e.message));
-    await page.goto(`${baseUrl}/index.html?mode=board&demo=none&platform=ios`);
-    await page.waitForFunction(() => window.SwarmChat && window.SwarmBoard);
-    const send = (m) => page.evaluate((x) => window.SwarmChat.receive(x), Object.assign({ view: "map" }, m));
-    await send({ type: "setBoard", swarm: { id: "sw", members, board, channels: [], frames: [] }, coordinator });
-    await page.waitForTimeout(200);
-    const look = () => page.evaluate(() => {
-      const nodes = [...document.querySelectorAll(".bg-node")].map((e) => ({ name: e.dataset.boardMember, x: parseFloat(e.style.left), y: parseFloat(e.style.top) }));
-      nodes.sort((p, q) => p.x - q.x);
-      return {
-        row: nodes.map((n) => n.name).join(","),
-        ys: [...new Set(nodes.map((n) => n.y))],
-        gaps: [...new Set(nodes.slice(1).map((n, i) => Math.round(n.x - nodes[i].x)))],
-        mid: Math.round((nodes[0].x + nodes[nodes.length - 1].x) / 2),
-        box: (() => { const b = document.querySelector(".bg").getBoundingClientRect(); return [Math.round(b.width), Math.round(b.height)]; })(),
-        edges: [...document.querySelectorAll(".bg-edge")].map((e) => e.dataset.k).sort(),
-        // Each line with the side of the row it runs on, and how close it comes to the row's middle.
-        sides: [...document.querySelectorAll(".bg-edge")].map((e) => { const b = e.getBBox(); return `${e.dataset.k} ${b.y + b.height < nodes[0].y ? "up" : b.y > nodes[0].y ? "down" : "across"}`; }).sort().join(),
-        near: Math.min(...[...document.querySelectorAll(".bg-edge")].map((e) => { const b = e.getBBox(); return Math.min(Math.abs(b.y - nodes[0].y), Math.abs(b.y + b.height - nodes[0].y)); })),
-        widths: [...new Set([...document.querySelectorAll(".bg-edge")].map((e) => getComputedStyle(e).strokeWidth))],
-        flows: [...document.querySelectorAll(".bg-flow")].map((e) => e.dataset.k),
-        list: document.querySelectorAll("[data-board-seq]").length,
-        scroll: [document.documentElement.scrollHeight > window.innerHeight + 1, document.documentElement.scrollWidth > window.innerWidth + 1],
-      };
-    });
-    let r = await look();
-    // gamma is stopped, so it is not in the row; alpha and beta both belong right of the coordinator.
-    assert(r.row === "coordinator,alpha,beta" && r.ys.length === 1 && r.ys[0] === 56 && r.gaps.join() === "48", `the row: ${JSON.stringify(r)}`);
-    assert(r.box[0] === 393 && r.box[1] === 112 && !r.scroll[0] && !r.scroll[1] && r.list === 0 && r.mid === 197, `the map is the page, the row centred: ${JSON.stringify(r)}`);
-    assert(r.edges.join() === "alpha beta,alpha coordinator" && r.sides === "alpha beta down,alpha coordinator up" && r.widths.join() === "1.5px" && r.near >= 8 && r.near <= 20,
-      `the lines form a tree, the coordinator's above the row and the workers' below, each stopping short of its marks: ${JSON.stringify(r)}`);
-    // alpha works on beta's question (#4, after alpha's own last post #2).
-    assert(r.flows.join(",") === "alpha beta", `flow to alpha: ${JSON.stringify(r)}`);
-    // Tap a member: it and its lines stay lit; tap empty space: all lit again. Nothing moves.
-    await page.click('.bg-node[data-board-member="beta"]');
-    const focus = await page.evaluate(() => ({
-      focus: document.querySelector(".bg").classList.contains("focus"),
-      on: [...document.querySelectorAll(".bg-node.on")].map((e) => e.dataset.boardMember).sort().join(","),
-      sent: (window.__swarmSent || []).filter((m) => m.action === "mapSelect").map((m) => m.name).join(","),
-    }));
-    assert(focus.focus && focus.on === "alpha,beta,coordinator" && focus.sent === "beta", `focus: ${JSON.stringify(focus)}`);
-    await page.mouse.click(4, 4);
-    assert(!(await page.$(".bg.focus")), "focus cleared");
-    assert((await look()).row === r.row, "focus keeps the row");
-    // Subagents are their parent's hollow clones on its corner: no place in the row, no lines.
-    const subs = [
-      { name: "Backend Perf Engineer", kind: "subagent", parent: "coordinator", state: "working", conversation: "c-s1" },
-      { name: "Log Auditor", kind: "subagent", parent: "coordinator", state: "working" },
-      { name: "Dataset Checker", kind: "subagent", parent: "alpha", state: "working", conversation: "c-s3" },
-    ];
-    await send({ type: "setBoard", swarm: { id: "sw", members: members.concat(subs), board, channels: [], frames: [] }, coordinator });
-    await page.waitForTimeout(100);
-    const withSubs = await look();
-    const clones = await page.evaluate(() => [...document.querySelectorAll(".bg-node")].map((n) =>
-      `${n.dataset.boardMember}:${n.querySelectorAll(".bg-clone svg.bloub[data-hollow]").length}`).sort().join());
-    assert(withSubs.row === r.row && withSubs.edges.join() === r.edges.join() && clones === "alpha:1,beta:0,coordinator:2",
-      `subagents ride on their parents: ${clones} ${JSON.stringify(withSubs)}`);
-    await send({ type: "setBoard", swarm: { id: "sw", members, board, channels: [], frames: [] }, coordinator });
-    await page.waitForTimeout(100);
-    if (process.env.SHOTS) {
-      await send({ type: "setBoard", swarm: { id: "sw", members: members.concat(subs), board, channels: [], frames: [] }, coordinator });
-      await page.waitForTimeout(150);
-      await page.screenshot({ path: path.join(process.argv[2] || ".", "map-subagents.png") });
-      await send({ type: "setBoard", swarm: { id: "sw", members, board, channels: [], frames: [] }, coordinator });
-      await page.waitForTimeout(100);
-    }
-    const idle = members.map((m) => (m.name === "alpha" ? Object.assign({}, m, { state: "waiting" }) : m));
-    await send({ type: "setBoard", append: true, swarm: { id: "sw", members: idle, board: [{ seq: 5, agent: "alpha", text: "@coordinator hi", time: at(1) }], channels: [], frames: [] }, coordinator });
-    r = await look();
-    assert(r.flows.length === 0 && r.row === "coordinator,alpha,beta", `alpha answered and waits, nothing flows: ${JSON.stringify(r)}`);
-    // A newcomer joins its side; nobody changes sides or order.
-    await send({ type: "setBoard", append: true, swarm: { id: "sw", members: members.concat([{ name: "delta", state: "working", conversation: "c-delta" }]), board: [{ seq: 6, agent: "coordinator", text: "@delta hello", time: at(1) }], channels: [], frames: [] }, coordinator });
-    r = await look();
-    assert(r.row === "coordinator,alpha,beta,delta" && r.flows.includes("coordinator delta") && r.sides.includes("coordinator delta up"), `a new member joins at the end, its brief flows along the rail: ${JSON.stringify(r)}`);
-    // A crowd: the row grows to both sides, wider than the page, which then scrolls sideways only.
-    const crowd = ["e1", "e2", "e3", "e4", "e5", "e6", "e7"].map((name) => ({ name, state: "working", conversation: `c-${name}` }));
-    await send({ type: "setBoard", append: true, swarm: { id: "sw", members: members.concat([{ name: "delta", state: "working", conversation: "c-delta" }], crowd), board: crowd.map((m, i) => ({ seq: 7 + i, agent: "coordinator", text: `@${m.name} go`, time: at(1) })), channels: [], frames: [] }, coordinator });
-    r = await look();
-    assert(r.row === "e6,e4,e2,coordinator,alpha,beta,delta,e1,e3,e5,e7" && r.box[0] > 393 && !r.scroll[0] && r.scroll[1], `a crowd: ${JSON.stringify(r)}`);
-    const inBox = await page.evaluate(() => [...document.querySelectorAll(".bg-edge")].every((e) => { const b = e.getBBox(); return b.y >= 2 && b.y + b.height <= 110; }));
-    assert(inBox, "every line stays inside the strip");
-    assert(!errors.length, `page errors: ${errors}`);
-    await page.close();
-  }
-
-  // ---- The Board: every message by day, newest first, opened in place.
-  const page = await webkitPage(browser, { viewport: { width: 393, height: 852 } });
-  const errors = [];
-  page.on("pageerror", (e) => errors.push(e.message));
-  await page.goto(`${baseUrl}/index.html?mode=board&demo=none&platform=ios`);
-  await page.waitForFunction(() => window.SwarmChat && window.SwarmBoard);
-  const send = (m) => page.evaluate((x) => window.SwarmChat.receive(x), m);
-  await send({ type: "setBoard", swarm: { id: "sw", members, board, channels: [], frames: [] }, coordinator });
-  await page.waitForTimeout(200);
-  const look = () => page.evaluate(() => ({
-    graph: document.querySelectorAll(".bg").length,
-    seqs: [...document.querySelectorAll("[data-board-seq]")].map((e) => +e.dataset.boardSeq),
-    days: [...document.querySelectorAll(".time-sep")].map((e) => e.textContent),
-    open: [...document.querySelectorAll(".bm.open")].map((e) => +e.dataset.boardSeq),
-    overflow: document.documentElement.scrollWidth > window.innerWidth + 1,
-  }));
-  let r = await look();
-  assert(r.graph === 0, "the Board has no map");
-  assert(r.seqs.join(",") === "4,3,2,1" && r.days[0] === "Today", `newest first by day: ${JSON.stringify(r)}`);
-  assert(!r.overflow, "horizontal overflow");
-  const head4 = await page.textContent('[data-board-seq="4"] .bm-head');
-  assert(/beta/.test(head4) && /alpha/.test(head4), `who to whom: ${head4}`);
-  // Open in place: full text, #seq links outside code only.
-  await page.click('[data-board-seq="4"] .bm-body');
-  r = await look();
-  assert(r.open.join(",") === "4", `opened: ${r.open}`);
-  const links = await page.$$eval('[data-board-seq="4"] a[href^="#seq-"]', (as) => as.map((a) => a.getAttribute("href")));
-  assert(links.join(",") === "#seq-2", `seq links: ${links}`);
-  assert(/`|\]\(/.test(await page.textContent('[data-board-seq="4"] code')) === false, "code untouched");
-  await page.click('[data-board-seq="4"] a[href="#seq-2"]');
-  await page.waitForTimeout(100);
-  r = await look();
-  assert(r.open.includes(2), `jump opens #2: ${r.open}`);
-  // The open message closes from its header, not from its body.
-  await page.click('[data-board-seq="4"] .bm-body');
-  assert((await look()).open.includes(4), "body tap keeps it open");
-  await page.click('[data-board-seq="4"] .bm-time');
-  assert(!(await look()).open.includes(4), "header tap closes it");
-  // A new post comes as an append.
-  await send({ type: "setBoard", append: true, swarm: { id: "sw", members, board: [{ seq: 5, agent: "alpha", text: "@coordinator hi", time: at(1) }], channels: [], frames: [] }, coordinator });
-  r = await look();
-  assert(r.seqs.join(",") === "5,4,3,2,1", `append: ${r.seqs}`);
-  // A member chip in a header opens that member.
-  await page.evaluate(() => { window.__swarmSent = []; });
-  await page.click('[data-board-seq="5"] [data-open-member="c-alpha"]');
-  const sent = await page.evaluate(() => window.__swarmSent);
-  assert(sent.some((m) => m.action === "openMember" && m.sessionId === "c-alpha"), `openMember: ${JSON.stringify(sent)}`);
-  assert(!errors.length, `page errors: ${errors}`);
-  await page.close();
-  console.log("board pane test: PASSED");
-}
-
 // Answering ask_question: the live card turns into the answered card in place once swarmd has the
 // answer, and the answered step grows from that card's height (no collapse, no fade), showing the pick.
 async function runQuestionTest(browser, baseUrl) {
@@ -9092,22 +8043,25 @@ async function runQuestionTest(browser, baseUrl) {
   await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
   const qCmdResult = await page.evaluate(() => {
     window.__swarmSent = [];
-    const comp = document.querySelector(".composer-input");
-    comp.textContent = "draft must not be queued";
-    comp.dispatchEvent(new Event("input", { bubbles: true }));
     const qInput = document.querySelector("[data-q-text]");
     qInput.focus();
     qInput.value = "自定义回答";
     qInput.dispatchEvent(new Event("input", { bubbles: true }));
     window.SwarmChat.receive({ type: "command", name: "submitQueue" });
-    return {
+    const inCard = {
       answers: window.__swarmSent.filter((m) => m.action === "answer"),
       sends: window.__swarmSent.filter((m) => m.action === "send"),
-      draft: comp.textContent,
+      queued: window.__swarmSent.filter((m) => m.action === "composerKey"),
     };
+    // Anywhere else ⌘⏎ is the composer's: the page hands it back to the app.
+    qInput.blur();
+    window.SwarmChat.receive({ type: "command", name: "submitQueue" });
+    inCard.outside = window.__swarmSent.filter((m) => m.action === "composerKey").map((m) => m.key);
+    return inCard;
   });
-  assert(qCmdResult.answers.length === 1 && qCmdResult.sends.length === 0 && qCmdResult.draft === "draft must not be queued",
-    `⌘⏎ in Question Card submits question, never composer draft: ${JSON.stringify(qCmdResult)}`);
+  assert(qCmdResult.answers.length === 1 && qCmdResult.sends.length === 0 && qCmdResult.queued.length === 0 &&
+    JSON.stringify(qCmdResult.outside) === '["queue"]',
+    `⌘⏎ in Question Card submits question, never the composer's draft: ${JSON.stringify(qCmdResult)}`);
 
   assert(!errors.length, `page errors: ${errors}`);
   await page.close();
@@ -9149,6 +8103,7 @@ async function runSwipeQuoteTest(browser, baseUrl, outDir) {
   const errors = [];
   page.on("pageerror", (e) => errors.push(e.message));
   await page.goto(`${baseUrl}/index.html?demo=chat&platform=ios`, { waitUntil: "networkidle" });
+  await sendDock(page);
   await page.waitForTimeout(300);
   await page.evaluate((text) => {
     window.SwarmChat.receive({ type: "patch", sessionId: "demo-chat-1", upsert: [{ id: "s-swipe", ord: 991, kind: "agent", text }] });
@@ -9157,10 +8112,16 @@ async function runSwipeQuoteTest(browser, baseUrl, outDir) {
   const cdp = await context.newCDPSession(page);
   const touch = (type, x, y) => cdp.send("Input.dispatchTouchEvent", { type, touchPoints: type === "touchEnd" ? [] : [{ x, y }] });
   const body = '[data-block-id="s-swipe"] .agent-body';
-  // The demo's composer may hold a target chip; only what follows it counts.
-  const rawDraft = () => page.evaluate(() => document.querySelector(".composer-input").innerText.replace(/\u200b/g, ""));
-  const start = await rawDraft();
-  const draft = async () => (await rawDraft()).slice(start.length);
+  // What the page hands the native composer (`composerQuote`), and the draft the composer makes of it:
+  // each quote once (`unique`), as "> " lines, a blank line between them.
+  const quotesOf = (p) => p.evaluate(() => (window.__swarmSent || []).filter((m) => m.action === "composerQuote"));
+  const draftOf = (list) => {
+    const seen = [];
+    for (const q of list) if (!(q.unique && seen.includes(q.text))) seen.push(q.text);
+    return seen.map((t) => t.split("\n").map((l) => `> ${l}`).join("\n")).join("\n\n");
+  };
+  const quotes = () => quotesOf(page);
+  const draft = async () => draftOf(await quotes());
   // Brings the element into view above the composer and returns a point on it.
   // (The page's bottom follower may move it once more, so the point is read after it settles.)
   const pointOn = async (sel) => {
@@ -9205,10 +8166,14 @@ async function runSwipeQuoteTest(browser, baseUrl, outDir) {
   assert(haptics === 1, `one light haptic when crossing (${haptics})`);
   assert((await draft()).trim() === "> First paragraph to quote.", `the paragraph is quoted (${JSON.stringify(await draft())})`);
   assert((await transformOf(para)) === "", "it springs back after quoting");
-  assert(!(await page.evaluate(() => document.activeElement && document.activeElement.closest(".composer-input"))), "a touch swipe does not raise the keyboard");
+  const firstQuote = (await quotes())[0];
+  assert((await quotes()).length === 1 && firstQuote.focus === false && firstQuote.unique === true,
+    `a touch swipe quotes once and does not raise the keyboard: ${JSON.stringify(firstQuote)}`);
 
-  // Again: no duplicate. Then more blocks, in the order swiped.
+  // Again: no duplicate (the page asks for it once only, `unique`). Then more blocks, in the order swiped.
   await swipeLeft(para, 100);
+  const again = await quotes();
+  assert(again.length === 2 && again[1].text === firstQuote.text && again[1].unique, `a second swipe asks for the quote once only: ${JSON.stringify(again)}`);
   await swipeLeft(`${body} li:nth-child(2)`, 100);
   await swipeLeft(`${body} tbody tr:first-child td:first-child`, 100);
   await swipeLeft(`${body} .md-code pre`, 100);
@@ -9278,6 +8243,7 @@ async function runSwipeQuoteTest(browser, baseUrl, outDir) {
   // Mac: a two-finger swipe on the trackpad.
   const mac = await browser.newPage({ viewport: { width: 980, height: 820 }, colorScheme: "light" });
   await mac.goto(`${baseUrl}/index.html?demo=chat&platform=mac`, { waitUntil: "networkidle" });
+  await sendDock(mac);
   await mac.waitForTimeout(300);
   await mac.evaluate((text) => {
     window.SwarmChat.receive({ type: "patch", sessionId: "demo-chat-1", upsert: [{ id: "s-swipe", ord: 991, kind: "agent", text }] });
@@ -9290,8 +8256,9 @@ async function runSwipeQuoteTest(browser, baseUrl, outDir) {
     const r = el.getBoundingClientRect();
     return { x: r.left + 40, y: r.top + r.height / 2 };
   }, `${body} > p:last-child`);
-  const macStart = await mac.evaluate(() => document.querySelector(".composer-input").innerText.replace(/\u200b/g, ""));
-  const macDraftNow = () => mac.evaluate(() => document.querySelector(".composer-input").innerText.replace(/\u200b/g, "")).then((t) => t.slice(macStart.length).trim());
+  const clearDraft = () => mac.evaluate(() => { window.__swarmSent = []; });
+  await clearDraft();
+  const macDraftNow = async () => draftOf(await quotesOf(mac)).trim();
   // A trackpad sends a wheel event every frame; Playwright's mouse.wheel takes ~180 ms a call here,
   // longer than the quiet spell that ends the gesture, so the frames are sent from the page.
   const wheel = (dx, n) => mac.evaluate(({ x, y, dx, n }) => new Promise((done) => {
@@ -9312,12 +8279,13 @@ async function runSwipeQuoteTest(browser, baseUrl, outDir) {
   const macDraft = await macDraftNow();
   assert(macShort === "", `a small trackpad swipe quotes nothing (${macShort})`);
   assert(macDraft === "> Last paragraph.", `a trackpad swipe quotes the block (${JSON.stringify(macDraft)})`);
+  assert((await quotesOf(mac)).every((q) => q.focus === true), "a trackpad swipe puts the caret in the composer");
   const macT = await mac.evaluate((sel) => document.querySelector(sel).style.transform, `${body} > p:last-child`);
   assert(macT === "", `the block springs back on the Mac (${macT})`);
   // The Mac app tells the page where the fingers are (`trackpad`), read from the real events'
   // phases. Fingers held still or slowing down keep the block where they put it; it springs back
   // only when they lift, and the momentum after that moves nothing and quotes nothing more.
-  await mac.evaluate(() => { document.querySelector(".composer-input").innerText = ""; });
+  await clearDraft();
   await mac.evaluate((sel) => document.querySelector(sel).scrollIntoView({ block: "center" }), `${body} > p:first-child`);
   await mac.waitForTimeout(250);
   const fp = await mac.evaluate((sel) => {
@@ -9339,7 +8307,7 @@ async function runSwipeQuoteTest(browser, baseUrl, outDir) {
     const m = /translateX\((-?[\d.]+)px\)/.exec(document.querySelector(sel).style.transform);
     return m ? -parseFloat(m[1]) : 0;
   }, `${body} > p:first-child`);
-  const draftNow = () => mac.evaluate(() => document.querySelector(".composer-input").innerText.replace(/\u200b/g, "").trim());
+  const draftNow = macDraftNow;
   const momentum = [];
   for (let d = 76; d >= 1; d *= 0.94) momentum.push(Math.round(d));
   await pad("down");
@@ -9357,7 +8325,7 @@ async function runSwipeQuoteTest(browser, baseUrl, outDir) {
   assert(lifted === 0 && after === 0, `the block springs back on lift and momentum moves nothing (${lifted}, ${after})`);
   assert((flickDraft.match(/^> /gm) || []).length === 1, `quoted once (${JSON.stringify(flickDraft)})`);
   // Fingers that stop short of the threshold: lift, then momentum, quotes nothing.
-  await mac.evaluate(() => { document.querySelector(".composer-input").innerText = ""; });
+  await clearDraft();
   await pad("rest");
   await pad("down");
   await frames([4, 10, 16, 18]);
@@ -9375,6 +8343,7 @@ async function runPressTest(browser, baseUrl) {
   const context = await browser.newContext({ viewport: { width: 393, height: 852 }, hasTouch: true, isMobile: true, colorScheme: "light" });
   const page = await context.newPage();
   await page.goto(`${baseUrl}/index.html?demo=chat&platform=ios`, { waitUntil: "networkidle" });
+  await sendDock(page);
   await page.waitForTimeout(400);
   const cdp = await context.newCDPSession(page);
   const touch = (type, x, y) => cdp.send("Input.dispatchTouchEvent", { type, touchPoints: type === "touchEnd" ? [] : [{ x, y }] });
@@ -9383,25 +8352,36 @@ async function runPressTest(browser, baseUrl) {
     return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
   }, sel);
   const scaleOf = (sel) => page.evaluate((sel) => parseFloat((document.querySelector(sel).style.scale || "1").split(" ")[0]), sel);
-  const menuOpen = () => page.evaluate(() => {
-    const m = document.querySelector('.pop-menu[data-menu="plus"]');
-    return !!m && !m.hidden;
+  // The page's glass button: the jump to the latest message, shown once the reader is away from the
+  // end. Its clicks are counted here and kept from scrolling, so it stays on screen.
+  await page.evaluate(() => { window.dispatchEvent(new Event("touchstart")); window.scrollTo(0, 0); });
+  await page.waitForTimeout(30);
+  await page.evaluate(() => window.dispatchEvent(new Event("touchend")));
+  await page.waitForSelector("#back-bottom.visible", { timeout: 3000 });
+  await page.waitForTimeout(400);
+  await page.evaluate(() => {
+    window.__glassClicks = 0;
+    window.addEventListener("click", (e) => {
+      if (!e.target.closest("#back-bottom")) return;
+      window.__glassClicks += 1;
+      e.stopPropagation();
+    }, true);
   });
+  const clicks = () => page.evaluate(() => window.__glassClicks);
+  const BTN = "#back-bottom";
 
   // Held: grows by about 10 pt and lights up.
-  const plus = await center(".plus-btn");
+  const plus = await center(BTN);
   await touch("touchStart", plus.x, plus.y);
   await page.waitForTimeout(350);
-  const held = await scaleOf(".plus-btn");
-  const glow = await page.evaluate(() => parseFloat(getComputedStyle(document.querySelector(".plus-btn .press-glow")).opacity));
+  const held = await scaleOf(BTN);
+  const glow = await page.evaluate(() => parseFloat(getComputedStyle(document.querySelector("#back-bottom .press-glow")).opacity));
   assert(held > 1.15, `a held glass button grows: scale ${held}`);
   assert(glow > 0.8, `a held glass button lights up: ${glow}`);
   await touch("touchEnd");
   await page.waitForTimeout(900);
-  assert(await scaleOf(".plus-btn") === 1, "it springs back to its size");
-  assert(await menuOpen(), "a tap on + still opens its menu");
-  await page.evaluate(() => document.body.click());
-  await page.waitForTimeout(100);
+  assert(await scaleOf(BTN) === 1, "it springs back to its size");
+  assert(await clicks() === 1, "a tap on it still clicks");
 
   // On a busy main thread (100 ms frames, as while a long reply streams on the Mac) it springs back
   // in the same time, not in slow motion: the springs run on the clock.
@@ -9418,20 +8398,18 @@ async function runPressTest(browser, baseUrl) {
   });
   await touch("touchEnd");
   await page.waitForTimeout(1100);
-  const busyScale = await scaleOf(".plus-btn");
+  const busyScale = await scaleOf(BTN);
   await page.waitForTimeout(500);
   assert(busyScale === 1, `with 100 ms frames it is back to its size within a second: scale ${busyScale}`);
-  await page.evaluate(() => document.body.click());
-  await page.waitForTimeout(100);
 
-  // Dragged far away: cancels, the menu stays shut.
-  const wasOpen = await menuOpen();
+  // Dragged far away: cancels, no click.
+  const before = await clicks();
   await touch("touchStart", plus.x, plus.y);
   await page.waitForTimeout(150);
   for (let i = 1; i <= 6; i++) { await touch("touchMove", plus.x + i * 40, plus.y - i * 20); await page.waitForTimeout(16); }
   await touch("touchEnd");
   await page.waitForTimeout(300);
-  assert((await menuOpen()) === wasOpen, "releasing far from + does not toggle its menu");
+  assert((await clicks()) === before, "releasing far from the button does not click it");
 
   // Mouse/trackpad press on a liquid button: grows and lights up without calling setPointerCapture,
   // clicks when released within CANCEL_MARGIN after a small drag, and cancels when dragged far away.
@@ -9447,118 +8425,49 @@ async function runPressTest(browser, baseUrl) {
     await page.mouse.move(plus.x, plus.y);
     await page.mouse.down();
     await page.waitForTimeout(300);
-    const mHeld = await scaleOf(".plus-btn");
+    const mHeld = await scaleOf(BTN);
     assert(mHeld > 1.15, `a mouse-held glass button grows: scale ${mHeld}`);
     assert((await page.evaluate(() => window.__pressCaptures)) === 0, "liquid button mouse press must not call setPointerCapture");
-    // Drag slightly (within CANCEL_MARGIN = 70) and release: still opens the menu.
+    // Drag slightly (within CANCEL_MARGIN = 70) and release: still clicks.
+    const n0 = await clicks();
     await page.mouse.move(plus.x + 28, plus.y - 12, { steps: 4 });
     await page.mouse.up();
     await page.waitForTimeout(200);
-    assert(await menuOpen(), "releasing a mouse press within CANCEL_MARGIN still clicks +");
-    await page.evaluate(() => document.body.click());
-    await page.waitForTimeout(100);
-    // Drag far away (> 70px) and release: cancels, menu stays shut.
+    assert(await clicks() === n0 + 1, "releasing a mouse press within CANCEL_MARGIN still clicks");
+    await page.waitForTimeout(600);
+    // Drag far away (> 70px) and release: cancels.
     await page.mouse.move(plus.x, plus.y);
     await page.mouse.down();
     await page.waitForTimeout(120);
     await page.mouse.move(plus.x + 150, plus.y - 120, { steps: 6 });
     await page.mouse.up();
     await page.waitForTimeout(250);
-    assert(!(await menuOpen()), "dragging a mouse press far from + cancels the click");
+    assert(await clicks() === n0 + 1, "dragging a mouse press far from the button cancels the click");
   } finally {
     await page.evaluate(() => {
       if (window.__origSetPC) Element.prototype.setPointerCapture = window.__origSetPC;
     });
   }
 
-  // The composer box: lights up and grows while held, like a glass button, and never leans; the
-  // input takes focus. Once its text has focus it only lights up (iOS drops the Paste menu when the
-  // caret's box changes).
-  const box = await page.evaluate(() => {
-    const r = document.querySelector(".composer-input").getBoundingClientRect();
-    return { x: r.left + 20, y: r.top + r.height / 2 };
-  });
-  const holdBox = async () => {
-    await touch("touchStart", box.x, box.y);
-    // Measure in one IPC round-trip well before the 280 ms press-and-hold voice threshold activates.
-    await page.waitForTimeout(160);
-    const held = await page.evaluate(() => {
-      const b = document.querySelector(".composer-box");
-      const g = document.querySelector(".composer-box > .press-glow");
-      return {
-        scale: parseFloat((b.style.scale || "1").split(" ")[0]),
-        glow: g ? parseFloat(getComputedStyle(g).opacity) : 0,
-        translate: b.style.translate,
-      };
-    });
-    await touch("touchEnd");
-    await page.waitForTimeout(900);
-    return held;
-  };
-  await page.evaluate(() => document.activeElement && document.activeElement.blur());
-  const first = await holdBox();
-  assert(first.scale > 1.02 && first.scale < 1.1, `a held composer box grows: scale ${first.scale}`);
-  assert(first.glow > 0.8, `a held composer box lights up: ${first.glow}`);
-  assert(first.translate.split(" ").every((v) => Math.abs(parseFloat(v) || 0) < 0.01), `the composer box does not lean: ${first.translate}`);
-  assert(await scaleOf(".composer-box") === 1, "the composer box springs back");
-  await touch("touchStart", box.x, box.y);
-  await page.waitForTimeout(40);
-  await touch("touchEnd");
-  await page.waitForTimeout(900);
-  assert(await page.evaluate(() => document.activeElement === document.querySelector(".composer-input")), "a tap on the composer box still focuses the input");
-  const focused = await holdBox();
-  assert(focused.scale === 1 && focused.glow > 0.8, `with its text focused the box only lights up: ${JSON.stringify(focused)}`);
-  // The waveform button is a liquid button too.
-  const voiceAt = await page.evaluate(() => {
-    const r = document.querySelector(".voice-btn:not([hidden])").getBoundingClientRect();
-    return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
-  });
-  await touch("touchStart", voiceAt.x, voiceAt.y);
-  await page.waitForTimeout(160);
-  const voiceHeld = await scaleOf(".voice-btn:not([hidden])");
-  await touch("touchMove", voiceAt.x + 200, voiceAt.y - 200);
-  await touch("touchEnd");
-  await page.waitForTimeout(500);
-  assert(voiceHeld > 1.05, `a held waveform button grows: scale ${voiceHeld}`);
-  await page.waitForTimeout(700);
-  // A finger that travels (selecting text) lets go at once.
-  await touch("touchStart", box.x, box.y);
-  await page.waitForTimeout(100);
-  for (let i = 1; i <= 3; i++) { await touch("touchMove", box.x + i * 8, box.y); await page.waitForTimeout(16); }
-  await page.waitForTimeout(600);
-  const dragging = await scaleOf(".composer-box");
-  await touch("touchEnd");
-  assert(dragging < 1.005, `dragging inside the composer box lets go of the press: scale ${dragging}`);
-  // WebKit's text interaction can swallow the end of a touch on the field (no pointerup or
-  // pointercancel): the box must not stay lit. A touch elsewhere lets go at once, and a still finger
-  // lets go on its own after the hold limit.
-  await page.waitForTimeout(900);
-  const lostDown = (x, y, id) => page.evaluate(({ x, y, id }) => {
-    const el = document.elementFromPoint(x, y);
-    el.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, pointerId: id, pointerType: "touch", clientX: x, clientY: y, isPrimary: true }));
-  }, { x, y, id });
-  const glowOf = () => page.evaluate(() => {
-    const g = document.querySelector(".composer-box > .press-glow");
-    return g ? parseFloat(getComputedStyle(g).opacity) : 0;
-  });
-  await lostDown(box.x, box.y, 901);
-  await page.waitForTimeout(250);
-  assert((await glowOf()) > 0.8, "a lost-touch press on the composer box lights it first");
-  await lostDown(20, 300, 902);
-  await page.evaluate(() => document.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, pointerId: 902, pointerType: "touch" })));
-  await page.waitForTimeout(900);
-  assert((await glowOf()) < 0.02 && (await scaleOf(".composer-box")) === 1, "a touch elsewhere releases a press whose end was lost");
-  await lostDown(box.x, box.y, 903);
-  await page.waitForTimeout(1800);
-  assert((await glowOf()) < 0.02 && (await scaleOf(".composer-box")) === 1, "a press whose end was lost lets go on its own");
-  await page.evaluate(() => document.activeElement && document.activeElement.blur());
-
   // A row: lit after the delay while held, faded after release.
-  const rowSel = ".checklist, .bpanel-row[data-open-board-msg], .live-card";
+  await page.evaluate(() => { window.dispatchEvent(new Event("touchstart")); window.scrollTo(0, document.documentElement.scrollHeight); });
+  await page.waitForTimeout(30);
+  await page.evaluate(() => window.dispatchEvent(new Event("touchend")));
+  await page.waitForTimeout(300);
+  await page.evaluate(() => window.SwarmChat.receive({
+    type: "patch", sessionId: "demo-chat-1", working: true, state: "working", upsert: [
+      { id: "press-user", ord: 1000, kind: "user", text: "Check" },
+      { id: "press-step", ord: 1001, kind: "tool", tool: { name: "read_file", status: "running", act: ["Read", "Read"], detail: "app.js" } },
+    ],
+  }));
+  await page.waitForTimeout(150);
+  await sendCommand(page, "toggleProgress");
+  await page.waitForTimeout(250);
+  const rowSel = ".live-card[data-open-reasoning]:not([data-open-reasoning=''])";
   const row = await page.evaluate((sel) => {
     const el = [...document.querySelectorAll(sel)].find((e) => {
       const r = e.getBoundingClientRect();
-      return r.top > 80 && r.bottom < 640 && r.height > 10;
+      return r.top > 80 && r.bottom < innerHeight - window.SwarmChat.getState().dock.covers && r.height > 10;
     });
     if (!el) return null;
     el.setAttribute("data-press-test", "");
@@ -9576,94 +8485,109 @@ async function runPressTest(browser, baseUrl) {
     const after = await page.evaluate(() => document.querySelector("[data-press-test]").getAttribute("data-pressing"));
     assert(early === null && late === "row" && after === null, `a row lights after the scroll delay and clears: ${early} ${late} ${after}`);
   } else {
-    console.log("press test: no row on screen, row check skipped");
+    throw new Error("No interactive steps card above the composer");
   }
+  await sendCommand(page, "toggleProgress");
+  // WebKit's text interaction can swallow the end of a touch (no pointerup or pointercancel): a
+  // control must not stay lit. A touch elsewhere lets go at once.
+  await page.waitForTimeout(900);
+  await page.evaluate(() => { window.dispatchEvent(new Event("touchstart")); window.scrollTo(0, 0); });
+  await page.waitForTimeout(30);
+  await page.evaluate(() => window.dispatchEvent(new Event("touchend")));
+  await page.waitForSelector("#back-bottom.visible", { timeout: 3000 });
+  await page.waitForTimeout(400);
+  const lostDown = (x, y, id) => page.evaluate(({ x, y, id }) => {
+    const el = document.elementFromPoint(x, y);
+    el.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, pointerId: id, pointerType: "touch", clientX: x, clientY: y, isPrimary: true }));
+  }, { x, y, id });
+  const glowOf = () => page.evaluate(() => {
+    const g = document.querySelector("#back-bottom > .press-glow");
+    return g ? parseFloat(getComputedStyle(g).opacity) : 0;
+  });
+  const btn = await center(BTN);
+  await lostDown(btn.x, btn.y, 901);
+  await page.waitForTimeout(250);
+  assert((await glowOf()) > 0.8, "a lost-touch press on a glass button lights it first");
+  await lostDown(20, 300, 902);
+  await page.evaluate(() => document.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, pointerId: 902, pointerType: "touch" })));
+  await page.waitForTimeout(900);
+  assert((await glowOf()) < 0.02 && (await scaleOf(BTN)) === 1, "a touch elsewhere releases a press whose end was lost");
+
   await context.close();
   console.log("press test: PASSED");
 }
 
-// Tools page (pages.html, page "plugins"): tiles, a toggle that patches one tile without reloading
-// the page, a tool filter that keeps the calls shown until the new ones come, and no divider line
-// between the tiles and the detail card (the user 2026-12-03: areas are cards; the page lagged).
+// Runtime > Plugins (pages.html, page "plugins", the user 2026-12-15): one table in call order with no switches
+// and nothing colored for crossing a line; a row opens its check and tools under it on wide windows and
+// pushes them on the phone; the detail asks for the tool counts alone (C5: no per-call list).
 async function runToolsTest(browser, baseUrl) {
-  const plugin = (name, extra) => Object.assign({ name, display: name.replace("user-", ""), version: "1.0.0", description: "", enabled: true,
-    server: name.replace("user-", ""), checkable: true, skills: [{ name: "s", description: "d" }], clis: ["c"], hooks: [], icon: false,
-    check: { ts: 1796000000, ok: true, secs: 0.8, tool: "x_status", text: "ok", error: "" }, recent: [true], calls: 12, fails: 0, tools_count: 2 }, extra);
-  const plugins = [plugin("user-good"), plugin("user-broken", { check: { ts: 1796000000, ok: false, secs: 45, tool: "x", text: "", error: "timed out" } }),
-    plugin("user-local", { server: null, checkable: false, check: null })];
+  const plugin = (name, extra) => Object.assign({ name, display: name.replace("custom-", ""), version: "1.0.0", description: "", enabled: true,
+    server: name.replace("custom-", ""), checkable: true, skills: [{ name: "s", description: "d" }], clis: ["c"], hooks: [], icon: false,
+    check: { ts: 1796000000, ok: true, secs: 0.8, tool: "x_status", text: "ok", error: "" }, recent: [true], calls: 12, fails: 0, tools_count: 2,
+    daily: [1, 2, 0, 3, 2, 2, 2] }, extra);
+  const plugins = [plugin("custom-good"), plugin("custom-broken", { calls: 40, fails: 4, recent: [true, false], check: { ts: 1796000000, ok: false, secs: 45, tool: "x", text: "", error: "timed out" } }),
+    plugin("custom-local", { server: null, checkable: false, check: null, calls: 0 }), plugin("custom-off", { enabled: false, calls: 0 })];
   const detail = (name) => Object.assign({}, plugins.find((p) => p.name === name), { days: 7, checks: [{ ts: 1796000000, ok: true, secs: 0.8, tool: "x", text: "ok", error: "" }],
     tools: [{ name: "x_read", calls: 10, fails: 0, p50: 1, p95: 2, tokens: 100, last: 1796000000 }, { name: "x_write", calls: 2, fails: 0, p50: 1, p95: 2, tokens: 50, last: 1796000000 }] });
-  const call = (tool) => ({ conv: "c", ts: 1796000000 + Math.random(), tool, secs: 1, ok: true, tokens: 10, args: "{}", text: "t", error: "" });
   for (const vp of [{ name: "mac", platform: "mac", width: 1100, height: 720 }, { name: "iphone", platform: "ios", width: 393, height: 852 }]) {
     const page = await browser.newPage({ viewport: { width: vp.width, height: vp.height } });
     await page.exposeFunction("__toolsData", () => ({ plugins, details: Object.fromEntries(plugins.map((p) => [p.name, detail(p.name)])) }));
     await page.addInitScript((platform) => {
-      window.__log = []; window.__hold = null;
+      window.__log = [];
       window.webkit = { messageHandlers: { page: { postMessage(m) {
-        if (m.op === "ready") setTimeout(() => window.Page.init({ page: "plugins", tab: "activity", theme: "light", platform, launch: {} }), 0);
+        if (m.op === "ready") setTimeout(() => window.Page.init({ page: "plugins", tab: "plugins", theme: "light", platform, launch: {} }), 0);
         if (m.op !== "api") return;
         window.__log.push(`${m.method} ${m.path}`);
         window.__toolsData().then((d) => {
-          let body;
           const name = decodeURIComponent((m.path.split("/")[3] || "").split("?")[0]);
-          if (m.path === "/v1/plugins/overview") body = { plugins: d.plugins };
-          else if (m.method === "POST") body = { plugin: Object.assign({}, d.plugins.find((p) => p.name === name), { enabled: m.body.enabled }) };
-          else if (m.path.includes("/calls")) body = { calls: [1, 2, 3].map(() => ({ conv: "c", ts: 1796000000 + Math.random(), tool: (/tool=([^&]+)/.exec(m.path) || [, "x_read"])[1], secs: 1, ok: true, tokens: 10, args: "{}", text: "t", error: "" })) };
-          else body = d.details[name];
-          const send = () => window.Page.reply(m.id, 200, JSON.stringify(body));
-          if (window.__hold && m.path.includes(window.__hold)) window.__held = send; else setTimeout(send, 5);
+          const body = m.path === "/v1/plugins/overview" ? { plugins: d.plugins } : d.details[name];
+          setTimeout(() => window.Page.reply(m.id, 200, JSON.stringify(body)), 5);
         });
       } } } };
     }, vp.platform);
     await page.goto(`${baseUrl}/pages.html`);
-    await page.waitForSelector(".tile");
-    const order = await page.$$eval(".tile", (els) => els.map((e) => e.dataset.v + (e.classList.contains("bad") ? "!" : "")));
-    assert(order[0] === "user-broken!", `${vp.name}: the failing tool comes first with a red ring: ${order}`);
-    if (vp.name === "iphone") {
-      const cols = await page.$eval(".tiles", (el) => getComputedStyle(el).gridTemplateColumns.split(" ").length);
-      assert(cols === 2, `iphone: two tiles across, got ${cols}`);
-    }
-    await page.click('.tile[data-v="user-good"]');
-    await page.waitForSelector("table.tools, .trow");
+    await page.waitForSelector('[data-act="plugin"]');
+    const order = await page.$$eval('[data-act="plugin"]', (els) => els.map((e) => e.dataset.v));
+    assert(order.join() === "custom-broken,custom-good,custom-local,custom-off", `${vp.name}: plugins in call order, then local, then off: ${order}`);
+    assert(!(await page.$('.sw, [data-act="toggle-tile"], .tile, .hot')), `${vp.name}: no switches, tiles or threshold colors on Plugins`);
+    const fail = await page.$eval('[data-act="plugin"][data-v="custom-broken"] .fpct', (el) => el.textContent);
+    assert(fail === "10%", `${vp.name}: the failed share is shown as measured: ${fail}`);
+    const text = await page.evaluate(() => document.body.innerText);
+    assert(!/[·|｜]/.test(text), `${vp.name}: no middle dot or bar between values`);
+    await page.click('[data-act="plugin"][data-v="custom-good"]');
     if (vp.name === "mac") {
-      const det = await page.$eval("#detail", (el) => { const cs = getComputedStyle(el); return { bl: parseFloat(cs.borderLeftWidth), r: parseFloat(cs.borderTopLeftRadius) }; });
-      assert(det.bl === 0 && det.r > 0, `mac: the detail is a card without a divider line: ${JSON.stringify(det)}`);
+      await page.waitForSelector(".pexp table.tools, .pexp .trow");
+      assert(await page.$eval("#detail", (el) => getComputedStyle(el).display === "none"), "mac: the row opens in place, no detail column");
+      const asked = await page.evaluate(() => window.__log.filter((l) => l.includes("custom-good")));
+      assert(asked.length && asked.every((l) => l === "GET /v1/plugins/custom-good?days=7"), `mac: the detail asks only for the counts: ${asked}`);
+      await page.click('[data-act="plugin"][data-v="custom-good"]');
+      await page.waitForTimeout(100);
+      assert(!(await page.$(".pexp")), "mac: a second click closes the row");
+    } else {
+      await page.waitForSelector("table.tools, .trow");
+      const asked = await page.evaluate(() => window.__log.filter((l) => l.includes("custom-good")));
+      assert(asked.length && asked.every((l) => l === "GET /v1/plugins/custom-good?days=7"), `iphone: the detail asks only for the counts: ${asked}`);
     }
-    await page.waitForSelector(".call");
-    // A tool filter keeps the calls on screen until its own arrive.
-    await page.evaluate(() => { window.__hold = "tool="; });
-    await page.click('[data-act="tool"][data-v="x_write"]');
-    const kept = await page.$$eval(".call", (els) => els.length);
-    assert(kept === 3, `${vp.name}: the calls stay while the filter loads, got ${kept}`);
-    await page.evaluate(() => { window.__hold = null; window.__held && window.__held(); });
-    // A toggle flips the tile at once and reloads nothing.
-    if (vp.name === "iphone") { await page.evaluate(() => window.Page.command("back")); await page.waitForTimeout(400); }
-    const before = await page.evaluate(() => window.__log.length);
-    await page.click('[data-act="toggle-tile"][data-v="user-local"]');
-    const off = await page.$eval('.tile[data-v="user-local"]', (el) => el.classList.contains("off"));
-    assert(off, `${vp.name}: the tile turns off in the same frame`);
-    await page.waitForTimeout(200);
-    const after = await page.evaluate((n) => window.__log.slice(n), before);
-    assert(after.length === 1 && after[0] === "POST /v1/plugins/user-local", `${vp.name}: a toggle sends one POST and reloads nothing: ${after}`);
+    assert(!(await page.$('.call, [data-act="tool"]')), `${vp.name}: no call list and no tool filter`);
     await page.close();
   }
   console.log("tools test: PASSED");
 }
 
-// Environment's Repositories and Settings (the user picked A, 2026-12-03): a failed clone says git's own
-// reason and is picked first on wide windows; the detail is a card (no divider); adding a repository
-// writes the whole file once over the version read; a refused write reads the file again; a Settings
-// field is written when Enter is pressed, and Settings has no detail column.
+// Runtime > Settings (the user, 2026-12-15: Repositories and the plugin switches move here, Settings opens rarely):
+// the old "repos" tab opens Settings; a failed clone says git's own reason; adding a repository writes the whole
+// file once over the version read; a refused write reads the file again; a field is written on Enter; a plugin
+// the environment lists is switched in the file, the others through the runner.
 async function runEnvironmentTest(browser, baseUrl) {
   for (const vp of [{ name: "mac", platform: "mac", width: 1100, height: 720 }, { name: "iphone", platform: "ios", width: 393, height: 852 }]) {
     const page = await browser.newPage({ viewport: { width: vp.width, height: vp.height } });
     await page.addInitScript((platform) => {
       window.__log = []; window.__puts = []; window.__refuse = false;
       window.__env = { name: "environment", version: 3, updated: 1796000000000, by: "app", body: { machine: "cloud",
-        egress: { outbounds: ["Agentix Egress us-west"], mode: "urltest" }, claude_accounts: [{ id: "claude-code", name: "Claude Code 1", email: "a@b.c", item: "Claude setup-token a" }],
-        plugins: [{ name: "user-infra", enabled: false }],
-        repos: [{ name: "infra", url: "https://github.com/example/repo", branch: "main" }, { name: "gone", url: "https://github.com/example/gone" }] } };
-      const status = { applied_version: 3, secrets: { "claude:claude-code": { state: "error", error: "[ERROR] 2026/12/03 21:40:01 could not read secret 'op://Vault/Claude setup-token a/credential': could not find item Claude setup-token a in vault Vault" } }, repos: { infra: { state: "cloned", head: "ca200937" },
+        egress: { outbounds: ["Agentix Egress exit-a"], mode: "fixed" }, claude_accounts: [{ id: "claude-code", name: "Claude Code 1", email: "a@b.c", item: "Claude setup-token a" }],
+        plugins: [{ name: "custom-infra", enabled: false }],
+        repos: [{ name: "infra", url: "https://github.com/example/infra", branch: "main" }, { name: "gone", url: "https://github.com/example/gone" }] } };
+      const status = { applied_version: 3, secrets: { "claude:claude-code": { state: "error", error: "[ERROR] 2026/12/03 21:40:01 could not read secret 'op://Automation/Claude setup-token a/credential': could not find item Claude setup-token a in vault Automation" } }, repos: { infra: { state: "cloned", head: "ca200937" },
         gone: { state: "error", error: "git clone https://github.com/example/gone\nremote: Repository not found.\nfatal: repository not found" } } };
       window.webkit = { messageHandlers: { page: { postMessage(m) {
         if (m.op === "ready") setTimeout(() => window.Page.init({ page: "plugins", tab: "repos", theme: "light", platform, launch: {} }), 0);
@@ -9676,31 +8600,32 @@ async function runEnvironmentTest(browser, baseUrl) {
           if (window.__refuse || m.body.version !== window.__env.version) { code = 409; body = { error: "environment is at version 9" }; }
           else body = window.__env = Object.assign({}, window.__env, { version: window.__env.version + 1, body: m.body.body });
         } else if (m.path === "/v1/configs/environment") body = window.__env;
-        else if (m.path === "/v1/plugins/overview") body = { plugins: ["user-infra", "user-mac"].map((name) => ({ name, display: name, version: "1", enabled: true, server: "s", checkable: true, skills: [], clis: [], hooks: [], icon: false, check: null, recent: [], calls: 0, fails: 0, tools_count: 0 })) };
+        else if (m.path === "/v1/plugins/overview") body = { plugins: ["custom-infra", "custom-mac"].map((name) => ({ name, display: name, version: "1", enabled: true, server: "s", checkable: true, skills: [], clis: [], hooks: [], icon: false, check: null, recent: [], calls: 0, fails: 0, tools_count: 0 })) };
         else if (m.path.startsWith("/v1/plugins/") && m.method === "POST") body = { plugin: { enabled: m.body.enabled } };
         else { code = 404; body = { error: "no" }; }
         setTimeout(() => window.Page.reply(m.id, code, JSON.stringify(body)), 5);
       } } } };
     }, vp.platform);
     await page.goto(`${baseUrl}/pages.html`);
-    await page.waitForSelector('.erow[data-act="repo"]');
-    const gone = await page.$eval('.erow[data-v="gone"] .es', (el) => el.textContent);
-    assert(gone === "Repository not found", `${vp.name}: a failed clone shows git's reason, got "${gone}"`);
-    if (vp.name === "mac") {
-      const on = await page.$eval(".erow.on", (el) => el.dataset.v);
-      assert(on === "gone", `mac: the failed repository is picked first, got ${on}`);
-      const det = await page.$eval("#detail", (el) => { const cs = getComputedStyle(el); return { bl: parseFloat(cs.borderLeftWidth), r: parseFloat(cs.borderTopLeftRadius) }; });
-      assert(det.bl === 0 && det.r > 0, `mac: the repository detail is a card without a divider line: ${JSON.stringify(det)}`);
-    }
+    await page.waitForSelector('[data-act="field"][data-v="machine"]');
+    await page.waitForFunction(() => document.querySelector("#list").innerText.includes("Repository not found"), null, { timeout: 3000 }).catch(() => {});
+    const set = await page.evaluate(() => document.querySelector("#list").innerText);
+    assert(set.includes("Repository not found"), `${vp.name}: the old Repositories tab opens Settings, where a failed clone shows git's reason`);
+    if (vp.name === "mac") assert(await page.$eval("#detail", (el) => getComputedStyle(el).display === "none"), "mac: Settings has no detail column");
+    assert(set.includes("Claude Code 1") && set.includes("Agentix Egress exit-a"), `${vp.name}: Settings lists the Claude accounts and the exits`);
+    assert(set.includes("Not in 1Password") && !set.includes("op://"), `${vp.name}: a secret 1Password lacks reads "Not in 1Password", not op's message`);
     const line = await page.$eval(".envline", (el) => el.textContent);
     assert(line === "Up to date on cloud", `${vp.name}: the status of the machine the file names, got "${line}"`);
-    const text = await page.evaluate(() => document.body.innerText);
-    assert(!/[·|｜]/.test(text), `${vp.name}: no middle dot or bar between values`);
+    assert(!/[·|｜]/.test(set), `${vp.name}: no middle dot or bar between values`);
+    // Edit shows a remove button on each repository.
+    await page.click('[data-act="repos-edit"]');
+    assert((await page.$$('[data-act="del-repo"]')).length === 2, `${vp.name}: Edit puts a remove button on each repository`);
+    await page.click('[data-act="repos-edit"]');
     // Add: one PUT of the whole file over the version read.
     await page.evaluate(() => window.Page.command("new"));
     await page.fill("#repoin", "example/newrepo");
     await page.press("#repoin", "Enter");
-    await page.waitForSelector('.erow[data-v="newrepo"]');
+    await page.waitForFunction(() => document.querySelector("#list").innerText.includes("newrepo"));
     await page.waitForTimeout(100);
     const put = await page.evaluate(() => window.__puts[0]);
     assert(put && put.version === 3 && put.body.repos.length === 3 && put.body.repos[2].url === "https://github.com/example/newrepo" && put.body.repos[2].name === "newrepo" && put.body.machine === "cloud",
@@ -9710,42 +8635,106 @@ async function runEnvironmentTest(browser, baseUrl) {
     await page.fill("#repoin", "https://github.com/example/other.git");
     await page.press("#repoin", "Enter");
     await page.waitForFunction(() => window.__log.includes("GET /v1/configs/environment/status"));
-    // Wait for the result, not a fixed time: on a busy Mac the redraw came after 50 ms.
-    await page.waitForFunction(() => !document.querySelector('.erow[data-v="other"]'), null, { timeout: 2000 }).catch(() => {});
-    const after = await page.evaluate(() => ({ log: window.__log.slice(), shown: !!document.querySelector('.erow[data-v="other"]') }));
+    await page.waitForFunction(() => !/\bother\b/.test(document.querySelector("#list").innerText), null, { timeout: 2000 }).catch(() => {});
+    const after = await page.evaluate(() => ({ log: window.__log.slice(), shown: /\bother\b/.test(document.querySelector("#list").innerText) }));
     assert(!after.shown && after.log.includes("GET /v1/configs/environment"), `${vp.name}: a refused write is taken back and read again: ${JSON.stringify(after)}`);
-    // Settings: no detail column; a field is written on Enter.
-    await page.evaluate(() => { window.__refuse = false; window.__puts.length = 0; window.Page.setTab("settings"); });
-    await page.waitForSelector('[data-act="field"][data-v="machine"]');
-    if (vp.name === "mac") assert(await page.$eval("#detail", (el) => getComputedStyle(el).display === "none"), "mac: Settings has no detail column");
-    const set = await page.evaluate(() => document.querySelector("#list").innerText);
-    assert(set.includes("Claude Code 1") && set.includes("Agentix Egress us-west"), `${vp.name}: Settings lists the Claude accounts and the exits`);
-    assert(set.includes("Not in 1Password") && !set.includes("op://"), `${vp.name}: a secret 1Password lacks reads "Not in 1Password", not op's message`);
+    // A field is written on Enter.
+    await page.evaluate(() => { window.__refuse = false; window.__puts.length = 0; });
     await page.click('[data-act="field"][data-v="machine"]');
     await page.fill("#fieldin", "cloud-2");
     await page.press("#fieldin", "Enter");
     await page.waitForTimeout(100);
     const put2 = await page.evaluate(() => window.__puts[0]);
     assert(put2 && put2.body.machine === "cloud-2" && put2.body.repos.length === 3, `${vp.name}: a field writes the file with the change: ${JSON.stringify(put2)}`);
-    // Plugins the environment lists show and take its switch; the others stay the runner's.
-    await page.evaluate(() => window.Page.setTab("plugins"));
-    await page.waitForSelector('.tile[data-v="user-infra"]');
-    assert(await page.$eval('.tile[data-v="user-infra"]', (el) => el.classList.contains("off")), `${vp.name}: a plugin the environment switched off shows off`);
+    // Plugin switches: the environment's in the file, the rest through the runner.
+    const sw = (n) => `[data-act="toggle-tile"][data-v="${n}"]`;
+    await page.waitForSelector(sw("custom-infra"));
+    assert(await page.$eval(sw("custom-infra"), (el) => !el.classList.contains("on")), `${vp.name}: a plugin the environment switched off shows off`);
     await page.evaluate(() => { window.__log.length = 0; window.__puts.length = 0; });
-    await page.click('[data-act="toggle-tile"][data-v="user-infra"]');
-    assert(await page.$eval('.tile[data-v="user-infra"]', (el) => !el.classList.contains("off")), `${vp.name}: the tile turns on in the same frame`);
+    await page.click(sw("custom-infra"));
+    assert(await page.$eval(sw("custom-infra"), (el) => el.classList.contains("on")), `${vp.name}: the switch turns on in the same frame`);
     await page.waitForTimeout(150);
     const put3 = await page.evaluate(() => ({ log: window.__log.slice(), put: window.__puts[0] }));
     assert(put3.log.length === 1 && put3.log[0] === "PUT /v1/configs/environment" && put3.put.body.plugins[0].enabled === true && put3.put.body.repos.length === 3,
       `${vp.name}: an environment plugin's switch writes the file once and reloads nothing: ${JSON.stringify(put3)}`);
     await page.evaluate(() => { window.__log.length = 0; });
-    await page.click('[data-act="toggle-tile"][data-v="user-mac"]');
+    await page.click(sw("custom-mac"));
     await page.waitForTimeout(150);
     const post = await page.evaluate(() => window.__log.slice());
-    assert(post.length === 1 && post[0] === "POST /v1/plugins/user-mac", `${vp.name}: a plugin the environment does not list is switched through the runner: ${post}`);
+    assert(post.length === 1 && post[0] === "POST /v1/plugins/custom-mac", `${vp.name}: a plugin the environment does not list is switched through the runner: ${post}`);
     await page.close();
   }
   console.log("environment test: PASSED");
+}
+
+// Runtime > Usage and Processes (the user, 2026-12-15): one tile per account; each agent's share of the metered cost,
+// the first twelve as bars and the rest folded into one row that opens in place; Today asks for one day. Processes:
+// the machine's tiles, memory by kind, a kind opens to its processes, and a chip per machine when there are several.
+async function runRuntimeTest(browser, baseUrl) {
+  const agents = Array.from({ length: 15 }, (_, i) => ({ id: `s${i}`, name: `Agent ${i}`, engine: ["claude", "antigravity", "codex"][i % 3],
+    cost: 100 - i * 5, plugins: i ? [] : [["agentix", 30], ["node-tools", 4]], calls: i ? 0 : 34 }));
+  const gib = 1 << 30;
+  const machine = (name, n) => ({ machine: name, cpus: 8, load: [4.5, 4, 3.5], memory: { total: 64 * gib, available: 32 * gib, swap_total: 2 * gib, swap_free: gib },
+    disk: { total: 500 * gib, used: 400 * gib }, groups: [
+      { kind: "runner", count: 1, rss: 4 * gib, cpu: 50, items: [{ name: "Agentix runner", detail: "", count: 1, rss: 4 * gib, cpu: 50, age: 7200 }] },
+      { kind: "mcp", count: n, rss: 3 * gib, cpu: 0, items: [{ name: "Notion", detail: "", count: n, rss: 3 * gib, cpu: 0, age: 86400 }] },
+    ] });
+  for (const vp of [{ name: "mac", platform: "mac", width: 1100, height: 720 }, { name: "iphone", platform: "ios", width: 393, height: 852 }]) {
+    const page = await browser.newPage({ viewport: { width: vp.width, height: vp.height } });
+    await page.exposeFunction("__rtData", () => ({ agents, procs: { machines: [machine("cloud", 48), machine("mac", 3)] } }));
+    await page.addInitScript((platform) => {
+      window.__log = [];
+      window.webkit = { messageHandlers: { page: { postMessage(m) {
+        if (m.op === "ready") setTimeout(() => window.Page.init({ page: "plugins", tab: "usage", theme: "light", platform, launch: {} }), 0);
+        if (m.op !== "api") return;
+        window.__log.push(`${m.method} ${m.path}`);
+        window.__rtData().then((d) => {
+          let body = { error: "no" }, code = 200;
+          if (m.path === "/v1/usage") body = { accounts: [
+            { name: "Claude", kind: "claude", limits: [{ id: "w", title: "Week", remaining: 0.26, reset: 1796000000, key: true }, { id: "f", title: "Fable, Week", remaining: 0.69, key: true }] },
+            { name: "Antigravity", kind: "antigravity", limits: [{ id: "g", title: "Gemini, Week", remaining: 0.79, key: true }] }] };
+          else if (m.path.startsWith("/v1/usage/agents")) body = { days: Number(m.path.split("=")[1]), agents: d.agents };
+          else if (m.path === "/v1/processes") body = d.procs;
+          else if (m.path === "/v1/plugins/overview") body = { plugins: [] };
+          else code = 404;
+          setTimeout(() => window.Page.reply(m.id, code, JSON.stringify(body)), 5);
+        });
+      } } } };
+    }, vp.platform);
+    await page.goto(`${baseUrl}/pages.html`);
+    await page.waitForSelector(".atile .av");
+    await page.waitForSelector(".ustack");
+    assert((await page.$$(".atiles .atile")).length === 2, `${vp.name}: one tile per account`);
+    const low = await page.$eval(".atile .av", (el) => el.textContent);
+    assert(low === "26%left", `${vp.name}: an account's tile leads with its lowest limit: ${low}`);
+    const rowSel = vp.name === "mac" ? ".utab tbody tr" : ".ulist .uq.agent";
+    const rows = await page.$$eval(rowSel, (els) => els.map((e) => e.innerText));
+    assert(rows.length === 13 && /3 other agents/.test(rows[12]), `${vp.name}: twelve agents and one row for the rest: ${rows.length} ${rows[12]}`);
+    const sum = await page.$$eval(".ulegend span", (els) => els.map((e) => e.textContent));
+    assert(sum.length === 3, `${vp.name}: the split names each engine: ${sum}`);
+    await page.click('[data-act="usage-all"]');
+    assert((await page.$$(rowSel)).length === 15, `${vp.name}: the rest opens in place`);
+    await page.click('[data-act="usage-days"][data-v="1"]');
+    await page.waitForFunction(() => window.__log.includes("GET /v1/usage/agents?days=1"));
+    const text = await page.evaluate(() => document.body.innerText);
+    assert(!/[·|｜]/.test(text), `${vp.name}: no middle dot or bar between values`);
+    // Processes.
+    await page.evaluate(() => window.Page.setTab("processes"));
+    await page.waitForSelector('[data-act="proc-machine"]');
+    const tiles = await page.$$eval(".atiles .atile .an", (els) => els.map((e) => e.textContent));
+    assert(tiles.join() === "Memory,Swap,Load,Disk", `${vp.name}: the machine's tiles: ${tiles}`);
+    assert((await page.$$('[data-act="proc-group"]')).length === 2, `${vp.name}: a row per kind`);
+    await page.click('[data-act="proc-group"][data-v="mcp"]');
+    const item = await page.$eval(".pitems .pitem", (el) => el.innerText);
+    assert(/Notion/.test(item) && /×48/.test(item), `${vp.name}: a kind opens to its processes: ${item}`);
+    await page.click('[data-act="proc-machine"][data-v="mac"]');
+    const head = await page.$eval(".ehead span", (el) => el.textContent);
+    assert(head === "mac", `${vp.name}: a machine chip shows that machine: ${head}`);
+    const ptext = await page.evaluate(() => document.body.innerText);
+    assert(!/[·|｜]/.test(ptext), `${vp.name}: no middle dot or bar between values on Processes`);
+    await page.close();
+  }
+  console.log("runtime test: PASSED");
 }
 
 // Channels page (channels.html): All Channels is the default, lights and names everyone, fits the whole
@@ -9774,19 +8763,19 @@ async function runChannelsTest(browser, baseUrl, outDir) {
     { seq: 4, channel: "alpha", sender: "agent-0", to: ["agent-1"], title: "a1", text: "@agent-1 go", ts: now - 4000 },
     { seq: 5, channel: "alpha", sender: "agent-1", to: ["agent-2"], title: "a2", text: "@agent-2 go", ts: now - 3000 },
   ];
-  const userPosts = [
+  const personPosts = [
     { seq: 6, channel: "alpha", sender: "user", to: ["agent-0"], title: "", text: "按方案 1 改吧", ts: now - 2000 },
   ];
-  const channelsFor = (hours, withthe user = false) => {
+  const channelsFor = (hours, withPerson = false) => {
     const chs = allChannels.map((c) => ({
-      name: c.name, posts: c.recent720 + (withthe user && c.name === "alpha" ? 1 : 0), last: c.last,
-      agents: withthe user && c.name === "alpha" ? c.agents.concat(["user"]) : c.agents,
-      recent: (hours <= 24 ? c.recent24 : hours <= 168 ? c.recent72 : c.recent720) + (withthe user && c.name === "alpha" ? 1 : 0),
+      name: c.name, posts: c.recent720 + (withPerson && c.name === "alpha" ? 1 : 0), last: c.last,
+      agents: withPerson && c.name === "alpha" ? c.agents.concat(["user"]) : c.agents,
+      recent: (hours <= 24 ? c.recent24 : hours <= 168 ? c.recent72 : c.recent720) + (withPerson && c.name === "alpha" ? 1 : 0),
     }));
     const baseLinks = hours <= 24 ? links24 : hours <= 168 ? links72 : links720;
-    const links = withthe user ? baseLinks.concat([{ a: "agent-0", b: "user", n: 1, last: now - 2000, channels: ["alpha"] }]) : baseLinks;
+    const links = withPerson ? baseLinks.concat([{ a: "agent-0", b: "user", n: 1, last: now - 2000, channels: ["alpha"] }]) : baseLinks;
     const baseNames = hours <= 24 ? dayNames : hours <= 168 ? names : names.concat(["old-a", "old-b"]);
-    const activeNames = withthe user ? baseNames.concat(["user"]) : baseNames;
+    const activeNames = withPerson ? baseNames.concat(["user"]) : baseNames;
     return { now, channels: chs, links, active: activeNames.map((n, i) => ({ name: n, posts: 1 + (i % 5), last: now - 3000 })) };
   };
   const openChannels = async (vp, opts = {}) => {
@@ -9794,12 +8783,12 @@ async function runChannelsTest(browser, baseUrl, outDir) {
     page.on("pageerror", (e) => { throw e; });
     await page.exposeFunction("__channelsData", (pathStr) => {
       const u = new URL(pathStr, "http://x");
-      const withthe user = u.searchParams.get("user") === "1";
+      const withPerson = u.searchParams.get("person") === "1";
       if (pathStr.startsWith("/api/agents")) return [];
-      if (pathStr.startsWith("/api/channels")) return channelsFor(Number(u.searchParams.get("hours") || 72), withthe user);
+      if (pathStr.startsWith("/api/channels")) return channelsFor(Number(u.searchParams.get("hours") || 72), withPerson);
       const ch = u.searchParams.get("channel");
       const since = Number(u.searchParams.get("since") || 0);
-      const pool = withthe user ? posts.concat(userPosts) : posts;
+      const pool = withPerson ? posts.concat(personPosts) : posts;
       return pool.filter((p) => (!ch || p.channel === ch) && p.seq > since);
     });
     await page.addInitScript((init) => {
@@ -9848,8 +8837,77 @@ async function runChannelsTest(browser, baseUrl, outDir) {
       paths: window.__paths.slice(),
     };
   });
+  // The graph's names (app-bugs#272, tuned after build 450): capped per viewport among the marks in
+  // view, never touching each other; the graph's marks keep their eyes alongside the lanes and chips.
+  const graphNames = (pg) => pg.evaluate(() => {
+    const g = document.querySelector("#graph"), gr = g.getBoundingClientRect();
+    const cap = Math.max(12, Math.min(28, Math.round((g.clientWidth * g.clientHeight) / 10000)));
+    const shown = [...document.querySelectorAll(".node.in:not(.nm-hide) .nm")];
+    const rects = shown.map((e) => e.getBoundingClientRect());
+    let overlaps = 0;
+    for (let i = 0; i < rects.length; i++) for (let j = i + 1; j < rects.length; j++) {
+      const a = rects[i], b = rects[j];
+      if (a.left < b.right - 1 && b.left < a.right - 1 && a.top < b.bottom - 1 && b.top < a.bottom - 1) overlaps++;
+    }
+    const offscreen = shown.filter((e) => {
+      const r = e.closest(".node").querySelector(".mk").getBoundingClientRect(), x = (r.left + r.right) / 2, y = (r.top + r.bottom) / 2;
+      return x < gr.left - 4 || x > gr.right + 4 || y < gr.top - 4 || y > gr.bottom + 4;
+    }).length;
+    return {
+      cap, shown: shown.length, overlaps, offscreen, ids: shown.map((e) => e.closest(".node").dataset.id),
+      eyes: document.querySelectorAll("#nodes .bloub-eye").length, marks: document.querySelectorAll("#nodes svg.bloub").length,
+      otherEyes: document.querySelectorAll("#lanes .bloub-eye, .post .member-ref .bloub-eye").length,
+    };
+  });
+  const checkNames = (nm, what) => {
+    assert(nm.shown > 0 && nm.shown <= nm.cap, `channels: ${what}: 1 to ${nm.cap} names show: ${JSON.stringify(nm)}`);
+    assert(nm.overlaps === 0, `channels: ${what}: no two names touch: ${JSON.stringify(nm)}`);
+    assert(nm.offscreen === 0, `channels: ${what}: only marks in view are named: ${JSON.stringify(nm)}`);
+    assert(nm.marks > 0 && nm.eyes === nm.marks * 2, `channels: ${what}: graph marks keep their eyes: ${JSON.stringify(nm)}`);
+  };
+
   // Three panels: the channel list and the sequence diagram on top, the graph and the posts below.
+  // A range or filter change runs three bridged fetches and then a 300 ms glide: poll for the state
+  // the assertions expect (bounded), instead of a fixed sleep a busy Mac can outrun.
+  const settledState = async (pred, ms = 4000) => {
+    const end = Date.now() + ms;
+    let cur = await state();
+    while (!pred(cur) && Date.now() < end) {
+      await page.waitForTimeout(50);
+      cur = await state();
+    }
+    return cur;
+  };
   let st = await state();
+  let nm = await graphNames(page);
+  checkNames(nm, "All Channels fitted");
+  assert(nm.cap === 28 && nm.shown > 18 && nm.shown < st.nodes, `channels: a Mac graph names 19–28 of its 40 agents: ${JSON.stringify(nm)}`);
+  assert(nm.otherEyes > 0, `channels: the diagram's lanes and post chips keep their eyes: ${JSON.stringify(nm)}`);
+  // Hovering a mark whose name is hidden shows its name.
+  const hidden = await page.evaluate(() => {
+    const gr = document.querySelector("#graph").getBoundingClientRect();
+    for (const n of document.querySelectorAll(".node.in.nm-hide")) {
+      const r = n.querySelector(".mk").getBoundingClientRect(), x = (r.left + r.right) / 2, y = (r.top + r.bottom) / 2;
+      if (x > gr.left + 30 && x < gr.right - 30 && y > gr.top + 30 && y < gr.bottom - 60) return { id: n.dataset.id, x, y };
+    }
+    return null;
+  });
+  assert(hidden, "channels: fitted, some mark in view has its name hidden");
+  await page.mouse.move(hidden.x, hidden.y);
+  await page.waitForTimeout(150);
+  assert(await page.evaluate((id) => !document.querySelector(`.node[data-id="${id}"]`).classList.contains("nm-hide"), hidden.id), `channels: hovering ${hidden.id} shows its name`);
+  await page.mouse.move(5, 5);
+  // Zoom in on the middle: still capped and apart, and agents unnamed before get their names.
+  const fitIds = nm.ids;
+  for (let i = 0; i < 3; i++) { await page.click('#zoom button[data-z="in"]'); await page.waitForTimeout(380); }
+  await page.waitForTimeout(400);
+  nm = await graphNames(page);
+  checkNames(nm, "zoomed in");
+  assert(nm.ids.some((id) => !fitIds.includes(id)), `channels: zooming in brings out names hidden at fit: ${JSON.stringify({ fitIds, now: nm.ids })}`);
+  await page.click('#zoom button[data-z="fit"]');
+  await page.waitForTimeout(500);
+  nm = await graphNames(page);
+  checkNames(nm, "refitted after the marks animated");
   assert(st.range === 72 && st.head === "Last 3 Days", `channels: default range is 3d (72h): ${JSON.stringify(st)}`);
   assert(st.nodes === 40 && st.out === 0, `channels: All Channels lights every in-window agent without leaking 10d-old posts: ${JSON.stringify(st)}`);
   assert(!st.ids.includes("old-a") && !st.ids.includes("old-b"), `channels: historical posts outside 72h do not leak into graph: ${st.ids}`);
@@ -9862,8 +8920,7 @@ async function runChannelsTest(browser, baseUrl, outDir) {
   if (outDir) await page.screenshot({ path: path.join(outDir, "channels-mac-light.png") });
 
   await page.click('#chlist .ch[data-ch="alpha"]');
-  await page.waitForTimeout(700);
-  st = await state();
+  st = await settledState((x) => x.posts === 2 && x.msgs === 2 && x.out > 30 && x.selected === "alpha");
   assert(st.posts === 2 && st.tags === 0 && st.msgs === 2 && st.out > 30 && st.selected === "alpha", `channels: picking a channel filters the posts and fades the rest: ${JSON.stringify(st)}`);
 
   // Pick gamma (active 2 days ago), then switch to 24h: gamma drops out, falls back to All Channels,
@@ -9871,8 +8928,7 @@ async function runChannelsTest(browser, baseUrl, outDir) {
   await page.click('#chlist .ch[data-ch="gamma"]');
   await page.waitForTimeout(400);
   await page.click('#grange button[data-hours="24"]');
-  await page.waitForTimeout(700);
-  st = await state();
+  st = await settledState((x) => x.range === 24 && x.selected === "" && x.posts === 5 && x.nodes === 12 && x.outside === 0);
   assert(st.range === 24 && st.head === "Last 24 Hours", `channels: 24h updates heading and active button: ${JSON.stringify(st)}`);
   assert(st.paths.includes("/api/channels?hours=24"), `channels: 24h requests /api/channels?hours=24: ${st.paths}`);
   assert(JSON.stringify(st.list) === JSON.stringify(["", "alpha", "beta"]), `channels: 24h hides channels quiet for >24h: ${JSON.stringify(st.list)}`);
@@ -9883,24 +8939,21 @@ async function runChannelsTest(browser, baseUrl, outDir) {
 
   // Switch to 30d: brings back archive channel and 10d-old agents.
   await page.click('#grange button[data-hours="720"]');
-  await page.waitForTimeout(700);
-  st = await state();
+  st = await settledState((x) => x.range === 720 && x.list.includes("archive") && x.nodes === 42);
   assert(st.range === 720 && st.head === "Last 30 Days", `channels: 30d updates heading: ${JSON.stringify(st)}`);
   assert(st.paths.includes("/api/channels?hours=720"), `channels: 30d requests /api/channels?hours=720: ${st.paths}`);
   assert(st.list.includes("archive") && st.nodes === 42 && st.ids.includes("old-a"), `channels: 30d includes older active channels and agents: ${JSON.stringify(st)}`);
 
-  // Toggle Show the user on and off: fetches with &user=1, shows user node & post, then hides again.
+  // Toggle Show User on and off: fetches with &person=1, shows user node & post, then hides again.
   await page.click("#gset");
   await page.waitForTimeout(100);
-  await page.click("#g-user");
-  await page.waitForTimeout(400);
-  st = await state();
-  assert(st.paths.some((p) => p.includes("/api/channels?hours=720&user=1")), `channels: Show the user requests user=1: ${st.paths}`);
-  assert(st.ids.includes("user") && st.posts === 6, `channels: Show the user includes user node and post: ${JSON.stringify(st)}`);
-  await page.click("#g-user");
-  await page.waitForTimeout(400);
-  st = await state();
-  assert(!st.ids.includes("user") && st.posts === 5, `channels: turning Show the user off hides user again: ${JSON.stringify(st)}`);
+  await page.click("#g-person");
+  st = await settledState((x) => x.ids.includes("user") && x.posts === 6);
+  assert(st.paths.some((p) => p.includes("/api/channels?hours=720&person=1")), `channels: Show User requests person=1: ${st.paths}`);
+  assert(st.ids.includes("user") && st.posts === 6, `channels: Show User includes user node and post: ${JSON.stringify(st)}`);
+  await page.click("#g-person");
+  st = await settledState((x) => !x.ids.includes("user") && x.posts === 5);
+  assert(!st.ids.includes("user") && st.posts === 5, `channels: turning Show User off hides user again: ${JSON.stringify(st)}`);
   await page.click("#gset");
   await page.waitForTimeout(100);
 
@@ -9935,6 +8988,11 @@ async function runChannelsTest(browser, baseUrl, outDir) {
     assert(geom.gset.right < geom.grange.left && geom.grange.right < geom.zoom.left, `channels iPhone ${w}px: controls do not overlap: ${JSON.stringify(geom)}`);
     assert(geom.grange.left >= geom.graph.left && geom.zoom.right <= geom.graph.right, `channels iPhone ${w}px: controls stay inside #graph: ${JSON.stringify(geom)}`);
     assert(geom.gcard.top >= geom.graph.top && geom.gcard.bottom <= geom.grange.top, `channels iPhone ${w}px: #gcard stays inside #graph above #grange: ${JSON.stringify(geom)}`);
+    await mpage.click("#gset");
+    await mpage.waitForTimeout(150);
+    const mn = await graphNames(mpage);
+    checkNames(mn, `iPhone ${w}px`);
+    assert(mn.cap <= 14, `channels iPhone ${w}px: a narrow graph caps names at <= 14 agents: ${JSON.stringify(mn)}`);
     if (outDir) await mpage.screenshot({ path: path.join(outDir, shot) });
     await mpage.close();
   }
@@ -9978,7 +9036,7 @@ async function runMemoryPageTest(browser, baseUrl) {
       dream_requested: 0,
       inbox: { pending: 0, oldest_at: null, sessions: [] },
       runner: {
-        host: "workstation",
+        host: "linux-workstation",
         model: "gemini-4-neon-medium",
         cadence: { every_n: 5, idle_s: 120, dream_hours: 168, dream_sessions: 5, auto_dream: true },
         last_pass_at: Math.floor(Date.parse("2026-12-03T03:58:00Z") / 1000),
@@ -10001,11 +9059,14 @@ async function runMemoryPageTest(browser, baseUrl) {
       },
     },
     instr: {
-      agentix: "# Instructions for Agentix\n\n- Persistent wake-ups.\n",
+      agentix: "# Agentix\n\n- Persistent wake-ups.\n",
+      principles: "---\ntrigger: always_on\n---\n\n# 核心工作原则\n\n- 先核验再动手。\n",
       gemini: "# Style\n\n- Short answers.\n",
       claude: "# Claude Code Notes\n\n- Use wt open.\n",
+      "plugin-rule:extra/rules/guide.md": "---\ntrigger: always_on\n---\n\n# Plugin Guide\n",
     },
-    old: false,      // a runner from before the three targets: Gemini's file alone, no `target`
+    customRules: [], // [{ key, title, path, engines, mounts, max, editable, deletable, text }]
+    old: false,      // a runner from before dynamic `list`: legacy `items` map only
     failSave: null,  // a target whose next save fails
     posts: [],
   };
@@ -10016,21 +9077,53 @@ async function runMemoryPageTest(browser, baseUrl) {
       window.__fx = fx; // the page's own copy: a test changes "the runner" through it
       // The page's days are Hong Kong days: pin "today" to the fixture's last day.
       const real = Date.now; const shift = Date.parse("2026-12-03T04:00:00Z") - real(); Date.now = () => real() + shift;
+      const buildRulesList = () => [
+        { key: "agentix", target: "agentix", title: "AGENTS.md", path: "~/AGENTS.md", engines: ["claude", "gemini"], mounts: ["~/AGENTS.md", "~/CLAUDE.md", "~/.gemini/config/plugins/agentix/rules/AGENTS.md"], max: 24000, editable: true, deletable: false, text: fx.instr.agentix },
+        { key: "principles", target: "principles", title: "PRINCIPLES.md", path: "~/PRINCIPLES.md", engines: ["claude", "gemini"], mounts: ["~/PRINCIPLES.md", "~/.claude/rules/principles.md", "~/.gemini/config/plugins/agentix/rules/PRINCIPLES.md"], max: 24000, editable: true, deletable: false, text: fx.instr.principles },
+        { key: "gemini", target: "gemini", title: ".gemini/AGENTS.md", path: "~/.gemini/AGENTS.md", engines: ["gemini"], mounts: ["~/.gemini/AGENTS.md"], max: 24000, editable: true, deletable: false, text: fx.instr.gemini },
+        { key: "plugin-rule:extra/rules/guide.md", target: "plugin-rule:extra/rules/guide.md", title: "guide.md", path: "~/.gemini/config/plugins/extra/rules/guide.md", engines: ["gemini"], mounts: ["~/.gemini/config/plugins/extra/rules/guide.md"], max: 24000, editable: false, deletable: false, text: fx.instr["plugin-rule:extra/rules/guide.md"] },
+        { key: "claude", target: "claude", title: "CLAUDE.md", path: "~/.claude/CLAUDE.md", engines: ["claude"], mounts: ["~/.claude/CLAUDE.md"], max: null, editable: true, deletable: false, text: fx.instr.claude },
+        ...fx.customRules.map((c) => ({ ...c, target: c.key, text: fx.instr[c.key] ?? c.text })),
+      ];
       window.webkit = { messageHandlers: { page: { postMessage: (m) => {
         if (m.op !== "api") return;
         if (m.path.startsWith("/v1/memory/timeline") && !fx.timeline) { setTimeout(() => window.Page.reply(m.id, 404, '{"error":"not found"}'), 1); return; }
         if (m.path.startsWith("/v1/instructions")) {
-          const q = /[?&]target=(\w+)/.exec(m.path);
-          const target = m.method === "POST" ? (m.body.target || (q && q[1])) : q && q[1];
-          const rec = (t) => (fx.old ? { text: fx.instr.gemini, max: 24000 } : { target: t, text: fx.instr[t], path: t, max: 24000 });
+          const q = /[?&]target=([^&]+)/.exec(m.path);
+          const qTarget = q ? decodeURIComponent(q[1]) : null;
+          const target = m.method === "POST" ? (m.body.target || qTarget) : qTarget;
+          const rec = (t) => buildRulesList().find((x) => x.key === t) || { target: t, key: t, text: fx.instr[t] || "", path: t, max: 24000 };
+          if (m.method === "POST" && m.body && m.body.action === "create") {
+            const name = m.body.name.endsWith(".md") ? m.body.name : `${m.body.name}.md`;
+            const engines = m.body.engines || ["claude", "gemini"];
+            const isClaudeOnly = engines.length === 1 && engines[0] === "claude";
+            const key = isClaudeOnly ? `claude-rule:${name}` : `rule:${name}`;
+            const path = isClaudeOnly ? `~/.claude/rules/${name}` : `~/.gemini/config/rules/${name}`;
+            const text = isClaudeOnly ? `# ${name}\n\n` : `---\ntrigger: always_on\n---\n\n# ${name}\n\n`;
+            const item = { key, target: key, title: name, path, engines, mounts: [path], max: isClaudeOnly ? null : 24000, editable: true, deletable: true, text };
+            fx.instr[key] = text;
+            fx.customRules.push(item);
+            setTimeout(() => window.Page.reply(m.id, 200, JSON.stringify({ item, list: buildRulesList() })), 1);
+            return;
+          }
+          if (m.method === "DELETE") {
+            fx.customRules = fx.customRules.filter((c) => c.key !== target);
+            delete fx.instr[target];
+            setTimeout(() => window.Page.reply(m.id, 200, JSON.stringify({ deleted: target, list: buildRulesList() })), 1);
+            return;
+          }
           if (m.method === "POST") {
             window.__posts = (window.__posts || []).concat([{ path: m.path, body: m.body }]);
             if (fx.failSave === target) { setTimeout(() => window.Page.reply(m.id, 400, '{"error":"disk full"}'), 1); return; }
-            fx.instr[fx.old ? "gemini" : target] = m.body.text;
+            fx.instr[target] = m.body.text;
             setTimeout(() => window.Page.reply(m.id, 200, JSON.stringify(rec(target))), 1);
             return;
           }
-          const body = target ? rec(target) : fx.old ? rec("gemini") : { ...rec("gemini"), items: { agentix: rec("agentix"), gemini: rec("gemini"), claude: rec("claude") } };
+          const body = target
+            ? rec(target)
+            : fx.old
+              ? { items: { agentix: rec("agentix"), gemini: rec("gemini"), claude: rec("claude") } }
+              : { items: { agentix: rec("agentix"), gemini: rec("gemini"), claude: rec("claude") }, list: buildRulesList() };
           setTimeout(() => window.Page.reply(m.id, 200, JSON.stringify(body)), 1);
           return;
         }
@@ -10072,7 +9165,7 @@ async function runMemoryPageTest(browser, baseUrl) {
       sub: document.querySelector(".tl-sub").textContent,
       border: cs("#detail").borderLeftWidth,
       radii: [cs("#list").borderTopLeftRadius, cs("#detail").borderTopLeftRadius, cs("#top .mcard").borderTopLeftRadius],
-      rows: [...document.querySelectorAll(".frow .n")].slice(0, 7).map((n) => n.textContent),
+      rows: [...document.querySelectorAll(".frow .n")].slice(0, 9).map((n) => n.textContent),
       rowBox: [document.querySelector(".frow").getBoundingClientRect().height, getComputedStyle(document.querySelector(".frow")).columnGap],
       text: document.body.innerText,
     };
@@ -10082,7 +9175,7 @@ async function runMemoryPageTest(browser, baseUrl) {
   assert(wide.border === "0px", `no line between the tree and the content: ${wide.border}`);
   assert(wide.radii.every((r) => r === "22px"), `the three areas are cards: ${wide.radii}`);
   assert(wide.rowBox[0] === 28 && wide.rowBox[1] === "6px", `tree rows keep their own style (no class shared with Tools): ${wide.rowBox}`);
-  assert(JSON.stringify(wide.rows) === JSON.stringify(["Changes", "Sidecar", "Instructions for Agentix", "Instructions for Gemini", "Instructions for Claude", "Preferences", "Areas"]), `tree order: ${wide.rows}`);
+  assert(JSON.stringify(wide.rows) === JSON.stringify(["Changes", "Sidecar", "AGENTS.md", "PRINCIPLES.md", ".gemini/AGENTS.md", "guide.md", "CLAUDE.md", "Preferences", "Areas"]), `tree order: ${wide.rows}`);
   assert(!/[·|｜]/.test(wide.text), "no middle dot or bar between values");
 
   // Drag from Dec 1 to today: one range, three days on, counts for it.
@@ -10111,52 +9204,89 @@ async function runMemoryPageTest(browser, baseUrl) {
   await page.click('[data-act="run-dream"]');
   await page.waitForFunction(() => window.__dreamRequested === 1);
 
-  // A file opens directly in the syntax-highlighted Markdown editor with gutter marks, wikilinks and auto-save.
+  const mod = process.platform === "darwin" ? "Meta" : "Control";
+  const replaceEditorText = async (p, sel, text) => {
+    await p.click(sel);
+    await p.keyboard.press(`${mod}+a`);
+    await p.keyboard.press("Backspace");
+    if (text) await p.keyboard.insertText(text);
+  };
+
+  // A file opens directly in the single-layer CodeMirror Markdown editor with gutter marks, wikilinks and auto-save.
   await page.click('.frow[data-v="preferences.md"]');
   const file = await page.evaluate(() => {
-    const ta = document.querySelector("#mdtext"), bd = document.querySelector("#mdbackdrop");
+    const ed = document.querySelector("#mdtext");
     return {
-      hasEditor: !!ta,
-      val: ta?.value,
-      stated: document.querySelectorAll("#mdbackdrop .tok-stated").length,
-      wlink: document.querySelectorAll("#mdbackdrop .tok-wlink").length,
-      chg: document.querySelectorAll("#mdbackdrop .mline.ln-chg").length,
+      hasEditor: !!ed && ed.classList.contains("cm-content"),
+      singleLayer: !document.querySelector(".md-backdrop") && !document.querySelector("textarea.md-ta") && !!document.querySelector(".mdedit .cm-editor"),
+      val: ed?.value,
+      stated: document.querySelectorAll("#mdtext .tok-stated").length,
+      wlink: document.querySelectorAll("#mdtext .tok-wlink").length,
+      chg: document.querySelectorAll("#mdtext .mline.ln-chg").length,
       linkChip: document.querySelector(".md-links .wchip")?.textContent,
-      alignedH: ta && bd ? Math.abs(ta.scrollHeight - bd.scrollHeight) <= 2 : false,
     };
   });
-  assert(file.hasEditor && file.stated === 2 && file.wlink === 1 && file.linkChip === "swarm" && file.alignedH, `markdown file editor: ${JSON.stringify(file)}`);
+  assert(file.hasEditor && file.singleLayer && file.stated === 2 && file.wlink === 1 && file.linkChip === "swarm", `markdown file editor: ${JSON.stringify(file)}`);
   // Clicking an outgoing [[wikilink]] chip jumps to the target file, which shows its backlink count.
   await page.click('.md-links .wchip');
   const jumped = await page.evaluate(() => ({
     title: document.querySelector(".c-title")?.textContent,
-    newLines: document.querySelectorAll("#mdbackdrop .mline.ln-new").length,
+    newLines: document.querySelectorAll("#mdtext .mline.ln-new").length,
     back: document.querySelector('[data-act="backlinks"]')?.textContent,
   }));
   assert(jumped.title === "Swarm" && jumped.newLines === 2 && jumped.back === "1 backlink", `wikilink jump and backlink: ${JSON.stringify(jumped)}`);
   // Editing a memory file auto-saves via /v1/memory/write.
-  await page.fill("#mdtext", "---\nname: swarm\ndescription: Agentix\n---\n- [stated] Agentix runs on swarmd\n- [stated] Memory page edited live\n");
+  await replaceEditorText(page, "#mdtext", "---\nname: swarm\ndescription: Agentix\n---\n- [stated] Agentix runs on swarmd\n- [stated] Memory page edited live\n");
   await page.waitForFunction(() => /Saved/.test(document.querySelector("#filesavestate")?.textContent || ""), null, { timeout: 4000 });
   const mw = await page.evaluate(() => window.__memWrites || []);
   assert(mw.length === 1 && mw[0].path === "areas/swarm.md" && mw[0].content.includes("Memory page edited live"), `memory file auto-save: ${JSON.stringify(mw)}`);
 
-  // The three instruction files: each opens its own file, switching loads it, an edit saves to its target.
+  // Ground-truth rules list: each opens its real file with engine pills & mounts, switching reloads it, edits save.
   const editor = () => page.evaluate(() => {
-    const ta = document.querySelector("#instrtext");
-    return { title: document.querySelector(".c-title").textContent, text: ta && ta.value, file: document.querySelector(".pane-foot .mono")?.textContent, state: document.querySelector("#savestate")?.textContent };
+    const ed = document.querySelector("#instrtext");
+    return {
+      title: document.querySelector(".c-title").textContent,
+      text: ed && ed.value,
+      file: document.querySelector(".pane-foot .mono")?.textContent,
+      state: document.querySelector("#savestate")?.textContent,
+      chips: [...document.querySelectorAll(".rule-meta .chip")].map((c) => c.textContent),
+      mounts: document.querySelector(".rule-meta .c-sub")?.textContent || "",
+    };
   });
-  const files = { agentix: ["Instructions for Agentix", "~/AGENTS.md"], gemini: ["Instructions for Gemini", "~/.gemini/AGENTS.md"], claude: ["Instructions for Claude", "~/.claude/CLAUDE.md"] };
-  for (const [k, [title, file]] of Object.entries(files)) {
+  const files = {
+    agentix: ["AGENTS.md", "~/AGENTS.md", ["Claude", "Gemini"]],
+    principles: ["PRINCIPLES.md", "~/PRINCIPLES.md", ["Claude", "Gemini"]],
+    gemini: [".gemini/AGENTS.md", "~/.gemini/AGENTS.md", ["Gemini"]],
+    claude: ["CLAUDE.md", "~/.claude/CLAUDE.md", ["Claude"]],
+  };
+  for (const [k, [title, file, chips]] of Object.entries(files)) {
     await page.click(`.frow[data-v="${k}"]`);
     await page.waitForFunction((t) => document.querySelector(".c-title")?.textContent === t, title);
     const ed = await editor();
-    assert(ed.text === fx.instr[k] && ed.file === file && /^Loaded/.test(ed.state), `${title} opens ${file}: ${JSON.stringify(ed)}`);
+    assert(ed.text === fx.instr[k] && ed.file === file && /^Loaded/.test(ed.state) && JSON.stringify(ed.chips) === JSON.stringify(chips) && ed.mounts === "", `${title} opens ${file}: ${JSON.stringify(ed)}`);
   }
+  // Read-only plugin rule renders Read-only chip and does not auto-save.
+  await page.click('.frow[data-v="plugin-rule:extra/rules/guide.md"]');
+  await page.waitForFunction(() => document.querySelector(".c-title")?.textContent === "guide.md");
+  const ro = await editor();
+  assert(ro.chips.includes("Read-only") && /^Read-only/.test(ro.state), `read-only plugin rule: ${JSON.stringify(ro)}`);
+
+  // Creating and deleting a custom multi-engine rule inline from the Rules section header.
+  await page.click('[data-act="new-rule"]');
+  await page.fill("#newrule", "my-guard");
+  await page.click('[data-act="create-rule"]');
+  await page.waitForFunction(() => document.querySelector(".c-title")?.textContent === "my-guard.md");
+  assert((await editor()).chips.join(",") === "Claude,Codex,Gemini", "new all-engine rule shows all three engine chips");
+  await page.click('[data-act="rule-more"]');
+  await page.click('.menu button.danger');
+  await page.click('.confirm button.go.danger');
+  await page.waitForFunction(() => !document.querySelector('.frow[data-v="rule:my-guard.md"]'));
+
   // Switching reads the file again: an edit made elsewhere (another machine, an agent) shows.
   await page.evaluate(() => { window.__fx.instr.agentix = "changed elsewhere\n"; });
   await page.click('.frow[data-v="agentix"]');
   await page.waitForFunction(() => document.querySelector("#instrtext")?.value === "changed elsewhere\n");
-  await page.fill("#instrtext", "# Instructions for Agentix\n\n- Edited here.\n");
+  await replaceEditorText(page, "#instrtext", "# Agentix\n\n- Edited here.\n");
   await page.waitForFunction(() => /Saved/.test(document.querySelector("#savestate")?.textContent || ""), null, { timeout: 4000 });
   const posts = await page.evaluate(() => window.__posts);
   assert(posts.length === 1 && posts[0].body.target === "agentix" && /target=agentix/.test(posts[0].path) && posts[0].body.text.includes("Edited here"), `an edit saves to its own target: ${JSON.stringify(posts)}`);
@@ -10164,16 +9294,192 @@ async function runMemoryPageTest(browser, baseUrl) {
   await page.click('.frow[data-v="agentix"]');
   assert((await editor()).text.includes("Edited here"), "the saved text stays after switching away and back");
   // Emptying a file never saves (an empty save deletes it).
-  await page.fill("#instrtext", "  ");
+  await replaceEditorText(page, "#instrtext", "  ");
   await page.waitForTimeout(1000);
   assert((await page.evaluate(() => window.__posts.length)) === 1, "an emptied editor does not save");
   await page.close();
+
+  // Older runner without `list` still falls back smoothly to the 3 legacy targets.
+  fx.old = true;
+  page = await open(1060);
+  const legacyRows = await page.evaluate(() => [...document.querySelectorAll(".frow .n")].slice(0, 6).map((n) => n.textContent));
+  assert(JSON.stringify(legacyRows) === JSON.stringify(["Changes", "Sidecar", "AGENTS.md", ".gemini/AGENTS.md", "CLAUDE.md", "Preferences"]), `legacy fallback rows: ${legacyRows}`);
+  await page.close();
+  fx.old = false;
+
+  // Long CJK + English + backtick + multi-level heading regression (app-bugs#268):
+  // covers both Wiki file editor and Instructions editor, scrolling to the very bottom, clicking the
+  // last line without losing focus, typing/backspacing/undo/redo with caret locked to the same DOM
+  // layer, and light/dark appearance tokens.
+  const longBody = [
+    "# Communication Style",
+    "",
+    "像一个靠谱同事在聊天软件里发消息，不要写成汇报文档、咨询报告或说明书。",
+    "",
+    "## 篇幅与表达层级",
+    ...Array.from({ length: 18 }, (_, i) =>
+      `- [stated] 第 ${i + 1} 条中英混排长段落测试：调用 \`call_mcp_tool\` 与 \`progress_step\` 时保持 \`ServerName\` 前缀完整，参考 [[swarm]] 与 \`~/artifacts/<id>/\` 的持久化边界说明（2026-12-07）`
+    ),
+    "",
+    "### Antigravity / Gemini 补充",
+    ...Array.from({ length: 18 }, (_, i) =>
+      `- [observed] 底部区域第 ${i + 1} 条测试：\`read_file\`、\`write_file\`、\`edit_file\` 一律传 \`/home/alice/...\` 绝对路径，长行自动换行时绝不能出现光标与渲染文本错层（2026-12-07）`
+    ),
+    "- [inferred] 末行回归校验哨兵 `final-line-sentinel`（2026-12-07）",
+  ].join("\n");
+  fx.files.push({
+    path: "topics/long-cjk.md",
+    sha: "long1",
+    content: `---\nname: long-cjk\ndescription: Long CJK editor regression\n---\n${longBody}`,
+  });
+  fx.instr.gemini = longBody;
+
+  const verifyLongEditor = async (openFile, editorId) => {
+    const p = await open(1060, { file: openFile });
+    await p.waitForSelector(`#${editorId}`);
+
+    // Scroll to the very bottom (looping a few frames so CM6 settles wrapped-line heights) and click the final line.
+    const bottomTarget = await p.evaluate(async (id) => {
+      const scroller = document.querySelector(".mdedit .cm-scroller");
+      if (!scroller) return { ok: false, reason: "no scroller" };
+      const raf2 = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      await raf2();
+      for (let i = 0; i < 8; i++) {
+        scroller.scrollTop = scroller.scrollHeight;
+        await raf2();
+        const lines = [...document.querySelectorAll(`#${id} .cm-line`)];
+        const hasLast = lines.some((el) => el.textContent.includes("final-line-sentinel"));
+        if (hasLast && scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 4) break;
+      }
+      return { ok: true, scrollHeight: scroller.scrollHeight, clientHeight: scroller.clientHeight, scrollTop: scroller.scrollTop };
+    }, editorId);
+    assert(bottomTarget.ok && bottomTarget.scrollHeight > bottomTarget.clientHeight + 200, `${openFile} is genuinely scrollable: ${JSON.stringify(bottomTarget)}`);
+
+    const lastLinePt = await p.evaluate((id) => {
+      const scroller = document.querySelector(".mdedit .cm-scroller");
+      const lines = [...document.querySelectorAll(`#${id} .cm-line`)];
+      const last = lines.find((el) => el.textContent.includes("final-line-sentinel")) || lines[lines.length - 1];
+      if (!last || !scroller) return null;
+      const r = last.getBoundingClientRect(), sr = scroller.getBoundingClientRect();
+      return {
+        text: last.textContent,
+        x: Math.min(r.right - 8, r.left + Math.min(180, r.width * 0.5)),
+        y: r.top + Math.min(r.height / 2, 12),
+        visible: r.top >= sr.top - 2 && r.bottom <= sr.bottom + 2,
+      };
+    }, editorId);
+    assert(lastLinePt && lastLinePt.text.includes("final-line-sentinel") && lastLinePt.visible, `${openFile} final line visible after scrolling to bottom: ${JSON.stringify(lastLinePt)}`);
+
+    await p.mouse.click(lastLinePt.x, lastLinePt.y);
+    const caretCheck = () => p.evaluate((id) => {
+      const ed = document.getElementById(id);
+      const scroller = document.querySelector(".mdedit .cm-scroller");
+      const sel = window.getSelection();
+      const range = sel && sel.rangeCount ? sel.getRangeAt(0) : null;
+      let node = sel && sel.anchorNode;
+      if (node && node.nodeType === 3) node = node.parentElement;
+      const line = node && node.closest ? node.closest(".cm-line") : null;
+      const cr = range ? (range.getClientRects()[0] || range.getBoundingClientRect()) : null;
+      const lr = line ? line.getBoundingClientRect() : null;
+      const sr = scroller ? scroller.getBoundingClientRect() : null;
+      return {
+        focusedId: document.activeElement && document.activeElement.id,
+        inEditor: !!ed && ed.contains(sel && sel.anchorNode),
+        collapsed: !!(sel && sel.isCollapsed),
+        lineText: line ? line.textContent : null,
+        sameLayerAligned: !!(cr && lr && sr && cr.top >= lr.top - 4 && cr.bottom <= lr.bottom + 4 && cr.top >= sr.top - 4 && cr.bottom <= sr.bottom + 4),
+        singleLayer: !document.querySelector(".md-backdrop") && !document.querySelector("textarea.md-ta"),
+      };
+    }, editorId);
+
+    const afterClick = await caretCheck();
+    assert(afterClick.focusedId === editorId && afterClick.inEditor && afterClick.collapsed && afterClick.lineText?.includes("final-line-sentinel") && afterClick.sameLayerAligned && afterClick.singleLayer, `${openFile} bottom click focuses last line on same layer: ${JSON.stringify(afterClick)}`);
+
+    // Type CJK + ASCII text and backspace on the bottom line; caret must stay aligned on that exact line.
+    await p.keyboard.press("End");
+    await p.keyboard.insertText(" 补丁校验");
+    await p.keyboard.type("XYZ");
+    await p.keyboard.press("Backspace");
+    await p.keyboard.press("Backspace");
+    await p.keyboard.press("Backspace");
+    const afterType = await caretCheck();
+    assert(afterType.focusedId === editorId && afterType.lineText?.includes("补丁校验") && !afterType.lineText.includes("XYZ") && afterType.sameLayerAligned, `${openFile} type+backspace keeps caret aligned: ${JSON.stringify(afterType)}`);
+
+    // Undo / Redo works inside CodeMirror 6 (CM6 binds Mod-y on Linux/Win, Mod-Shift-z on macOS).
+    const redoKey = process.platform === "darwin" ? "Shift+Meta+z" : "Control+y";
+    await p.keyboard.press(`${mod}+z`);
+    await p.keyboard.press(`${mod}+z`);
+    const undone = await p.evaluate((id) => document.getElementById(id).value.includes("补丁校验"), editorId);
+    assert(!undone, `${openFile} undo reverts typed text`);
+    await p.keyboard.press(redoKey);
+    await p.keyboard.press(redoKey);
+    const redone = await p.evaluate((id) => document.getElementById(id).value.includes("补丁校验"), editorId);
+    assert(redone, `${openFile} redo restores typed text`);
+
+    // Scroll back up to a bold heading and click it: bold .tok-h stays aligned on the same layer.
+    // Wait two frames so Redo's scrollIntoView measure finishes before scrolling up.
+    await p.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+    await p.evaluate(() => { document.querySelector(".mdedit .cm-scroller").scrollTop = 0; });
+    await p.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+    const headPt = await p.evaluate((id) => {
+      const scroller = document.querySelector(".mdedit .cm-scroller");
+      const h = [...document.querySelectorAll(`#${id} .tok-h`)].find((el) => el.textContent.includes("Communication Style")) || document.querySelector(`#${id} .tok-h`);
+      if (!h || !scroller) return null;
+      const r = h.getBoundingClientRect(), sr = scroller.getBoundingClientRect();
+      return {
+        x: r.left + Math.min(60, r.width / 2),
+        y: r.top + r.height / 2,
+        weight: getComputedStyle(h).fontWeight,
+        visible: r.top >= sr.top - 2 && r.bottom <= sr.bottom + 2,
+      };
+    }, editorId);
+    assert(headPt && Number(headPt.weight) >= 700 && headPt.visible, `${openFile} heading is visible and bold in single layer: ${JSON.stringify(headPt)}`);
+    await p.mouse.click(headPt.x, headPt.y);
+    const headCaret = await caretCheck();
+    assert(headCaret.focusedId === editorId && headCaret.lineText?.includes("Communication Style") && headCaret.sameLayerAligned, `${openFile} bold heading click aligned: ${JSON.stringify(headCaret)}`);
+
+    // Wheel-scrolling moves .cm-scroller cleanly and clicking the bottom line again stays focused.
+    await p.mouse.move(headPt.x, headPt.y);
+    await p.mouse.wheel(0, 2400);
+    await p.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+    const afterWheel = await p.evaluate(() => {
+      const s = document.querySelector(".mdedit .cm-scroller");
+      return { scrollTop: s.scrollTop, max: s.scrollHeight - s.clientHeight };
+    });
+    assert(afterWheel.scrollTop > 100, `${openFile} wheel scrolls editor: ${JSON.stringify(afterWheel)}`);
+
+    // Light & dark theme appearance tokens on the single-layer editor.
+    const appearance = await p.evaluate((id) => {
+      const snap = () => {
+        const content = document.getElementById(id);
+        const code = document.querySelector(`#${id} .tok-code`);
+        return {
+          theme: document.documentElement.dataset.theme,
+          color: getComputedStyle(content).color,
+          caret: getComputedStyle(content).caretColor,
+          codeColor: code ? getComputedStyle(code).color : null,
+        };
+      };
+      const light = snap();
+      window.Page.setTheme("dark");
+      const dark = snap();
+      window.Page.setTheme("light");
+      return { light, dark };
+    }, editorId);
+    assert(appearance.light.color !== appearance.dark.color && appearance.light.caret !== appearance.dark.caret && appearance.light.codeColor !== appearance.dark.codeColor, `${openFile} light/dark editor tokens adapt: ${JSON.stringify(appearance)}`);
+    await p.close();
+  };
+
+  await verifyLongEditor("topics/long-cjk.md", "mdtext");
+  await verifyLongEditor("gemini", "instrtext");
+  fx.files = fx.files.filter((f) => f.path !== "topics/long-cjk.md");
+  fx.instr.gemini = "# Style\n\n- Short answers.\n";
 
   // A failed save shows the error and Revert brings back the saved file.
   fx.failSave = "claude";
   page = await open(1060, { file: "claude" });
   await page.waitForSelector("#instrtext");
-  await page.fill("#instrtext", "broken edit");
+  await replaceEditorText(page, "#instrtext", "broken edit");
   await page.waitForFunction(() => /disk full/.test(document.querySelector("#savestate")?.textContent || ""), null, { timeout: 4000 });
   assert(await page.evaluate(() => !!document.querySelector('#savestate [data-act="instr-revert"]')), "a failed save offers Revert");
   assert((await editor()).text === "broken edit", "a failed save keeps what was typed");
@@ -10183,25 +9489,14 @@ async function runMemoryPageTest(browser, baseUrl) {
   fx.failSave = null;
   await page.close();
 
-  // An older runner (Gemini's file alone): Gemini still edits, Agentix and Claude open no editor
-  // (that runner would write them into Gemini's file).
-  fx.old = true;
-  page = await open(1060, { file: "agentix" });
-  await page.waitForFunction(() => /Unavailable/.test(document.querySelector("#detail").innerText));
-  assert(await page.evaluate(() => !document.querySelector("#instrtext")), "an older runner: no Agentix editor");
-  await page.click('.frow[data-v="gemini"]');
-  assert((await editor()).text === fx.instr.gemini, "an older runner: Gemini still opens");
-  fx.old = false;
-  await page.close();
-
   // Narrow: the strip scrolls with the tree in one column, a file pushes in with the highlighted editor.
   page = await open(390, { file: "areas/swarm.md" });
   const narrow = await page.evaluate(() => ({
     top: getComputedStyle(document.querySelector("#top")).display,
     strip: !!document.querySelector("#list .dstrip"),
     pushed: document.body.classList.contains("pushed"),
-    hasEditor: !!document.querySelector("#detail #mdtext"),
-    newLines: document.querySelectorAll("#detail #mdbackdrop .mline.ln-new").length,
+    hasEditor: !!document.querySelector("#detail #mdtext.cm-content"),
+    newLines: document.querySelectorAll("#detail #mdtext .mline.ln-new").length,
   }));
   assert(narrow.top === "none" && narrow.strip && narrow.pushed && narrow.hasEditor && narrow.newLines === 1, `narrow layout: ${JSON.stringify(narrow)}`);
   await page.close();
@@ -10232,7 +9527,7 @@ async function runFileViewerTest(browser, baseUrl) {
   // 1. Markdown defaults to rendered GFM (never raw '# '), toggles cleanly to source, and honors #L anchors.
   await page.evaluate(() => {
     window.SwarmChat.setFile({
-      path: "/home/user/artifacts/demo/rubric.md",
+      path: "/home/alice/artifacts/demo/rubric.md",
       name: "rubric.md",
       size: 240,
       source: "r2",
@@ -10263,7 +9558,7 @@ async function runFileViewerTest(browser, baseUrl) {
   // Opening Markdown with #L2-L3 lands directly in source with marked rows.
   await page.evaluate(() => {
     window.SwarmChat.setFile({
-      path: "/home/user/artifacts/demo/rubric.md",
+      path: "/home/alice/artifacts/demo/rubric.md",
       name: "rubric.md",
       text: "# One\nline two\nline three\nline four",
       lineStart: 2,
@@ -10281,7 +9576,7 @@ async function runFileViewerTest(browser, baseUrl) {
   // 2. CSV interactive table renders headers, sorts numerically, and filters.
   await page.evaluate(() => {
     window.SwarmChat.setFile({
-      path: "/home/user/artifacts/demo/scores.csv",
+      path: "/home/alice/artifacts/demo/scores.csv",
       name: "scores.csv",
       text: "name,score\nalpha,0.4\nbeta,0.9\ngamma,0.7\n",
     });
@@ -10298,7 +9593,7 @@ async function runFileViewerTest(browser, baseUrl) {
   // 3. JSON collapsible tree + JSONL record stream + Diff + Directory listing.
   await page.evaluate(() => {
     window.SwarmChat.setFile({
-      path: "/home/user/artifacts/demo/config.json",
+      path: "/home/alice/artifacts/demo/config.json",
       name: "config.json",
       text: JSON.stringify({ enabled: true, nested: { count: 42 } }),
     });
@@ -10309,7 +9604,7 @@ async function runFileViewerTest(browser, baseUrl) {
 
   await page.evaluate(() => {
     window.SwarmChat.setFile({
-      path: "/home/user/artifacts/demo/trace.jsonl",
+      path: "/home/alice/artifacts/demo/trace.jsonl",
       name: "trace.jsonl",
       text: '{"step":1,"status":"ok","note":"done"}\n{"step":2,"status":"err","note":"boom"}\n',
     });
@@ -10320,7 +9615,7 @@ async function runFileViewerTest(browser, baseUrl) {
 
   await page.evaluate(() => {
     window.SwarmChat.setFile({
-      path: "/home/user/artifacts/demo/fix.diff",
+      path: "/home/alice/artifacts/demo/fix.diff",
       name: "fix.diff",
       text: "diff --git a/a.swift b/a.swift\n@@ -1,2 +1,2 @@\n-old\n+new\n ctx\n",
     });
@@ -10331,12 +9626,12 @@ async function runFileViewerTest(browser, baseUrl) {
 
   await page.evaluate(() => {
     window.SwarmChat.setFile({
-      path: "/home/user/artifacts/demo",
+      path: "/home/alice/artifacts/demo",
       name: "demo",
       isDir: true,
       entries: [
-        { name: "sub", path: "/home/user/artifacts/demo/sub", is_dir: true, size: 0 },
-        { name: "rubric.md", path: "/home/user/artifacts/demo/rubric.md", is_dir: false, size: 240 },
+        { name: "sub", path: "/home/alice/artifacts/demo/sub", is_dir: true, size: 0 },
+        { name: "rubric.md", path: "/home/alice/artifacts/demo/rubric.md", is_dir: false, size: 240 },
       ],
     });
   });
@@ -10353,6 +9648,35 @@ async function runFileViewerTest(browser, baseUrl) {
 // WCAG AA (>= 4.5:1) contrast for body, Markdown links, quotes, and brief .member-ref capsules
 // across Light, Dark iOS OLED, and Dark Mac Catalyst canvases.
 async function runUserBubbleTest(browser, baseUrl, outDir) {
+  // Observe the patch on the page's own frames. A round trip to the test driver can
+  // miss the entire user-in class, or time out while the bubble is already visible.
+  const patchAndWatch = ({ upsert, entrance, timeout, name }) => new Promise((resolve, reject) => {
+    const id = upsert.at(-1).id;
+    const block = () => document.querySelector(`[data-block-id="${id}"]`);
+    const start = performance.now();
+    let frame;
+    function fail() {
+      cancelAnimationFrame(frame);
+      const el = block();
+      const status = el ? `class=${el.className} height=${el.getBoundingClientRect().height} visibility=${getComputedStyle(el).visibility}` : "not attached";
+      reject(new Error(`${name}: ${id} did not ${entrance ? "start user-in" : "become visible"} within ${timeout}ms (${status})`));
+    }
+    const timer = setTimeout(fail, timeout);
+    function check() {
+      const el = block();
+      const rect = !entrance && el?.getBoundingClientRect();
+      const ready = entrance
+        ? el?.classList.contains("user-in") && el.querySelector(".user-bubble")?.getAnimations()
+          .some((a) => a.animationName === "user-bubble-in")
+        : rect?.width > 0 && rect.height > 0 && getComputedStyle(el).visibility === "visible";
+      if (performance.now() - start > timeout) { clearTimeout(timer); return fail(); }
+      if (ready) { clearTimeout(timer); return resolve(); }
+      frame = requestAnimationFrame(check);
+    }
+    window.SwarmChat.receive({ type: "patch", sessionId: "bubble-test", upsert });
+    frame = requestAnimationFrame(check);
+  });
+
   const parseRgba = (str) => {
     const m = String(str || "").match(/rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)(?:[\s,/]+([\d.]+))?\s*\)/);
     if (!m) throw new Error(`unparseable color: ${str}`);
@@ -10421,7 +9745,7 @@ async function runUserBubbleTest(browser, baseUrl, outDir) {
         items: [
           {
             id: "u1", ord: 1, kind: "user", ts: 1796530320,
-            text: "[阅读原文](https://news.example.com/read/50757517)\n> 大面积高饱和色块会削弱长对话阅读专注度\n\n帮我解读这篇文章，顺便核对 `--user-bg` 在浅色和深色下的表现，让 @agentix-lead 记录。",
+            text: "[阅读原文](https://rss.example.com/read/50757517)\n> 大面积高饱和色块会削弱长对话阅读专注度\n\n帮我解读这篇文章，顺便核对 `--user-bg` 在浅色和深色下的表现，让 @agentix-lead 记录。",
           },
           {
             id: "a1", ord: 2, kind: "agent", ts: 1796530380,
@@ -10557,15 +9881,18 @@ async function runUserBubbleTest(browser, baseUrl, outDir) {
 
     // Live patch entrance: brand-new consecutive user message right after clamped u5 gets .user-in,
     // cleans it up, hides u5's tail, and keeps tight ~4px burst spacing with u5's in-bubble Show More!
-    await page.evaluate(() => {
-      window.SwarmChat.receive({
-        type: "patch",
-        sessionId: "bubble-test",
-        upsert: [{ id: "u6", ord: 7, kind: "user", ts: 1796532260, text: "然后这个 summary 可以用中文，这样我看的就比较轻松。" }],
-      });
+    await page.evaluate(patchAndWatch, {
+      name: c.name, entrance: true, timeout: 1000,
+      upsert: [{ id: "u6", ord: 7, kind: "user", ts: 1796532260, text: "然后这个 summary 可以用中文，这样我看的就比较轻松。" }],
     });
-    await page.waitForSelector('[data-block-id="u6"].user-in', { state: "attached", timeout: 1000 });
-    await page.waitForTimeout(420);
+    // The class goes when the 300 ms entrance ends (animationend, or app.js's 360 ms fallback timer)
+    // and u5's tail fades out on --t-quick: wait for both instead of a fixed sleep that a busy Mac can
+    // outrun.
+    await page.waitForFunction(() => {
+      const s6 = document.querySelector('[data-block-id="u6"]');
+      const t5 = document.querySelector('[data-block-id="u5"] .user-tail');
+      return s6 && !s6.classList.contains("user-in") && t5 && parseFloat(getComputedStyle(t5).opacity) === 0;
+    }, null, { timeout: 2000 });
     const burstCheck = await page.evaluate(() => {
       const s6 = document.querySelector('[data-block-id="u6"]');
       const c5 = document.querySelector('[data-block-id="u5"] .user-card')?.getBoundingClientRect();
@@ -10591,18 +9918,18 @@ async function runUserBubbleTest(browser, baseUrl, outDir) {
       "改宽到 4 小时重启后，刚已经按 76.6 分捞回新一批旧题，剩下 45 道高优先待回收题正在陆续出货。」\n\n" +
       "这直接决定接下来「1万条多样环境轨迹」的 SFT 续训方向。";
     const midLongText = Array.from({ length: 16 }, (_, idx) => `中等长度气泡折叠验证第 ${idx + 1} 行：应按 32% 视口高度收起。`).join("\n");
-    await page.evaluate(({ longQuoteText, midLongText }) => {
-      window.SwarmChat.receive({
-        type: "patch",
-        sessionId: "bubble-test",
-        upsert: [
-          { id: "u7", ord: 8, kind: "user", ts: 1796532600, text: longQuoteText },
-          { id: "u8", ord: 9, kind: "user", ts: 1796533000, text: midLongText },
-        ],
-      });
-    }, { longQuoteText, midLongText });
-    await page.waitForSelector('[data-block-id="u8"]', { timeout: 1500 });
-    await page.waitForTimeout(420);
+    await page.evaluate(patchAndWatch, {
+      name: c.name, entrance: false, timeout: 1500,
+      upsert: [
+        { id: "u7", ord: 8, kind: "user", ts: 1796532600, text: longQuoteText },
+        { id: "u8", ord: 9, kind: "user", ts: 1796533000, text: midLongText },
+      ],
+    });
+    // Measure once both entrances (300 ms, 360 ms cleanup fallback) and their height growth are over.
+    await page.waitForFunction(() => ["u7", "u8"].every((id) => {
+      const el = document.querySelector(`[data-block-id="${id}"]`);
+      return el && !el.classList.contains("user-in") && !el.getAnimations({ subtree: true }).some((a) => a.playState === "running");
+    }), null, { timeout: 2000 });
 
     const qm = await page.evaluate(() => {
       const b7 = document.querySelector('[data-block-id="u7"] .block-user');
@@ -10686,6 +10013,74 @@ async function runUserBubbleTest(browser, baseUrl, outDir) {
     assert(spanCR >= 4.5, `${c.name}: brief .member-ref contrast ${spanCR.toFixed(2)} < 4.5`);
     assert(parseRgba(m.spanBg).a > 0, `${c.name}: brief .member-ref background must be visible`);
 
+    // Cited inbox messages render as soft mist-blue user bubbles (with the user's words on top and
+    // forwarding agent context below in .user-relay-note), while un-cited internal inbox posts stay
+    // on the collapsed .turn-source path (never a blue bubble).
+    await page.evaluate(() => {
+      window.SwarmChat.receive({
+        type: "patch",
+        sessionId: "bubble-test",
+        upsert: [
+          {
+            id: "c1", ord: 20, kind: "inbox", sender: "agentix-lead", ts: 1796534000,
+            cite: "引用我发的话，就让他自己往里面填内容就好了。",
+            text: "按这个方向实现，做完通知 @release。",
+          },
+          {
+            id: "c2", ord: 21, kind: "agent", ts: 1796534060,
+            text: "明白，直接按引用原话实现并给出可见回复。",
+          },
+          {
+            id: "c3", ord: 22, kind: "inbox", sender: "agentix-lead", ts: 1796534120,
+            cite: "纯转发不带补充说明",
+            text: "",
+          },
+          {
+            id: "c4", ord: 23, kind: "inbox", sender: "agentix-lead", ts: 1796534180,
+            text: "纯内部同步，无 cite，不应渲染为用户泡泡。",
+          },
+          {
+            id: "c5", ord: 24, kind: "agent", ts: 1796534240,
+            text: "内部收到。",
+          },
+        ],
+      });
+    });
+    // Patches render on the next animation frame, which can take longer than
+    // 120 ms. Wait for the last reply in this batch, independent of the chips under test.
+    await page.waitForSelector('[data-block-id="c5"]', { state: "attached", timeout: 2000 });
+    const citeCheck = await page.evaluate(() => {
+      const c1 = document.querySelector('[data-block-id="c1"] .block-user');
+      const c3 = document.querySelector('[data-block-id="c3"] .block-user');
+      const c4User = document.querySelector('[data-block-id="c4"] .block-user');
+      const c4Source = document.querySelector('[data-block-id="c4"] .turn-source');
+      const citedEl = c1?.querySelector(".user-cited");
+      const noteEl = c1?.querySelector(".user-relay-note");
+      const fromEl = c1?.querySelector(".user-from .member-ref");
+      const noteSpan = noteEl?.querySelector(".member-ref");
+      return {
+        c1IsBubble: Boolean(c1),
+        c1HasFromChip: Boolean(fromEl),
+        c1CitedText: citedEl?.textContent || "",
+        c1NoteText: noteEl?.textContent || "",
+        c1CitedAboveNote: Boolean(citedEl && noteEl && citedEl.getBoundingClientRect().bottom <= noteEl.getBoundingClientRect().top + 1),
+        c1NoteColor: noteEl ? getComputedStyle(noteEl).color : "",
+        c1NoteHasSpan: Boolean(noteSpan),
+        c3IsBubble: Boolean(c3),
+        c3HasNoNote: Boolean(c3 && !c3.querySelector(".user-relay-note")),
+        c4IsNotBubble: !c4User,
+        c4IsSource: Boolean(c4Source),
+      };
+    });
+    assert(citeCheck.c1IsBubble && citeCheck.c1HasFromChip, `${c.name}: cited inbox must render as user bubble with .user-from chip`);
+    assert(citeCheck.c1CitedText.includes("引用我发的话"), `${c.name}: .user-cited must hold the user's cited words`);
+    assert(citeCheck.c1NoteText.includes("按这个方向实现") && citeCheck.c1NoteHasSpan, `${c.name}: .user-relay-note must render agent context + @agent capsule`);
+    assert(citeCheck.c1CitedAboveNote, `${c.name}: the user's cited words must sit above the forwarding agent's relay note`);
+    const relayNoteCR = contrast(blend(parseRgba(citeCheck.c1NoteColor), bg), bg);
+    assert(relayNoteCR >= 4.5, `${c.name}: .user-relay-note contrast ${relayNoteCR.toFixed(2)} < 4.5`);
+    assert(citeCheck.c3IsBubble && citeCheck.c3HasNoNote, `${c.name}: cite-only inbox renders user bubble with no empty relay divider`);
+    assert(citeCheck.c4IsNotBubble && citeCheck.c4IsSource, `${c.name}: un-cited internal inbox must render as .turn-source, not .block-user`);
+
     if (outDir) {
       fs.mkdirSync(outDir, { recursive: true });
       await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
@@ -10694,21 +10089,960 @@ async function runUserBubbleTest(browser, baseUrl, outDir) {
     }
     await page.close();
   }
+
+  // app-bugs#363: a user bubble whose unclamped height lands inside the old 6.5px `.clamp`
+  // padding-bottom delta `(threshold, threshold + 6.5px]` must never oscillate at 60fps in
+  // ResizeObserver, must keep Show More / Show Less working, and must unclamp cleanly on viewport growth.
+  {
+    const page = await browser.newPage({ viewport: { width: 393, height: 1400 }, deviceScaleFactor: 2 });
+    const roErrors = [];
+    page.on("pageerror", (e) => roErrors.push(String(e)));
+    await page.goto(`${baseUrl}/index.html?platform=ios`, { waitUntil: "networkidle" });
+    await page.evaluate(() => {
+      window.__roErrors = [];
+      window.addEventListener("error", (e) => {
+        if (e && e.message) window.__roErrors.push(String(e.message));
+      });
+    });
+    const edgeText = Array.from({ length: 11 }, (_, idx) => `第 ${idx + 1} 行：气泡边界稳定验证。`).join("\n");
+    await page.evaluate((edgeText) => {
+      window.SwarmChat.receive({
+        type: "setSession",
+        sessionId: "clamp-edge-test",
+        title: "Clamp Edge",
+        state: "idle",
+        working: false,
+        hasOlder: false,
+        items: [
+          { id: "ue1", ord: 1, kind: "user", ts: 1796533100, text: edgeText },
+          { id: "ae1", ord: 2, kind: "agent", ts: 1796533110, text: "收到。" },
+        ],
+      });
+    }, edgeText);
+    await page.waitForSelector('[data-block-id="ue1"] .user-text', { timeout: 2000 });
+    await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+
+    // Measure natural unclamped height at tall viewport, then shrink viewport so unclamped height sits
+    // ~3px above threshold (dead center of the old 6.5px padding-bottom oscillation trap).
+    const natural = await page.evaluate(() => {
+      const el = document.querySelector('[data-block-id="ue1"] .user-text');
+      const blk = el?.closest(".block-user");
+      return {
+        h: el ? el.scrollHeight : 0,
+        clamped: Boolean(blk?.classList.contains("clamp")),
+      };
+    });
+    assert(!natural.clamped && natural.h > 200, `edge bubble should start unclamped at tall viewport: ${JSON.stringify(natural)}`);
+
+    const trapViewportH = Math.round((natural.h - 3 - 44) / 0.32);
+    await page.setViewportSize({ width: 393, height: trapViewportH });
+    await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+
+    // Observe `.block-user` class mutations across 12 frames (~200ms at 60fps) to ensure zero flicker.
+    const stability = await page.evaluate(async () => {
+      const blk = document.querySelector('[data-block-id="ue1"] .block-user');
+      let toggles = 0;
+      const mo = new MutationObserver(() => { toggles += 1; });
+      if (blk) mo.observe(blk, { attributes: true, attributeFilter: ["class"] });
+      for (let i = 0; i < 12; i += 1) {
+        await new Promise((r) => requestAnimationFrame(r));
+      }
+      mo.disconnect();
+      const more = blk?.querySelector(".user-more");
+      return {
+        clamped: Boolean(blk?.classList.contains("clamp")),
+        open: Boolean(blk?.classList.contains("open")),
+        moreVisible: Boolean(more && getComputedStyle(more).display !== "none"),
+        toggles,
+        winErrors: (window.__roErrors || []).slice(),
+      };
+    });
+    assert(
+      stability.clamped && !stability.open && stability.moreVisible && stability.toggles === 0 &&
+        stability.winErrors.length === 0 && roErrors.length === 0,
+      `boundary bubble inside old 6.5px trap must stay clamped with 0 toggles and 0 ResizeObserver errors: ${JSON.stringify({ natural, trapViewportH, stability, roErrors })}`
+    );
+
+    // Expanding Show More -> Show Less stays clamped & stable without ResizeObserver errors.
+    await page.locator('[data-block-id="ue1"] .user-more').click();
+    await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+    const expanded = await page.evaluate(() => {
+      const blk = document.querySelector('[data-block-id="ue1"] .block-user');
+      return {
+        clamped: Boolean(blk?.classList.contains("clamp")),
+        open: Boolean(blk?.classList.contains("open")),
+        winErrors: (window.__roErrors || []).slice(),
+      };
+    });
+    assert(expanded.clamped && expanded.open && expanded.winErrors.length === 0,
+      `expanding boundary bubble must keep clamp & open with 0 errors: ${JSON.stringify(expanded)}`);
+    await page.locator('[data-block-id="ue1"] .user-more').click();
+    await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+
+    const spacer = await page.evaluate(() =>
+      document.querySelector("#root > div[aria-hidden='true']:last-child")?.offsetHeight || 0);
+    assert(spacer === 0, `folding a bubble that fits the viewport left a ${spacer}px spacer`);
+
+    // Growing viewport past hysteresis exits `.clamp` cleanly.
+    await page.setViewportSize({ width: 393, height: 1400 });
+    await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+    const unclamped = await page.evaluate(() => {
+      const blk = document.querySelector('[data-block-id="ue1"] .block-user');
+      const more = blk?.querySelector(".user-more");
+      return {
+        clamped: Boolean(blk?.classList.contains("clamp")),
+        moreHidden: !more || getComputedStyle(more).display === "none",
+        winErrors: (window.__roErrors || []).slice(),
+      };
+    });
+    assert(!unclamped.clamped && unclamped.moreHidden && unclamped.winErrors.length === 0 && roErrors.length === 0,
+      `growing viewport past hysteresis must exit clamp cleanly: ${JSON.stringify({ unclamped, roErrors })}`);
+    await page.close();
+  }
+
+  // A sent message reads its command highlighted; an old @[/path] stays plain text (no member chip).
+  {
+    const page = await browser.newPage({ viewport: { width: 393, height: 852 } });
+    await page.goto(`${baseUrl}/index.html?demo=none&platform=ios`, { waitUntil: "networkidle" });
+    await page.evaluate(() => window.SwarmChat.receive({ type: "setSession", sessionId: "slash", state: "idle", hasOlder: false,
+      items: [{ id: "u-slash", ord: 1, kind: "user", text: "/goal fix @[/repo/src/app/main.py] now", ts: Date.now() / 1000 }] }));
+    await page.waitForTimeout(120);
+    const bubble = await page.evaluate(() => {
+      const el = [...document.querySelectorAll(".user-text")].pop();
+      return el ? { text: el.innerText, chip: !!el.querySelector(".mention-chip"), slash: !!el.querySelector(".slash-chip") } : null;
+    });
+    assert(bubble && bubble.text === "/goal fix @[/repo/src/app/main.py] now" && !bubble.chip && bubble.slash, `slash bubble: ${JSON.stringify(bubble)}`);
+    await page.close();
+  }
   console.log("user bubble palette & polish test: PASSED");
+}
+
+async function runChatUxUpgradesTest(browser, baseUrl) {
+  const page = await webkitPage(browser, { viewport: { width: 1080, height: 760 }, deviceScaleFactor: 2 });
+  const errors = [];
+  page.on("pageerror", (e) => errors.push(e.message));
+  await page.goto(`${baseUrl}/index.html?platform=mac`, { waitUntil: "networkidle" });
+  await sendDock(page);
+
+  const longPara = Array.from({ length: 14 }, (_, i) => `Paragraph ${i + 1}: verifying long transcript scroll, turn navigation rail, and floating back-to-bottom Bloub avatar behavior.`).join("\n\n");
+  const now = Math.floor(Date.now() / 1000);
+  const baseItems = [
+    { id: "u1", ord: 1, kind: "user", ts: now - 300, text: "First prompt about layout" },
+    { id: "a1", ord: 2, kind: "agent", ts: now - 290, text: `${longPara}\n\nEnergy relation $E = mc^2$ and [repo](https://github.com/example/infra).` },
+    { id: "u2", ord: 3, kind: "user", ts: now - 200, text: "Second prompt about search" },
+    { id: "a2", ord: 4, kind: "agent", ts: now - 190, text: longPara },
+    { id: "u3", ord: 5, kind: "user", ts: now - 100, text: "Third prompt about diffs" },
+    { id: "a3", ord: 6, kind: "agent", ts: now - 90, text: "```diff\ndiff --git a/App.swift b/App.swift\n--- a/App.swift\n+++ b/App.swift\n@@ -1 +1 @@\n-let old = 1\n+let next = 2\n```" },
+    { id: "u4", ord: 7, kind: "user", ts: now - 40, text: "Fourth prompt" },
+    { id: "e4", ord: 8, kind: "error", ts: now - 30, text: "Upstream rate limit exceeded" },
+  ];
+
+  await page.evaluate((items) => {
+    window.__swarmSent = [];
+    window.SwarmChat.receive({
+      type: "setSession",
+      sessionId: "ux-test",
+      title: "UX Test",
+      working: false,
+      look: { shape: "galet", face: "happy", color: "#007AFF", state: "waiting" },
+      items,
+    });
+  }, baseItems);
+  await page.waitForTimeout(160);
+
+  // 1. No turn rail on a wide window (the user removed it 2026-12-15); back-to-bottom is hidden at bottom; failed turn shows Continue button.
+  const initState = await page.evaluate(() => ({
+    railCount: document.querySelectorAll("#turn-rail, .turn-rail, .turn-rail-mark").length,
+    backVisible: document.getElementById("back-bottom")?.classList.contains("visible"),
+    canContinue: window.__composerState?.canContinue,
+    diffHasKw: Boolean(document.querySelector(".md-diff-line.is-add .tok-kw")),
+    linkIco: document.querySelector('.md a[href*="github.com"]')?.getAttribute("data-link-ico"),
+  }));
+  assert(initState.railCount === 0, `the turn rail is gone, got ${JSON.stringify(initState)}`);
+  assert(!initState.backVisible, "back-bottom must stay hidden at bottom");
+  assert(initState.canContinue === true, `expected Continue on failed turn, got ${JSON.stringify(initState)}`);
+  assert(initState.diffHasKw, "diff code block should overlay source-language keyword highlighting");
+  assert(initState.linkIco === "github", `expected github link icon, got ${initState.linkIco}`);
+
+  // 2. The composer's Continue (`continueTurn`) sends 继续 as a steer and takes Continue away.
+  await sendCommand(page, "continueTurn");
+  await page.waitForTimeout(60);
+  const contSent = await page.evaluate(() => (window.__swarmSent || []).find((m) => m.action === "send"));
+  assert(contSent && contSent.text === "继续" && contSent.mode === "steer" && contSent.sessionId === "ux-test",
+    `Continue should send 继续, got ${JSON.stringify(contSent)}`);
+  assert((await composerState(page))?.canContinue === false, "Continue goes away once sent");
+
+  // 3. ↑ / ↓ in an empty composer recall the user's earlier prompts, newest first (`composerState.history`).
+  const history = (await composerState(page))?.history;
+  assert(JSON.stringify(history) === JSON.stringify(["Fourth prompt", "Third prompt about diffs", "Second prompt about search", "First prompt about layout"]),
+    `history lists the user's prompts newest first, got ${JSON.stringify(history)}`);
+
+  // 4. Scroll up -> back-to-bottom Bloub avatar appears -> incoming reply lights blue unread dot -> working shifts dot to bottom-right -> click returns to bottom.
+  await page.mouse.move(540, 360);
+  await page.mouse.wheel(0, -1400);
+  // scrollTo changes scrollY synchronously, but the scroll event and the page's
+  // scheduleNavSync callback need a rendering opportunity before we sample.
+  await page.evaluate(() => new Promise((resolve) => {
+    window.scrollTo(0, 0);
+    requestAnimationFrame(() => requestAnimationFrame(resolve));
+  }));
+  await page.waitForTimeout(140);
+  const scrolledState = await page.evaluate(() => ({
+    y: scrollY,
+    visible: document.getElementById("back-bottom")?.classList.contains("visible"),
+    hasBloub: Boolean(document.querySelector("#back-bottom svg.bloub")),
+    hasUnread: Boolean(document.querySelector("#back-bottom .back-bottom-unread")),
+  }));
+  assert(scrolledState.visible && scrolledState.hasBloub && !scrolledState.hasUnread, `scrolled state wrong: ${JSON.stringify(scrolledState)}`);
+  assert(scrolledState.y === 0, `wheel scroll was pulled back to ${scrolledState.y}`);
+
+  await page.evaluate((ts) => {
+    window.SwarmChat.receive({
+      type: "patch",
+      sessionId: "ux-test",
+      working: true,
+      look: { shape: "galet", face: "happy", color: "#007AFF", state: "working" },
+      upsert: [{ id: "a5", ord: 9, kind: "agent", ts, text: "New reply arrived while reading earlier messages." }],
+    });
+  }, now);
+  await page.waitForTimeout(140);
+  // A patch schedules renderChat on the next frame. The timer can beat it.
+  await page.evaluate(() => new Promise(requestAnimationFrame));
+  const unreadState = await page.evaluate(() => ({
+    hasUnread: Boolean(document.querySelector("#back-bottom .back-bottom-unread")),
+    hasStatus: Boolean(document.querySelector("#back-bottom .back-bottom-unread.has-status")),
+    hasSpinner: Boolean(document.querySelector("#back-bottom .bloub-spin .spinner")),
+  }));
+  // Working Bloub carries no corner spinner (2026-12-11), so unread blue dot stays at top-right (!hasStatus).
+  assert(unreadState.hasUnread && !unreadState.hasStatus && !unreadState.hasSpinner, `unread+working state wrong: ${JSON.stringify(unreadState)}`);
+
+  await page.locator("#back-bottom").click();
+  await page.waitForTimeout(450);
+  const atBottom = await page.evaluate(() => ({
+    dist: Math.max(0, document.documentElement.scrollHeight - (window.scrollY + window.innerHeight)),
+    visible: document.getElementById("back-bottom")?.classList.contains("visible"),
+    hasUnread: Boolean(document.querySelector("#back-bottom .back-bottom-unread")),
+  }));
+  assert(atBottom.dist < 20 && !atBottom.visible && !atBottom.hasUnread, `back-bottom click did not settle at bottom: ${JSON.stringify(atBottom)}`);
+
+  // Repeat the actual click with long frames, as on a busy Mac while a reply is streaming.
+  await page.mouse.move(540, 360);
+  await page.mouse.wheel(0, -1400);
+  await page.evaluate(() => {
+    window.scrollTo(0, 0);
+    document.getElementById("back-bottom").addEventListener("click", () => {
+      const until = performance.now() + 330;
+      const busy = () => {
+        const start = performance.now();
+        while (performance.now() - start < 90) { /* a busy frame */ }
+        if (performance.now() < until) requestAnimationFrame(busy);
+      };
+      requestAnimationFrame(busy);
+    }, { once: true });
+  });
+  await page.locator("#back-bottom").click({ timeout: 3000 });
+  await page.waitForTimeout(450);
+  const busyDistance = await page.evaluate(() => document.documentElement.scrollHeight - window.scrollY - innerHeight);
+  assert(Math.abs(busyDistance) < 20, `busy back-bottom click did not settle: ${busyDistance}`);
+
+  // A slow frame can separate a wheel gesture and its scroll event by more
+  // than the momentum timeout. The old bottom anchor must not undo that move.
+  const delayed = await page.evaluate(async () => {
+    // As in runWheelTest, the native move and wheel reach the page in one task.
+    window.scrollTo(0, 0);
+    window.dispatchEvent(new WheelEvent("wheel", { deltaY: -1400 }));
+    const until = performance.now() + 340;
+    while (performance.now() < until) { /* a busy frame */ }
+    for (let i = 0; i < 3; ++i) await new Promise(requestAnimationFrame);
+    return { y: scrollY, visible: document.getElementById("back-bottom").classList.contains("visible") };
+  });
+  assert(delayed.y === 0 && delayed.visible, `late wheel scroll was pulled back: ${JSON.stringify(delayed)}`);
+  // A render task ahead of the scroll callback can make its frame timestamp
+  // stale. Check the actual position in that same frame, before the next paint.
+  await page.evaluate(() => {
+    const button = document.getElementById("back-bottom");
+    button.addEventListener("click", () => requestAnimationFrame(() => {
+      const until = performance.now() + 350;
+      while (performance.now() < until) { /* long render */ }
+    }), { capture: true, once: true });
+    button.addEventListener("click", () => requestAnimationFrame(() => {
+      window.busyPaintGap = document.documentElement.scrollHeight - scrollY - innerHeight;
+    }), { once: true });
+  });
+  await page.locator("#back-bottom").click({ timeout: 3000 });
+  await page.waitForTimeout(450);
+  const paintGap = await page.evaluate(() => window.busyPaintGap);
+  assert(Math.abs(paintGap) < 20, `back-bottom used a stale paint time: ${paintGap}`);
+
+  // 5. Partial KaTeX formula copy recovers $E = mc^2$ TeX source.
+  const copiedTex = await page.evaluate(() => {
+    const katexHtml = document.querySelector(".katex .katex-html");
+    if (!katexHtml) return "";
+    const r = document.createRange();
+    r.selectNodeContents(katexHtml);
+    const sel = window.getSelection();
+    sel.removeAllRanges();
+    sel.addRange(r);
+    let out = "";
+    const ev = new Event("copy", { bubbles: true, cancelable: true });
+    Object.defineProperty(ev, "clipboardData", {
+      value: { setData: (t, v) => { if (t === "text/plain") out = v; } },
+    });
+    document.dispatchEvent(ev);
+    sel.removeAllRanges();
+    return out;
+  });
+  assert(copiedTex === "$E = mc^2$", `expected partial KaTeX copy to yield $E = mc^2$, got ${JSON.stringify(copiedTex)}`);
+
+  // 6. Pending discard two-press inline confirm.
+  await page.evaluate((ts) => {
+    window.__swarmSent = [];
+    window.SwarmChat.receive({
+      type: "patch",
+      sessionId: "ux-test",
+      upsert: [{ id: "local-fail-1", ord: 10, kind: "user", ts, text: "Queued message", local: "failed" }],
+    });
+  }, now + 5);
+  await page.waitForTimeout(100);
+  const discBtn = page.locator("#pending-tray .pending-discard").first();
+  await discBtn.click();
+  const afterFirst = await page.evaluate(() => ({
+    armed: document.querySelector("#pending-tray .pending-discard")?.classList.contains("armed"),
+    label: document.querySelector("#pending-tray .pending-discard")?.textContent?.trim(),
+    sent: (window.__swarmSent || []).filter((m) => m.action === "discard").length,
+  }));
+  assert(afterFirst.armed && afterFirst.label === "Delete" && afterFirst.sent === 0, `first discard press should arm inline: ${JSON.stringify(afterFirst)}`);
+  await discBtn.click();
+  const afterSecond = await page.evaluate(() => (window.__swarmSent || []).filter((m) => m.action === "discard"));
+  assert(afterSecond.length === 1 && afterSecond[0].itemId === "local-fail-1", `second discard press should send discard: ${JSON.stringify(afterSecond)}`);
+
+  // 7. File viewer PathLabel clips from left in narrow viewport.
+  await page.setViewportSize({ width: 340, height: 640 });
+  await page.evaluate(() => {
+    window.SwarmChat.receive({
+      type: "setFile",
+      path: "/home/alice/worktrees/deepseek-ui-study/infra/apps/swarm/ios/Swarm/ThreadsView.swift",
+      name: "ThreadsView.swift",
+      text: "struct ThreadsView {}\n",
+      size: 22,
+    });
+  });
+  await page.waitForTimeout(120);
+  const pathState = await page.evaluate(() => ({
+    clipped: document.querySelector(".fv-path-text")?.classList.contains("clipped"),
+    name: document.querySelector(".fv-path-name")?.textContent,
+    dir: document.querySelector(".fv-path-dir")?.textContent,
+  }));
+  assert(pathState.clipped && pathState.name === "ThreadsView.swift" && pathState.dir.includes("Swarm/"), `PathLabel narrow clip failed: ${JSON.stringify(pathState)}`);
+
+  assert(errors.length === 0, `page errors: ${errors.join("; ")}`);
+  await page.close();
+  console.log("chat ux upgrades test: PASSED");
+}
+
+// Pending-new chat placeholder & seamless promotion to adopted agent look (app-bugs#342).
+async function runPendingNewAvatarTest(browser, baseUrl) {
+  const page = await browser.newPage({ viewport: { width: 393, height: 852 } });
+  const errors = [];
+  page.on("pageerror", (e) => errors.push(String(e)));
+  await page.goto(`${baseUrl}/index.html`, { waitUntil: "load" });
+  const nowSec = Math.floor(Date.now() / 1000);
+
+  // 1. Pending new-UUID session renders neutral .spinner placeholder (zero fake Bloub).
+  await page.evaluate((nowSec) => {
+    window.__swarmSent = [];
+    window.SwarmChat.receive({
+      type: "setSession",
+      sessionId: "new-9C294F90",
+      title: "",
+      state: "working",
+      working: true,
+      hasOlder: false,
+      look: { pending: true },
+      items: [{ id: "local-1", ord: 1, kind: "user", local: "sending", ts: nowSec, text: "新建对话测试" }],
+    });
+  }, nowSec);
+  await page.waitForFunction(() => Boolean(document.querySelector(".live-avatar.pending .spinner")), null, { timeout: 2000 });
+  await page.waitForFunction(() => !document.getElementById("root")?.classList.contains("arriving"), null, { timeout: 2000 });
+
+  const pendingState = await page.evaluate(() => {
+    const av = document.querySelector(".live-avatar");
+    const head = document.querySelector(".live-head-pane");
+    const userBlock = document.querySelector("[data-block-id='local-1']");
+    const area = document.querySelector(".live-area");
+    window.__pendingUserEl = userBlock;
+    window.__pendingLiveArea = area;
+    const avRect = av.getBoundingClientRect();
+    const headRect = head.getBoundingClientRect();
+    return {
+      isPending: av.classList.contains("pending"),
+      hasSpinner: Boolean(av.querySelector(".spinner")),
+      hasBloub: Boolean(av.querySelector("svg.bloub")),
+      avW: Math.round(avRect.width),
+      avH: Math.round(avRect.height),
+      headLeft: Math.round(headRect.left),
+      headText: (head.textContent || "").trim(),
+      openReasoning: area.querySelector(".live-card")?.dataset.openReasoning || "",
+    };
+  });
+  assert(
+    pendingState.isPending && pendingState.hasSpinner && !pendingState.hasBloub &&
+      pendingState.avW === 32 && pendingState.avH === 32 && pendingState.openReasoning === "",
+    `pending new chat must show neutral 32x32 spinner placeholder without Bloub: ${JSON.stringify(pendingState)}`
+  );
+
+  // Tapping or right-clicking the pending placeholder must not open AgentMenu or Details.
+  await page.evaluate(() => { window.__swarmSent = []; });
+  await page.locator(".live-avatar.pending").click();
+  await page.locator(".live-avatar.pending").click({ button: "right" });
+  const pendingClicks = await page.evaluate(() => (window.__swarmSent || []).filter((m) => m.action === "agentMenu" || m.action === "openReasoning"));
+  assert(pendingClicks.length === 0, `pending placeholder must ignore click/contextmenu: ${JSON.stringify(pendingClicks)}`);
+
+  // 2. Promote in place to the real session with its adopted board agent look.
+  const finalLook = { shape: "triangle", face: "neutre", color: "#8B5A2B", state: "working", pose: "work" };
+  await page.evaluate(({ nowSec, finalLook }) => {
+    window.__swarmSent = [];
+    window.SwarmChat.receive({
+      type: "setSession",
+      sessionId: "3eca2aa2-059d-4a24-b42d-80f866449ba0",
+      promotedFrom: "new-9C294F90",
+      title: "",
+      state: "working",
+      working: true,
+      hasOlder: false,
+      look: finalLook,
+      draft: "",
+      items: [{ id: "srv-1", ord: 1, kind: "user", ts: nowSec, text: "新建对话测试" }],
+    });
+  }, { nowSec, finalLook });
+
+  const promotedState = await page.evaluate(() => {
+    const root = document.getElementById("root");
+    const av = document.querySelector(".live-avatar");
+    const head = document.querySelector(".live-head-pane");
+    const userBlock = document.querySelector("[data-block-id='srv-1']");
+    const area = document.querySelector(".live-area");
+    const svg = av.querySelector("svg.bloub");
+    return {
+      arriving: root.classList.contains("arriving"),
+      sameUserEl: userBlock === window.__pendingUserEl,
+      sameLiveArea: area === window.__pendingLiveArea,
+      isPending: av.classList.contains("pending"),
+      hasSpinner: Boolean(av.querySelector(".spinner")),
+      hasBloub: Boolean(svg),
+      hasBgPath: Boolean(svg && svg.querySelector("path.bloub-bg")),
+      headLeft: Math.round(head.getBoundingClientRect().left),
+    };
+  });
+  assert(
+    !promotedState.arriving && promotedState.sameUserEl && promotedState.sameLiveArea &&
+      !promotedState.isPending && !promotedState.hasSpinner && promotedState.hasBloub && promotedState.hasBgPath &&
+      promotedState.headLeft === pendingState.headLeft,
+    `promoting pending new chat must keep DOM intact with 0px shift and final Bloub: ${JSON.stringify(promotedState)} (was headLeft=${pendingState.headLeft})`
+  );
+
+  // Tap and right-click on the promoted real Bloub both open AgentMenu.
+  await page.evaluate(() => { window.__swarmSent = []; });
+  await page.locator(".live-avatar").click();
+  await page.locator(".live-avatar").click({ button: "right" });
+  const promotedActions = await page.evaluate(() => ({
+    menus: (window.__swarmSent || []).filter((m) => m.action === "agentMenu"),
+  }));
+  assert(
+    promotedActions.menus.length === 2 && promotedActions.menus.every((m) => m.sessionId === "3eca2aa2-059d-4a24-b42d-80f866449ba0"),
+    `promoted real avatar must open AgentMenu on tap and on right-click: ${JSON.stringify(promotedActions)}`
+  );
+
+  // 3. A failed pending new chat (working=false) shows no fake resting Bloub.
+  await page.evaluate((nowSec) => {
+    window.SwarmChat.receive({
+      type: "setSession",
+      sessionId: "new-FAILED",
+      title: "",
+      state: "idle",
+      working: false,
+      hasOlder: false,
+      look: { pending: true },
+      items: [{ id: "local-fail", ord: 1, kind: "user", local: "failed", ts: nowSec, text: "发送失败" }],
+    });
+  }, nowSec);
+  const failedState = await page.evaluate(() => ({
+    hasBloub: Boolean(document.querySelector(".live-avatar svg.bloub")),
+    hasLive: Boolean(document.querySelector(".live-area")),
+  }));
+  assert(!failedState.hasBloub && !failedState.hasLive, `failed pending new chat must not render a resting Bloub: ${JSON.stringify(failedState)}`);
+
+  assert(errors.length === 0, `page errors: ${errors.join("; ")}`);
+  await page.close();
+  console.log("pending new avatar test: PASSED");
+}
+
+async function runLiveFooterRedesignTest(browser, baseUrl) {
+  const page = await browser.newPage({ viewport: { width: 393, height: 852 } });
+  const errors = [];
+  page.on("pageerror", (e) => errors.push(String(e)));
+  await page.goto(`${baseUrl}/index.html`, { waitUntil: "load" });
+  await sendDock(page);
+  const nowSec = Math.floor(Date.now() / 1000);
+  const wakeSec = nowSec + 1800;
+  const look = { shape: "cercle", face: "attentif", color: "#5E6AD2", state: "idle", pose: "idle" };
+  const members = [
+    { name: "release", label: "Release Bot", conversation: "c-release", color: "#E152B0", shape: "triangle", face: "neutre" },
+  ];
+  const flush = () => page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+
+  // 1. Idle finished visible-reply turn with 7 tool/thought steps and NO `.live-status` (blank right side):
+  //    default collapsed; the composer expands up to 5 Steps (no running spinners);
+  //    clicking a Step row opens turn Reasoning without collapsing the card; the composer also collapses it.
+  await page.evaluate(({ look, members, nowSec }) => {
+    window.__swarmSent = [];
+    window.SwarmChat.receive({
+      type: "setSession",
+      sessionId: "lf-idle-steps",
+      state: "idle",
+      working: false,
+      hasOlder: false,
+      look,
+      members,
+      items: [
+        { id: "u1", ord: 1, kind: "user", ts: nowSec - 120, text: "帮我排查构建超时" },
+        { id: "th1", ord: 2, kind: "thought", ts: nowSec - 110, text: "**Inspect build logs**\n\nCheck timing." },
+        { id: "t1", ord: 3, kind: "tool", ts: nowSec - 105, tool: { name: "read_file", status: "done", icon: "description", act: ["Read", "Read"], detail: "a.swift" } },
+        { id: "t2", ord: 4, kind: "tool", ts: nowSec - 100, tool: { name: "read_file", status: "done", icon: "description", act: ["Read", "Read"], detail: "b.swift" } },
+        { id: "t3", ord: 5, kind: "tool", ts: nowSec - 95, tool: { name: "read_file", status: "done", icon: "description", act: ["Read", "Read"], detail: "c.swift" } },
+        { id: "t4", ord: 6, kind: "tool", ts: nowSec - 90, tool: { name: "edit_file", status: "done", icon: "edit", act: ["Edit", "Edit"], detail: "ChatView.swift" } },
+        { id: "t5", ord: 7, kind: "tool", ts: nowSec - 85, tool: { name: "run_command", status: "running", icon: "terminal", act: ["Run", "Ran"], detail: "web-gate.sh" } },
+        { id: "a1", ord: 8, kind: "agent", ts: nowSec - 80, text: "已经定位并修好了。" },
+      ],
+    });
+  }, { look, members, nowSec });
+  await flush();
+  const idleInit = await page.evaluate(() => {
+    const area = document.querySelector(".live-area");
+    const av = document.querySelector(".live-avatar");
+    const right = document.querySelector(".live-head-right");
+    const status = document.querySelector(".live-status");
+    const card = document.querySelector(".live-card");
+    const avR = av.getBoundingClientRect();
+    const rightR = right.getBoundingClientRect();
+    const areaR = area.getBoundingClientRect();
+    return {
+      rest: area.classList.contains("rest"),
+      canToggle: Boolean(window.__composerState?.progress),
+      collapsed: area.classList.contains("collapsed"),
+      noCard: area.classList.contains("no-card"),
+      statusHidden: status.hidden,
+      cardH: Math.round(card.getBoundingClientRect().height),
+      rightW: Math.round(rightR.width),
+      rightH: Math.round(rightR.height),
+      avH: Math.round(avR.height),
+      rightReachesEnd: Math.abs(rightR.right - areaR.right) <= 1,
+      rightStartsAtAv: Math.abs(rightR.left - avR.right) <= 1,
+    };
+  });
+  assert(
+    idleInit.rest && idleInit.canToggle && idleInit.collapsed && idleInit.noCard && idleInit.statusHidden &&
+      idleInit.cardH === 0 && idleInit.rightW > 200 && idleInit.rightH >= idleInit.avH &&
+      idleInit.rightReachesEnd && idleInit.rightStartsAtAv,
+    `idle finished turn with steps must have collapsed card and full-width blank right region >= avatar height: ${JSON.stringify(idleInit)}`
+  );
+
+  // The far edge of the blank status must not expand idle Steps.
+  const rightBox = await page.locator(".live-head-right").boundingBox();
+  await page.mouse.click(rightBox.x + rightBox.width - 20, rightBox.y + rightBox.height / 2);
+  assert((await composerState(page))?.progress?.expanded === false, "blank status stays closed");
+  // The composer's progress button, which reads 最近步骤 for steps alone (no tally).
+  assert((await composerState(page))?.progress?.count === "", "steps alone have no tally");
+  await sendCommand(page, "toggleProgress");
+  await page.waitForFunction(() => Math.round(document.querySelector(".live-area .live-card")?.getBoundingClientRect().height || 0) > 100, null, { timeout: 2000 });
+  const idleExpanded = await page.evaluate(() => {
+    const rows = [...document.querySelectorAll(".live-area .live-card .live-row:not(.leaving)")];
+    return {
+      collapsed: document.querySelector(".live-area")?.classList.contains("collapsed"),
+      rowCount: rows.length,
+      firstText: rows[0]?.textContent.trim() || "",
+      spinners: document.querySelectorAll(".live-area .live-card .spinner").length,
+    };
+  });
+  assert(
+    !idleExpanded.collapsed && idleExpanded.rowCount === 5 && idleExpanded.firstText.includes("web-gate.sh") && idleExpanded.spinners === 0,
+    `the composer expands up to 5 finished Steps newest-first without running spinners: ${JSON.stringify(idleExpanded)}`
+  );
+
+  // Clicking a Step row inside the expanded idle card opens Reasoning without collapsing the card.
+  await page.evaluate(() => { window.__swarmSent = []; });
+  await page.locator(".live-area .live-card .live-row").first().click();
+  const stepClick = await page.evaluate(() => ({
+    sent: (window.__swarmSent || []).filter((m) => m.action === "openReasoning"),
+    collapsed: document.querySelector(".live-area")?.classList.contains("collapsed"),
+  }));
+  assert(
+    stepClick.sent.length === 1 && stepClick.sent[0].fromId === "th1" && !stepClick.collapsed,
+    `clicking Step row inside idle Steps card opens turn Reasoning without collapsing: ${JSON.stringify(stepClick)}`
+  );
+
+  // The composer button closes the overlay.
+  await sendCommand(page, "toggleProgress");
+  await page.waitForFunction(() => Math.round(document.querySelector(".live-area .live-card")?.getBoundingClientRect().height || 0) === 0, null, { timeout: 2000 });
+
+  // 2. Resting mentions retain the name and mark but have no action.
+  await page.evaluate(({ nowSec }) => {
+    window.SwarmChat.receive({
+      type: "patch", sessionId: "lf-idle-steps",
+      backgroundTasks: [{ id: "bg-release", kind: "task", title: "@release 的发版", since: nowSec - 30 }],
+    });
+  }, { nowSec });
+  await flush();
+  await page.evaluate(() => { window.__swarmSent = []; });
+  assert(await page.locator(".live-status .member-ref").innerText() === "Release Bot", "status retains the member label");
+  await checkReadOnlyStatus(page, ".live-status-line");
+  const mark = await page.locator(".live-status .member-ref-icon").boundingBox();
+  await page.mouse.click(mark.x + mark.width / 2, mark.y + mark.height / 2);
+  assert(await page.evaluate(() => !window.__swarmSent.some(m => m.action === "openMember") &&
+    document.querySelector(".live-area").classList.contains("collapsed")), "member mark is read-only");
+  await sendCommand(page, "toggleProgress");
+  await page.waitForFunction(() => Math.round(document.querySelector(".live-area .live-card")?.getBoundingClientRect().height || 0) > 100, null, { timeout: 2000 });
+  const composerClick = await page.evaluate(() => ({
+    members: (window.__swarmSent || []).filter((m) => m.action === "openMember"),
+    collapsed: document.querySelector(".live-area")?.classList.contains("collapsed"),
+  }));
+  assert(
+    composerClick.members.length === 0 && !composerClick.collapsed,
+    `composer opens Steps without opening member: ${JSON.stringify(composerClick)}`
+  );
+
+  await sendCommand(page, "toggleProgress");
+  // 3. `.live-avatar` in idle state: tap, keyboard and right-click open AgentMenu.
+  await page.evaluate(() => { window.__swarmSent = []; });
+  const avatar = page.getByRole("button", { name: "Agent menu", exact: true });
+  await avatar.press("Enter", { timeout: 2000 });
+  await avatar.press("Space", { timeout: 2000 });
+  assert(await page.evaluate(() => window.__swarmSent.filter(m => m.action === "agentMenu").length === 2),
+    "the avatar retains keyboard access to its own menu");
+  await page.evaluate(() => { window.__swarmSent = []; });
+  await avatar.click();
+  const avTap = await page.evaluate(() => ({
+    menus: (window.__swarmSent || []).filter((m) => m.action === "agentMenu"),
+    collapsed: document.querySelector(".live-area")?.classList.contains("collapsed"),
+  }));
+  assert(avTap.menus.length === 1 && avTap.menus[0].sessionId === "lf-idle-steps" && avTap.collapsed,
+    `short tap on live avatar opens AgentMenu without toggling card: ${JSON.stringify(avTap)}`);
+
+  await page.evaluate(() => { window.__swarmSent = []; });
+  await page.locator(".live-area .live-avatar").click({ button: "right" });
+  const avRight = await page.evaluate(() => ({
+    menus: (window.__swarmSent || []).filter((m) => m.action === "agentMenu"),
+    collapsed: document.querySelector(".live-area")?.classList.contains("collapsed"),
+  }));
+  assert(avRight.menus.length === 1 && avRight.menus[0].sessionId === "lf-idle-steps" && avRight.collapsed,
+    `right-click on live avatar opens AgentMenu without toggling card: ${JSON.stringify(avRight)}`);
+
+  // 4. Full checklists, including mixed states, serial plans and substeps.
+  const prog9 = {
+    updated: nowSec,
+    groups: [{
+      title: "Rollout",
+      steps: [
+        { id: "s1", title: "Done item", status: "completed" },
+        { id: "s2", title: "Work 1", status: "working" },
+        { id: "s3", title: "Work 2", status: "working" },
+        { id: "s4", title: "Work 3", status: "working" },
+        { id: "s5", title: "Work 4", status: "working" },
+        { id: "s6", title: "Work 5", status: "working" },
+        { id: "s7", title: "Work 6", status: "working" },
+        { id: "s8", title: "Pending 1", status: "pending" },
+        { id: "s9", title: "Pending 2", status: "pending" },
+      ],
+    }],
+  };
+  await page.evaluate(({ look, members, nowSec, prog9 }) => {
+    window.__swarmSent = [];
+    window.SwarmChat.receive({
+      type: "setSession",
+      sessionId: "lf-prog-cap",
+      state: "working",
+      working: true,
+      hasOlder: false,
+      look: { ...look, state: "working", pose: "work" },
+      members,
+      progress: prog9,
+      items: [
+        { id: "u1", ord: 1, kind: "user", ts: nowSec - 30, text: "启动 9 步任务" },
+        { id: "p1", ord: 2, kind: "tool", ts: nowSec - 10, tool: { name: "progress", status: "done", icon: "checklist", act: ["Set progress", "Set progress"], detail: "9 steps" } },
+      ],
+    });
+  }, { look, members, nowSec, prog9 });
+  await flush();
+  await sendCommand(page, "toggleProgress");
+  // Compare the settled glass frame on both sides of the tap, never a scaled entrance frame.
+  await page.locator(".live-card").evaluate(card => Promise.all(card.getAnimations().map(a => a.finished)));
+  const capWorking = await page.evaluate(() => {
+    const progRows = [...document.querySelectorAll(".live-area .progress-row:not(.leaving) .progress-title")].map((x) => x.textContent);
+    const more = document.querySelector(".live-area .progress-more:not(.leaving)");
+    const allRows = document.querySelectorAll(".live-area .live-card .live-row:not(.leaving)").length;
+    const cardH = Math.round(document.querySelector(".live-area .live-card")?.getBoundingClientRect().height || 0);
+    const card = document.querySelector(".live-area .live-card");
+    const rows = [...card.querySelectorAll(".live-row:not(.leaving)")].map(el => el.getBoundingClientRect());
+    const marks = [...card.querySelectorAll(".progress-row .glyph")].map(el => el.getBoundingClientRect());
+    const gap = marks[1].top - marks[0].bottom;
+    return { progRows, moreText: more?.textContent.trim() || "", allRows, cardH, gap,
+      footerFits: rows.at(-1).bottom <= card.getBoundingClientRect().bottom - 10 };
+  });
+  assert(
+    JSON.stringify(capWorking.progRows) === JSON.stringify(["Done item", "Work 1", "Work 2", "Work 3", "Work 4", "Work 5", "Work 6", "Pending 1", "Pending 2"]) &&
+      !capWorking.moreText && capWorking.allRows === 9,
+    `All 9 rows stay in order: ${JSON.stringify(capWorking)}`
+  );
+
+  assert(capWorking.gap >= 4 && capWorking.footerFits,
+    `open progress must leave air between rows: ${JSON.stringify(capWorking)}`);
+
+  // No extra action or empty row below the last item, even in a scrollable checklist.
+  const bottom = await page.locator(".live-card.checklist-card").evaluate(card => {
+    card.scrollTop = card.scrollHeight;
+    const rows = card.querySelectorAll(".progress-row:not(.leaving)");
+    return { gap: card.getBoundingClientRect().bottom - rows[rows.length - 1].getBoundingClientRect().bottom,
+      recent: card.textContent.includes("最近步骤"), action: card.dataset.openReasoning,
+      rows: rows.length, height: Math.round(card.getBoundingClientRect().height) };
+  });
+  assert(!bottom.recent && !bottom.action && bottom.rows === 9 && bottom.height === capWorking.cardH &&
+    bottom.gap >= 9 && bottom.gap <= 12, `checklist ends with its final row: ${JSON.stringify(bottom)}`);
+
+  await page.evaluate(({ nowSec }) => {
+    window.SwarmChat.receive({
+      type: "patch",
+      sessionId: "lf-prog-cap",
+      progress: {
+        updated: nowSec + 1,
+        groups: [{
+          title: "Queue",
+          steps: [
+            { id: "c1", title: "Completed 1", status: "completed" },
+            { id: "q1", title: "Pending 1", status: "pending" },
+            { id: "q2", title: "Pending 2", status: "pending" },
+            { id: "q3", title: "Pending 3", status: "pending" },
+            { id: "q4", title: "Pending 4", status: "pending" },
+            { id: "q5", title: "Pending 5", status: "pending" },
+            { id: "q6", title: "Pending 6", status: "pending" },
+          ],
+        }],
+      },
+    });
+  }, { nowSec });
+  await page.waitForTimeout(350);
+  const capPending = await page.evaluate(() => ({
+    progRows: [...document.querySelectorAll(".live-area .progress-row:not(.leaving) .progress-title")].map((x) => x.textContent),
+    moreText: document.querySelector(".live-area .progress-more:not(.leaving)")?.textContent.trim() || "",
+  }));
+  assert(
+    JSON.stringify(capPending.progRows) === JSON.stringify(["Completed 1", "Pending 1", "Pending 2", "Pending 3", "Pending 4", "Pending 5", "Pending 6"]) &&
+      !capPending.moreText,
+    `All 7 rows stay in order: ${JSON.stringify(capPending)}`
+  );
+
+  await page.evaluate(({ nowSec }) => {
+    window.SwarmChat.receive({
+      type: "patch",
+      sessionId: "lf-prog-cap",
+      progress: {
+        updated: nowSec + 2,
+        groups: [{
+          title: "Serial 5",
+          steps: [
+            { id: "s1", title: "Step 1 done", status: "completed" },
+            { id: "s2", title: "Step 2 done", status: "completed" },
+            { id: "s3", title: "Step 3 working", status: "working" },
+            { id: "s4", title: "Step 4 pending", status: "pending" },
+            { id: "s5", title: "Step 5 pending", status: "pending" },
+          ],
+        }],
+      },
+    });
+  }, { nowSec });
+  await page.waitForTimeout(350);
+  const serial5 = await page.evaluate(() => ({
+    progRows: [...document.querySelectorAll(".live-area .progress-row:not(.leaving) .progress-title")].map((x) => x.textContent),
+    moreCount: document.querySelectorAll(".live-area .progress-more:not(.leaving)").length,
+  }));
+  assert(
+    JSON.stringify(serial5.progRows) === JSON.stringify(["Step 1 done", "Step 2 done", "Step 3 working", "Step 4 pending", "Step 5 pending"]) &&
+      serial5.moreCount === 0,
+    `5-step serial task with 1 working must show all 5 rows without folding (app-bugs#357): ${JSON.stringify(serial5)}`
+  );
+
+  await page.evaluate(({ nowSec }) => {
+    window.SwarmChat.receive({
+      type: "patch",
+      sessionId: "lf-prog-cap",
+      progress: {
+        updated: nowSec + 3,
+        groups: [{
+          title: "Serial 7 mid",
+          steps: [
+            { id: "m1", title: "Mid 1 done", status: "completed" },
+            { id: "m2", title: "Mid 2 done", status: "completed" },
+            { id: "m3", title: "Mid 3 working", status: "working" },
+            { id: "m4", title: "Mid 4 pending", status: "pending" },
+            { id: "m5", title: "Mid 5 pending", status: "pending" },
+            { id: "m6", title: "Mid 6 pending", status: "pending" },
+            { id: "m7", title: "Mid 7 pending", status: "pending" },
+          ],
+        }],
+      },
+    });
+  }, { nowSec });
+  await page.waitForTimeout(350);
+  const serial7Mid = await page.evaluate(() => ({
+    progRows: [...document.querySelectorAll(".live-area .progress-row:not(.leaving) .progress-title")].map((x) => x.textContent),
+    moreText: document.querySelector(".live-area .progress-more:not(.leaving)")?.textContent.trim() || "",
+    allRows: document.querySelectorAll(".live-area .live-card .live-row:not(.leaving)").length,
+  }));
+  assert(
+    JSON.stringify(serial7Mid.progRows) === JSON.stringify(["Mid 1 done", "Mid 2 done", "Mid 3 working", "Mid 4 pending", "Mid 5 pending", "Mid 6 pending", "Mid 7 pending"]) &&
+      !serial7Mid.moreText && serial7Mid.allRows === 7,
+    `All 7 rows stay in order: ${JSON.stringify(serial7Mid)}`
+  );
+
+  await page.evaluate(({ nowSec }) => {
+    window.SwarmChat.receive({
+      type: "patch",
+      sessionId: "lf-prog-cap",
+      progress: {
+        updated: nowSec + 4,
+        groups: [{
+          title: "Serial 7 tail",
+          steps: [
+            { id: "e1", title: "End 1 done", status: "completed" },
+            { id: "e2", title: "End 2 done", status: "completed" },
+            { id: "e3", title: "End 3 done", status: "completed" },
+            { id: "e4", title: "End 4 done", status: "completed" },
+            { id: "e5", title: "End 5 cancelled", status: "cancelled" },
+            { id: "e6", title: "End 6 working", status: "working" },
+            { id: "e7", title: "End 7 pending", status: "pending" },
+          ],
+        }],
+      },
+    });
+  }, { nowSec });
+  await page.waitForTimeout(350);
+  const serial7Tail = await page.evaluate(() => ({
+    progRows: [...document.querySelectorAll(".live-area .progress-row:not(.leaving) .progress-title")].map((x) => x.textContent),
+    moreText: document.querySelector(".live-area .progress-more:not(.leaving)")?.textContent.trim() || "",
+  }));
+  assert(
+    JSON.stringify(serial7Tail.progRows) === JSON.stringify(["End 1 done", "End 2 done", "End 3 done", "End 4 done", "End 5 cancelled", "End 6 working", "End 7 pending"]) &&
+      !serial7Tail.moreText,
+    `All 7 rows stay in order: ${JSON.stringify(serial7Tail)}`
+  );
+
+  await page.evaluate(({ nowSec }) => {
+    window.SwarmChat.receive({
+      type: "patch",
+      sessionId: "lf-prog-cap",
+      progress: {
+        updated: nowSec + 5,
+        groups: [{
+          title: "No working backfill",
+          steps: [
+            { id: "n1", title: "N1 done", status: "completed" },
+            { id: "n2", title: "N2 done", status: "completed" },
+            { id: "n3", title: "N3 done", status: "completed" },
+            { id: "n4", title: "N4 done", status: "completed" },
+            { id: "n5", title: "N5 done", status: "completed" },
+            { id: "n6", title: "N6 pending", status: "pending" },
+            { id: "n7", title: "N7 pending", status: "pending" },
+          ],
+        }],
+      },
+    });
+  }, { nowSec });
+  await page.waitForTimeout(350);
+  const noWorkBackfill = await page.evaluate(() => ({
+    progRows: [...document.querySelectorAll(".live-area .progress-row:not(.leaving) .progress-title")].map((x) => x.textContent),
+    moreText: document.querySelector(".live-area .progress-more:not(.leaving)")?.textContent.trim() || "",
+  }));
+  assert(
+    JSON.stringify(noWorkBackfill.progRows) === JSON.stringify(["N1 done", "N2 done", "N3 done", "N4 done", "N5 done", "N6 pending", "N7 pending"]) &&
+      !noWorkBackfill.moreText,
+    `All 7 rows stay in order: ${JSON.stringify(noWorkBackfill)}`
+  );
+
+  await page.evaluate(({ nowSec }) => {
+    window.SwarmChat.receive({
+      type: "patch",
+      sessionId: "lf-prog-cap",
+      progress: {
+        updated: nowSec + 6,
+        groups: [{
+          steps: [
+            { id: "h1", title: "Top 1", status: "completed" },
+            { id: "h2", title: "Top 2", status: "working" },
+            { id: "h2a", title: "Sub 2a", status: "working" },
+            { id: "h3", title: "Top 3", status: "pending" },
+          ],
+        }],
+      },
+    });
+  }, { nowSec });
+  await page.waitForTimeout(350);
+  const sub3 = await page.evaluate(() => ({
+    progRows: [...document.querySelectorAll(".live-area .progress-row:not(.leaving) .progress-title")].map((x) => x.textContent),
+    moreText: document.querySelector(".live-area .progress-more:not(.leaving)")?.textContent.trim() || "",
+  }));
+  assert(
+    JSON.stringify(sub3.progRows) === JSON.stringify(["Top 1", "Top 2", "Sub 2a", "Top 3"]) &&
+      !sub3.moreText,
+    `All 4 rows stay in order: ${JSON.stringify(sub3)}`
+  );
+
+  await page.evaluate(({ nowSec }) => {
+    window.SwarmChat.receive({
+      type: "patch",
+      sessionId: "lf-prog-cap",
+      progress: {
+        updated: nowSec + 7,
+        groups: [{
+          steps: [
+            { id: "j1", title: "J1 done", status: "completed" },
+            { id: "j2", title: "J2 working", status: "working" },
+            { id: "j2a", title: "Sub 2a", status: "working" },
+            { id: "j3", title: "J3 pending", status: "pending" },
+            { id: "j4", title: "J4 pending", status: "pending" },
+            { id: "j5", title: "J5 pending", status: "pending" },
+          ],
+        }],
+      },
+    });
+  }, { nowSec });
+  await page.waitForTimeout(350);
+  const sub5 = await page.evaluate(() => ({
+    progRows: [...document.querySelectorAll(".live-area .progress-row:not(.leaving) .progress-title")].map((x) => x.textContent),
+    moreText: document.querySelector(".live-area .progress-more:not(.leaving)")?.textContent.trim() || "",
+    allRows: document.querySelectorAll(".live-area .live-card .live-row:not(.leaving)").length,
+  }));
+  assert(
+    JSON.stringify(sub5.progRows) === JSON.stringify(["J1 done", "J2 working", "Sub 2a", "J3 pending", "J4 pending", "J5 pending"]) &&
+      !sub5.moreText && sub5.allRows === 6,
+    `All 6 rows stay in order: ${JSON.stringify(sub5)}`
+  );
+
+  assert(errors.length === 0, `live footer redesign page errors: ${errors.join("; ")}`);
+  await page.close();
+  console.log("live footer redesign test: PASSED");
 }
 
 (async () => {
   const outDir = process.argv[2] || path.join(os.tmpdir(), "swarm-web-shots");
   const { server, port } = await startServer();
   const baseUrl = `http://127.0.0.1:${port}`;
-  const browser = await launchBrowser();
+  const browser = probeComposer(await launchBrowser());
   try {
     if (process.env.ONLY) {
       const only = new Set(process.env.ONLY.split(",").map((s) => s.trim()).filter(Boolean));
       if (only.has("gate")) {
         // Pre-ship regression gate (run by testflight.sh): fast, deterministic checks covering
-        // the user's highest-impact regressions (spinners/avatars, timestamps, @id chips, voice
-        // composer height, overscroll dock, stop, progress, board, focus/switch). Skip PNG writes.
+        // the user's highest-impact regressions (spinners/avatars, timestamps, @id chips, the page under
+        // the native composer and keyboard, overscroll dock, stop, progress, board, switch). Skip PNG writes.
         const noopShot = async () => Buffer.alloc(0);
         const origNewPage = browser.newPage.bind(browser);
         browser.newPage = async (...a) => { const p = await origNewPage(...a); p.screenshot = noopShot; return p; };
@@ -10728,52 +11062,52 @@ async function runUserBubbleTest(browser, baseUrl, outDir) {
         await runAgentMarkTest(browser, baseUrl);
         await runAgentIdTest(browser, baseUrl);
         await runAvatarStatusTest(browser, baseUrl, outDir);
+        await runSummaryTurnTest(browser, baseUrl);
         await runLiveSummaryTest(browser, baseUrl, outDir);
         await runOverscrollDockTest(browser, baseUrl);
-        await runVoiceFocusScrollTest(browser, baseUrl);
+        await runKeyboardMotionTest(browser, baseUrl);
         await runCollapseJumpTest(browser, baseUrl);
         await runFloorSpacerTest(browser, baseUrl);
         await runOlderAutoloadTest(browser, baseUrl);
-        await runComposerGeometryTest(browser, baseUrl);
-        await runNoLocationChipTest(browser, baseUrl, outDir);
-        await runVoiceInputTest(browser, baseUrl, outDir);
         await runStopTest(browser, baseUrl, outDir);
         await runCollapseErrorsTest(browser, baseUrl, outDir);
+        await runConnectionTest(browser, baseUrl, outDir);
         await runBoardTest(browser, baseUrl);
-        await runBoardPaneTest(browser, baseUrl);
         await runChecklistTest(browser, baseUrl);
         await runChatSwitchTest(browser, baseUrl);
-        await runFocusSwitchTest(browser, baseUrl);
         await runQuestionTest(browser, baseUrl);
         await runToolsTest(browser, baseUrl);
         await runEnvironmentTest(browser, baseUrl);
+        await runRuntimeTest(browser, baseUrl);
         await runChannelsTest(browser, baseUrl);
         await runMemoryPageTest(browser, baseUrl);
         await runFileViewerTest(browser, baseUrl);
         await runUserBubbleTest(browser, baseUrl);
         await runPhaseTimeoutTest(browser, baseUrl);
         await runBehindStepTest(browser, baseUrl);
+        await runChatUxUpgradesTest(browser, baseUrl);
+        await runPendingNewAvatarTest(browser, baseUrl);
+        await runLiveFooterRedesignTest(browser, baseUrl);
         console.log("web-shots gate: ALL PASSED");
         return;
       }
+      if (only.has("livefooter")) await runLiveFooterRedesignTest(browser, baseUrl);
+      if (only.has("newavatar")) await runPendingNewAvatarTest(browser, baseUrl);
+      if (only.has("chatux")) await runChatUxUpgradesTest(browser, baseUrl);
       if (only.has("bubble")) await runUserBubbleTest(browser, baseUrl, outDir);
+      if (only.has("summaryturn")) await runSummaryTurnTest(browser, baseUrl);
       if (only.has("summary")) await runLiveSummaryTest(browser, baseUrl, outDir);
       if (only.has("fileviewer")) await runFileViewerTest(browser, baseUrl);
       if (only.has("memory")) await runMemoryPageTest(browser, baseUrl);
       if (only.has("shots")) await runScreenshots(browser, baseUrl, outDir);
       if (only.has("tools")) await runToolsTest(browser, baseUrl);
       if (only.has("environment")) await runEnvironmentTest(browser, baseUrl);
+      if (only.has("runtime")) await runRuntimeTest(browser, baseUrl);
       if (only.has("channels")) await runChannelsTest(browser, baseUrl, outDir);
       if (only.has("mask")) await runComposerMaskTest(browser, baseUrl, outDir);
-      if (only.has("geometry")) await runComposerGeometryTest(browser, baseUrl);
-      if (only.has("location")) await runNoLocationChipTest(browser, baseUrl, outDir);
-      if (only.has("panel")) await runComposerPanelTest(browser, baseUrl, outDir);
       if (only.has("working")) await runInitialWorkingTest(browser, baseUrl, outDir);
       if (only.has("pending")) await runPendingTrayTest(browser, baseUrl, outDir);
       if (only.has("interaction")) await runInteractionTests(browser, baseUrl);
-      if (only.has("hwkb")) await runHardwareKeyboardTest(browser, baseUrl);
-      if (only.has("complete")) await runCompleteTest(browser, baseUrl, outDir);
-      if (only.has("voice")) await runVoiceInputTest(browser, baseUrl, outDir);
       if (only.has("streaming")) {
         await runStreamingTest(browser, baseUrl, { name: "iphone", platform: "ios", width: 393, height: 852 });
         await runStreamingTest(browser, baseUrl, { name: "ipad", platform: "ios", width: 1024, height: 1366 });
@@ -10785,6 +11119,7 @@ async function runUserBubbleTest(browser, baseUrl, outDir) {
         await runCollapseErrorsTest(browser, baseUrl, outDir);
       }
       if (only.has("collapseerrors")) await runCollapseErrorsTest(browser, baseUrl, outDir);
+      if (only.has("connection")) await runConnectionTest(browser, baseUrl, outDir);
       if (only.has("stop")) await runStopTest(browser, baseUrl, outDir);
       if (only.has("timeout")) await runPhaseTimeoutTest(browser, baseUrl);
       if (only.has("behind")) await runBehindStepTest(browser, baseUrl);
@@ -10794,7 +11129,6 @@ async function runUserBubbleTest(browser, baseUrl, outDir) {
       if (only.has("turn")) await runTurnTest(browser, baseUrl);
       if (only.has("board")) await runBoardTest(browser, baseUrl);
       if (only.has("switch")) await runChatSwitchTest(browser, baseUrl);
-      if (only.has("focusswitch")) await runFocusSwitchTest(browser, baseUrl);
       if (only.has("agentstate")) await runAgentStateTest(browser, baseUrl);
       if (only.has("bloub")) await runBloubMotionTest(browser, baseUrl);
       if (only.has("collision")) await runBloubCollisionTest(browser, baseUrl);
@@ -10811,13 +11145,12 @@ async function runUserBubbleTest(browser, baseUrl, outDir) {
       if (only.has("question")) await runQuestionTest(browser, baseUrl);
       if (only.has("press")) await runPressTest(browser, baseUrl);
       if (only.has("swipe")) await runSwipeQuoteTest(browser, baseUrl, outDir);
-      if (only.has("boardpane")) await runBoardPaneTest(browser, baseUrl);
       if (only.has("math")) await runMathTest(browser, baseUrl, outDir);
       if (only.has("tables")) await runMobileTableTest(browser, baseUrl, outDir);
       if (only.has("artifacts")) await runRichArtifactsTest(browser, baseUrl, outDir);
       if (only.has("wheel")) await runWheelTest(browser, baseUrl);
       if (only.has("overscroll")) await runOverscrollDockTest(browser, baseUrl);
-      if (only.has("voicefocus")) await runVoiceFocusScrollTest(browser, baseUrl);
+      if (only.has("keyboardmotion")) await runKeyboardMotionTest(browser, baseUrl);
       if (only.has("collapsejump")) await runCollapseJumpTest(browser, baseUrl, outDir);
       if (only.has("floor")) await runFloorSpacerTest(browser, baseUrl);
       if (only.has("older")) await runOlderAutoloadTest(browser, baseUrl);
@@ -10828,7 +11161,7 @@ async function runUserBubbleTest(browser, baseUrl, outDir) {
         await runWindowTest(browser, baseUrl);
         await runBottomLayoutTest(browser, baseUrl);
         await runOverscrollDockTest(browser, baseUrl);
-        await runVoiceFocusScrollTest(browser, baseUrl);
+        await runKeyboardMotionTest(browser, baseUrl);
         await runCollapseJumpTest(browser, baseUrl, outDir);
         await runFloorSpacerTest(browser, baseUrl);
         await runTurnTest(browser, baseUrl);
@@ -10837,14 +11170,9 @@ async function runUserBubbleTest(browser, baseUrl, outDir) {
     }
     await runScreenshots(browser, baseUrl, outDir);
     await runComposerMaskTest(browser, baseUrl, outDir);
-    await runComposerGeometryTest(browser, baseUrl);
-    await runComposerPanelTest(browser, baseUrl, outDir);
     await runInitialWorkingTest(browser, baseUrl, outDir);
     await runPendingTrayTest(browser, baseUrl, outDir);
     await runInteractionTests(browser, baseUrl);
-    await runHardwareKeyboardTest(browser, baseUrl);
-    await runCompleteTest(browser, baseUrl, outDir);
-    await runVoiceInputTest(browser, baseUrl, outDir);
     await runStreamingTest(browser, baseUrl, { name: "iphone", platform: "ios", width: 393, height: 852 });
     await runStreamingTest(browser, baseUrl, { name: "ipad", platform: "ios", width: 1024, height: 1366 });
     console.log("streaming tests: ALL PASSED");
@@ -10858,7 +11186,7 @@ async function runUserBubbleTest(browser, baseUrl, outDir) {
     await runWindowTest(browser, baseUrl);
     await runBottomLayoutTest(browser, baseUrl);
     await runOverscrollDockTest(browser, baseUrl);
-    await runVoiceFocusScrollTest(browser, baseUrl);
+    await runKeyboardMotionTest(browser, baseUrl);
     await runCollapseJumpTest(browser, baseUrl, outDir);
     await runFloorSpacerTest(browser, baseUrl);
     await runCodeBlockTest(browser, baseUrl);
@@ -10882,7 +11210,6 @@ async function runUserBubbleTest(browser, baseUrl, outDir) {
     await runQuestionTest(browser, baseUrl);
     await runPressTest(browser, baseUrl);
     await runSwipeQuoteTest(browser, baseUrl, outDir);
-    await runBoardPaneTest(browser, baseUrl);
     await runTurnTest(browser, baseUrl);
     await runWheelTest(browser, baseUrl);
     await runBulkStreamTest(browser, baseUrl);

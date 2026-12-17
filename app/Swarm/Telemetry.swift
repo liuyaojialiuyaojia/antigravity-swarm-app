@@ -18,12 +18,19 @@ final class Telemetry {
 
     private let device = Telemetry.device
 
-    /// The `device` of telemetry and crash batches: the runner stores events as `<device>/<src>`.
+    /// The `device` of telemetry and crash batches: the runner stores events as `<device>/<src>`,
+    /// so the simulator's is `sim-iphone/app` and does not mix with the phone's `iphone/app`.
     static var device: String {
 #if targetEnvironment(macCatalyst)
-        "mac"
+        let base = "mac"
 #else
-        UIDevice.current.userInterfaceIdiom == .pad ? "ipad" : "iphone"
+        let base = UIDevice.current.userInterfaceIdiom == .pad ? "ipad" : "iphone"
+#endif
+#if targetEnvironment(simulator)
+        // Simulator runs stay out of the phone's numbers.
+        return "sim-" + base
+#else
+        return base
 #endif
     }
     private let build = Int(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "") ?? 0

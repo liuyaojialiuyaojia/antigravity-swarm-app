@@ -112,15 +112,77 @@ class SwarmdBrainAndArtifactsTest(_SwarmdHTTPTestBase):
         self.assertEqual(self.request("GET", f"/v1/sessions/{sid}/brain/huge.md")[0], 413)
         self.assertEqual(self.request("GET", f"/v1/sessions/{sid}/brain/missing.md")[0], 404)
 
+    def test_transcript_heuristic_artifacts_workspace_exclusions_and_cap(self):
+        sid = "conv-heur-art"
+        work = os.path.join(self.tmp.name, "repo")
+        os.makedirs(os.path.join(work, "docs"), exist_ok=True)
+        os.makedirs(os.path.join(work, ".git"), exist_ok=True)
+        os.makedirs(os.path.join(work, "node_modules", "pkg"), exist_ok=True)
+        os.makedirs(os.path.join(work, "scratch"), exist_ok=True)
+
+        spec_md = os.path.join(work, "docs", "spec.md")
+        with open(spec_md, "w", encoding="utf-8") as f:
+            f.write("# Spec\n")
+        deleted_md = os.path.join(work, "docs", "deleted.md")
+        git_md = os.path.join(work, ".git", "COMMIT.md")
+        with open(git_md, "w", encoding="utf-8") as f:
+            f.write("git internal")
+        nm_md = os.path.join(work, "node_modules", "pkg", "README.md")
+        with open(nm_md, "w", encoding="utf-8") as f:
+            f.write("dep")
+        scratch_md = os.path.join(work, "scratch", "tmp.md")
+        with open(scratch_md, "w", encoding="utf-8") as f:
+            f.write("scratch")
+
+        # Create 55 real markdown files in docs/ to verify 50-item cap
+        extra_paths = []
+        for i in range(55):
+            p = os.path.join(work, "docs", f"doc-{i:02d}.md")
+            with open(p, "w", encoding="utf-8") as f:
+                f.write(f"# Doc {i}\n")
+            extra_paths.append(p)
+
+        steps = [
+            (0, 14, 3, _make_user_step(text="Write docs")),
+            (1, 132, 3, _make_tool_step(name="write_file", args={"Path": spec_md}, summary="spec.md", output="ok")),
+            (2, 132, 3, _make_tool_step(name="edit_file", args={"Path": deleted_md}, summary="deleted.md", output="ok")),
+            (3, 132, 3, _make_tool_step(name="write_file", args={"Path": git_md}, summary="COMMIT.md", output="ok")),
+            (4, 132, 3, _make_tool_step(name="write_file", args={"Path": nm_md}, summary="README.md", output="ok")),
+            (5, 132, 3, _make_tool_step(name="write_file", args={"Path": scratch_md}, summary="tmp.md", output="ok")),
+        ]
+        # Verify workspace file + exclusions before testing cap
+        s = self._create_cli_session(sid, steps)
+        s.cwd = work
+        code, _, raw = self.request("GET", f"/v1/sessions/{sid}/artifacts")
+        self.assertEqual(code, 200)
+        arts = json.loads(raw)["artifacts"]
+        self.assertEqual([a["relPath"] for a in arts], ["docs/spec.md"])
+        self.assertEqual(arts[0]["path"], os.path.realpath(spec_md))
+        self.assertTrue(arts[0]["url"].startswith("/v1/fs/"))
+
+        # Now link all 55 docs -> capped strictly at 50
+        links = " ".join(f"[doc-{i}](file://{p})" for i, p in enumerate(extra_paths))
+        steps.append((6, 15, 3, _make_planner_step(answer=links)))
+        s2 = self._create_cli_session(sid, steps)
+        s2.cwd = work
+        s2.read_db()
+        code, _, raw = self.request("GET", f"/v1/sessions/{sid}/artifacts")
+        self.assertEqual(code, 200)
+        self.assertEqual(len(json.loads(raw)["artifacts"]), 50)
+
     def test_artifacts_folder_by_board_id_merges_with_brain(self):
         sid = "conv-own-art"
-        self._create_cli_session(sid, [(0, 14, 3, _make_user_step(text="hello"))])
         brain = os.path.join(self.cli_dir, "brain", sid)
         os.makedirs(brain, exist_ok=True)
-        with open(os.path.join(brain, "plan.md"), "w", encoding="utf-8") as f:
+        plan_path = os.path.join(brain, "plan.md")
+        with open(plan_path, "w", encoding="utf-8") as f:
             f.write("# brain plan")
         with open(os.path.join(brain, "both.md"), "w", encoding="utf-8") as f:
             f.write("brain copy")
+        self._create_cli_session(sid, [
+            (0, 14, 3, _make_user_step(text="hello")),
+            (1, 15, 3, _make_planner_step(answer=f"See [plan.md](file://{plan_path})")),
+        ])
         runner.STORE.board_names["file-home"] = sid
         own = os.path.join(self.artifacts_dir, "file-home")
         os.makedirs(os.path.join(own, "shots"), exist_ok=True)
@@ -195,18 +257,18 @@ class SwarmdBrainAndArtifactsTest(_SwarmdHTTPTestBase):
 
         # 4) Legacy ~/durable/... path maps transparently to ~/artifacts/... when missing on disk
         self.assertEqual(
-            runner._legacy_durable_to_artifacts("/home/alice/durable/demo/index.html"),
-            "/home/alice/artifacts/demo/index.html",
+            runner._legacy_durable_to_artifacts("/home/ada/durable/demo/index.html"),
+            "/home/ada/artifacts/demo/index.html",
         )
         self.assertEqual(
-            runner._legacy_durable_to_artifacts("/Users/alice/durable/demo/index.html"),
-            "/Users/alice/artifacts/demo/index.html",
+            runner._legacy_durable_to_artifacts("/Users/ada/durable/demo/index.html"),
+            "/Users/ada/artifacts/demo/index.html",
         )
         self.assertEqual(
-            runner._legacy_durable_to_artifacts("/home/alice/durable"),
-            "/home/alice/artifacts",
+            runner._legacy_durable_to_artifacts("/home/ada/durable"),
+            "/home/ada/artifacts",
         )
-        self.assertIsNone(runner._legacy_durable_to_artifacts("/home/alice/workspace/durable/a.md"))
+        self.assertIsNone(runner._legacy_durable_to_artifacts("/home/ada/workspace/durable/a.md"))
 
     def test_artifact_scan_slim_tool_keys_detail_feedback_and_mtime_reset(self):
         sid = "conv-art-1"
@@ -265,6 +327,7 @@ class SwarmdBrainAndArtifactsTest(_SwarmdHTTPTestBase):
                 summary="widget.html",
                 output="Created file.",
             )),
+            (3, 15, 3, _make_planner_step(answer=f"Rendered preview at [preview.png](file://{shot_path})")),
         ]
         s = self._create_cli_session(sid, steps)
         runner.STORE.scan()
@@ -384,185 +447,16 @@ class SwarmdBrainAndArtifactsTest(_SwarmdHTTPTestBase):
             runner.STORE.send = orig_send
 
 
-class SwarmProtocolExtensionsTest(_SwarmdHTTPTestBase):
-    def test_plan_view_fallback_channels_frames_and_attention(self):
-        coord = "coord-adv-1"
-        worker_a = "worker-ui-1"
-        worker_b = "worker-api-1"
-        mon = "worker-mon-1"
-
-        s_coord = self._create_cli_session(coord, [
-            (0, 14, 3, _make_user_step(text="Build UI")),
-            (1, 15, 3, _make_planner_step(answer="Dispatched workers")),
-        ])
-        s_wa = self._create_cli_session(worker_a, [
-            (0, 14, 3, _make_user_step(text="UI work")),
-            (1, 15, 3, _make_planner_step(answer="Done with screenshots")),
-        ])
-        # worker_b ends with a quota error step (kind=17)
-        from test_runner import _pb_bytes, _pb_varint
-        quota_err = _pb_varint(1, 17) + _pb_varint(4, 7) + _pb_bytes(5, _pb_bytes(1, _pb_varint(1, 1795220200))) + _pb_bytes(
-            24, _pb_bytes(3, _pb_bytes(2, "RESOURCE_EXHAUSTED: 429 quota exceeded"))
-        )
-        s_wb = self._create_cli_session(worker_b, [(0, 14, 3, _make_user_step(text="API work")), (1, 17, 7, quota_err)])
-        s_mon = self._create_cli_session(mon, [
-            (0, 14, 3, _make_user_step(text="Monitor")),
-            (1, 15, 3, _make_planner_step(answer="Watching")),
-        ])
-        for sess in (s_coord, s_wa, s_wb, s_mon):
-            sess.read_db()
-
-        swarm_dir = os.path.join(self.cli_dir, "brain", coord, ".system_generated", "swarm")
-        os.makedirs(swarm_dir, exist_ok=True)
-        worker_brain = os.path.join(self.cli_dir, "brain", worker_a)
-        os.makedirs(worker_brain, exist_ok=True)
-
-        # Create 26 screenshots in worker_a's brain to verify 24-frame cap + dedup
-        shot_paths = []
-        for i in range(26):
-            p = os.path.join(worker_brain, f"shot_{i:02d}.png")
-            with open(p, "wb") as f:
-                f.write(_make_png((i * 8 % 255, 80, 160)))
-            shot_paths.append(p)
-        outside_img = os.path.join(self.root, "outside.png")
-        with open(outside_img, "wb") as f:
-            f.write(_make_png())
-
-        # Also put a registered frame inside coord's .system_generated/swarm/ to verify exception rule
-        swarm_frame = os.path.join(swarm_dir, "snap.png")
-        with open(swarm_frame, "wb") as f:
-            f.write(_make_png((200, 50, 50)))
-        with open(os.path.join(swarm_dir, "secret.json"), "w") as f:
-            f.write("{}")
-
-        group_members = [
-            {"name": "ui-eng", "session": worker_a, "role": "worker"},
-            {"name": "api-eng", "session": worker_b, "role": "worker"},
-            {"name": "monitor", "session": mon, "role": "monitor"},
-        ]
-
-        board_lines = [
-            # Coordinator quotes Screenshot format -> MUST be excluded from frames!
-            {"seq": 1, "agent": "coordinator", "text": f"Brief: Screenshot: {shot_paths[0]} | example", "time": "2026-11-24 10:00:00"},
-            {"seq": 2, "agent": "coordinator", "text": "Created #design", "channel": "design",
-             "control": {"op": "create", "channel": "design", "topic": "Visual reviews"}, "time": "2026-11-24 10:01:00"},
-            {"seq": 3, "agent": "ui-eng", "channel": "design",
-             "text": f"Outside shot ignored\nScreenshot: {outside_img} | outside\nScreenshot: {shot_paths[0]} | first pass",
-             "time": "2026-11-24 10:02:00"},
-        ]
-        seq = 4
-        for i in range(1, 26):
-            board_lines.append({
-                "seq": seq, "agent": "ui-eng",
-                "text": f"Iteration {i}\nScreenshot: {shot_paths[i]} | step {i}",
-                "time": f"2026-11-24 10:{i:02d}:00",
-            })
-            seq += 1
-        # Add swarm_dir frame from worker + monitor stall + monitor screenshot (ignored)
-        board_lines.append({
-            "seq": seq, "agent": "ui-eng",
-            "text": f"Screenshot: {swarm_frame} | swarm frame",
-            "time": "2026-11-24 10:30:00",
-        })
-        seq += 1
-        board_lines.append({
-            "seq": seq, "agent": "monitor",
-            "text": f"[stall] @coordinator everyone idle for 5m\nScreenshot: {shot_paths[0]} | monitor ignored",
-            "time": "2026-11-24 10:35:00",
-        })
-
-        # 1) Channels, frames, attention
-        self.assertEqual(
-            self.request("POST", "/v1/board", body={"session": coord, "title": "UI Overhaul", "members": group_members, "posts": board_lines})[0],
-            200,
-        )
-        code, _, raw = self.request("GET", f"/v1/swarms/{coord}")
-        self.assertEqual(code, 200)
-        sw = json.loads(raw)["swarm"]
-        self.assertNotIn("plan", sw)
-        self.assertEqual([c["name"] for c in sw["channels"]], ["main", "design"])
-        self.assertEqual(sw["channels"][1]["topic"], "Visual reviews")
-        self.assertEqual(sw["board"][0]["channel"], "main")
-        self.assertEqual(sw["board"][1]["control"]["op"], "create")
-
-        # Frames: capped at 24, outside image excluded, coordinator/monitor excluded, swarm_frame included
-        self.assertEqual(len(sw["frames"]), 24)
-        self.assertEqual(sw["frames"][-1]["caption"], "swarm frame")
-        self.assertEqual(sw["frames"][-1]["agent"], "ui-eng")
-        fid = sw["frames"][-1]["id"]
-        self.assertEqual(sw["frames"][-1]["url"], f"/v1/swarms/{coord}/frames/{fid}")
-
-        # Frame endpoint serves valid PNG with ETag & no gzip; unlisted frame -> 404
-        fc, fh, fb = self.request("GET", sw["frames"][-1]["url"], headers={"Accept-Encoding": "gzip"})
-        self.assertEqual(fc, 200)
-        self.assertEqual(_hdr(fh, "Content-Type"), "image/png")
-        self.assertIsNone(_hdr(fh, "Content-Encoding"))
-        self.assertTrue(_hdr(fh, "ETag"))
-        self.assertTrue(fb.startswith(b"\x89PNG\r\n\x1a\n"))
-        self.assertEqual(self.request("GET", f"/v1/swarms/{coord}/frames/f-doesnotexist")[0], 404)
-
-        # Registered swarm frame under .system_generated/swarm/ is also accessible via /brain/
-        sc, _, sb = self.request("GET", f"/v1/sessions/{coord}/brain/.system_generated/swarm/snap.png")
-        self.assertEqual(sc, 200)
-        self.assertTrue(sb.startswith(b"\x89PNG\r\n\x1a\n"))
-        # Unregistered file in .system_generated/swarm/ is still 403
-        self.assertEqual(self.request("GET", f"/v1/sessions/{coord}/brain/.system_generated/swarm/secret.json")[0], 403)
-
-        # Attention includes both monitor [stall] and api-eng quota alert
-        att_kinds = {(a["kind"], a["agent"]) for a in sw["attention"]}
-        self.assertIn(("stall", "monitor"), att_kinds)
-        self.assertIn(("quota", "api-eng"), att_kinds)
-
-        # 2) Newer team post supersedes @monitor [stall], and archive control marks channel archived
-        with runner.STORE.lock:
-            runner.STORE.emit_swarms(quiet=True)
-        seq_meta = runner.EVENTS.seq
-        board_lines.extend([
-            {
-                "seq": seq + 1, "agent": "coordinator", "channel": "design",
-                "text": "Archived #design", "control": {"op": "archive", "channel": "design"},
-            },
-            {
-                "seq": seq + 2, "agent": "coordinator", "text": "[done] Shipped everything",
-            },
-        ])
-        self.assertEqual(
-            self.request("POST", "/v1/board", body={"session": coord, "title": "UI Overhaul", "members": group_members, "posts": board_lines})[0],
-            200,
-        )
-        with runner.STORE.lock:
-            runner.STORE.emit_swarms(quiet=False)
-        evs = runner.EVENTS.since(seq_meta, 0.05)
-        self.assertTrue(any(e["type"] == "swarm_meta" for e in evs))
-        sw_done = json.loads(self.request("GET", f"/v1/swarms/{coord}")[2])["swarm"]
-        ch_design = next(c for c in sw_done["channels"] if c["name"] == "design")
-        self.assertTrue(ch_design["archived"])
-        self.assertFalse(any(a["kind"] == "stall" for a in sw_done["attention"]))
-
-
 class SwarmdSubprocessE2ETest(unittest.TestCase):
-    def test_isolated_runner_http_and_sse_v2_e2e(self):
+    def test_isolated_runner_http_and_sse_artifacts_e2e(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         fake_home = tmp.name
         cli_dir = os.path.join(fake_home, ".gemini", "antigravity-cli")
         os.makedirs(os.path.join(cli_dir, "conversations"), exist_ok=True)
         coord = "coord-e2e-1"
-        worker = "worker-e2e-1"
         _write_db(os.path.join(cli_dir, "conversations", f"{coord}.db"), [(0, 14, 3, _make_user_step(text="Run e2e"))])
-        _write_db(os.path.join(cli_dir, "conversations", f"{worker}.db"), [(0, 14, 3, _make_user_step(text="Worker e2e"))])
-
         os.makedirs(os.path.join(cli_dir, "brain", coord), exist_ok=True)
-        base_group = {
-            "session": coord,
-            "title": "E2E Swarm",
-            "members": [{"name": "ui-eng", "session": worker}],
-            "posts": [{"seq": 1, "agent": "coordinator", "text": "Start"}],
-        }
-        state_dir = os.path.join(fake_home, ".local", "share", "agentix")
-        os.makedirs(state_dir, exist_ok=True)
-        with open(os.path.join(state_dir, "groups.json"), "w", encoding="utf-8") as f:
-            json.dump({coord: base_group}, f)
 
         port = _free_port()
         env = dict(os.environ, HOME=fake_home, RUNNER_PORT=str(port), RUNNER_NO_AGY="1")
@@ -580,15 +474,6 @@ class SwarmdSubprocessE2ETest(unittest.TestCase):
             if proc.stdout:
                 proc.stdout.close()
         self.addCleanup(_cleanup_proc)
-
-        def post_board(payload):
-            c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
-            raw = json.dumps(payload).encode("utf-8")
-            c.request("POST", "/v1/board", body=raw, headers={"Content-Type": "application/json", "Content-Length": str(len(raw))})
-            r = c.getresponse()
-            r.read()
-            c.close()
-            self.assertEqual(r.status, 200)
 
         # Wait for /v1/health
         boot = None
@@ -608,6 +493,15 @@ class SwarmdSubprocessE2ETest(unittest.TestCase):
             except OSError:
                 time.sleep(0.1)
         self.assertIsNotNone(boot, "isolated runner failed to start")
+
+        # Legacy swarm/board endpoints are removed (404)
+        for method, path in (("GET", f"/v1/swarms/{coord}"), ("POST", "/v1/board"), ("POST", "/v1/sections")):
+            c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            c.request(method, path, body=b"{}" if method == "POST" else None, headers={"Content-Type": "application/json"})
+            r = c.getresponse()
+            r.read()
+            c.close()
+            self.assertEqual(r.status, 404, f"{method} {path} should be 404")
 
         # Open SSE stream in background thread
         received = []
@@ -636,48 +530,22 @@ class SwarmdSubprocessE2ETest(unittest.TestCase):
         t.start()
         self.assertTrue(sse_ready.wait(3.0))
 
-        # Now write screenshot in worker brain, push updated board, and write artifact in coord brain
-        worker_brain = os.path.join(cli_dir, "brain", worker)
-        os.makedirs(worker_brain, exist_ok=True)
-        shot = os.path.join(worker_brain, "frame1.jpg")
-        with open(shot, "wb") as f:
-            f.write(_make_jpeg_bytes())
-        post_board(dict(base_group, posts=base_group["posts"] + [
-            {"seq": 2, "agent": "ui-eng", "text": f"Done\nScreenshot: {shot} | Live frame"},
-        ]))
-        coord_art = os.path.join(cli_dir, "brain", coord, "summary.md")
+        # Write artifact in session's ~/artifacts/<id>/ and verify SSE artifacts event + HTTP fetch
+        coord_art_dir = os.path.join(fake_home, "artifacts", coord)
+        os.makedirs(coord_art_dir, exist_ok=True)
+        coord_art = os.path.join(coord_art_dir, "summary.md")
         with open(coord_art, "w", encoding="utf-8") as f:
             f.write("# Summary\nAll good.\n")
 
-        # Wait up to 6s for pump() scan cycle (2.5s) to emit both swarm_meta and artifacts over SSE v2
         deadline = time.time() + 6.5
         while time.time() < deadline:
-            types = {e.get("type") for e in received}
-            if "swarm_meta" in types and "artifacts" in types:
+            if any(e.get("type") == "artifacts" for e in received):
                 break
             time.sleep(0.15)
         stop_sse.set()
 
-        types = {e.get("type") for e in received}
-        self.assertIn("swarm_meta", types, f"missing swarm_meta in {received}")
-        self.assertIn("artifacts", types, f"missing artifacts in {received}")
+        self.assertTrue(any(e.get("type") == "artifacts" for e in received), f"missing artifacts in {received}")
 
-        meta_ev = next(e for e in received if e.get("type") == "swarm_meta" and e.get("frames"))
-        self.assertEqual(len(meta_ev["frames"]), 1)
-
-        # Fetch the frame over HTTP and verify JPEG + ETag + no gzip
-        c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
-        c.request("GET", meta_ev["frames"][0]["url"], headers={"Accept-Encoding": "gzip"})
-        r = c.getresponse()
-        body = r.read()
-        self.assertEqual(r.status, 200)
-        self.assertEqual(r.getheader("Content-Type"), "image/jpeg")
-        self.assertIsNone(r.getheader("Content-Encoding"))
-        self.assertTrue(r.getheader("ETag"))
-        self.assertTrue(body.startswith(b"\xff\xd8\xff"))
-        c.close()
-
-        # Fetch artifact over /brain/ and /artifacts/
         c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
         c.request("GET", f"/v1/sessions/{coord}/artifacts/summary.md")
         r = c.getresponse()

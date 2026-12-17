@@ -183,9 +183,37 @@ enum BugReport {
     }
 
     static func keyWindow() -> UIWindow? {
+        contentWindow()
+    }
+
+    /// The active app content window (never the bug-report overlay window itself).
+    static func contentWindow() -> UIWindow? {
         let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
         let active = scenes.filter { $0.activationState == .foregroundActive }
-        return (active + scenes).lazy.compactMap { s in s.keyWindow ?? s.windows.first { !$0.isHidden } }.first
+        for scene in active + scenes {
+            if let key = scene.keyWindow, !key.isHidden, !isOverlayWindow(key), key.rootViewController != nil {
+                return key
+            }
+            if let normal = scene.windows.first(where: {
+                !$0.isHidden && !isOverlayWindow($0) && $0.windowLevel == .normal && $0.rootViewController != nil
+            }) {
+                return normal
+            }
+            if let any = scene.windows.first(where: {
+                !$0.isHidden && !isOverlayWindow($0) && $0.rootViewController != nil
+            }) {
+                return any
+            }
+        }
+        return nil
+    }
+
+    static func isOverlayWindow(_ window: UIWindow) -> Bool {
+#if !targetEnvironment(macCatalyst)
+        return window is BugReportOverlayWindow
+#else
+        return false
+#endif
     }
 
     /// The class of whatever has the keyboard focus now.
@@ -196,15 +224,24 @@ enum BugReport {
         return UIResponder.swarmFound.map { String(describing: type(of: $0)) } ?? ""
     }
 
-    /// What is presented over the window, outermost last (a sheet, an alert, a cover).
-    private static func presentedChain() -> [String] {
+    /// What is presented over `window`, outermost last (a sheet, an alert, a cover).
+    private static func presentedChain(in window: UIWindow?) -> [String] {
         var out: [String] = []
-        var vc = keyWindow()?.rootViewController?.presentedViewController
+        var vc = window?.rootViewController?.presentedViewController
         while let v = vc {
             out.append(String(describing: type(of: v)))
             vc = v.presentedViewController
         }
         return out
+    }
+
+    /// Outermost non-dismissing controller presented on `window`, or `window.rootViewController`.
+    private static func topPresentedController(in window: UIWindow?) -> UIViewController? {
+        guard var top = window?.rootViewController else { return nil }
+        while let next = top.presentedViewController, !next.isBeingDismissed {
+            top = next
+        }
+        return top
     }
 
     nonisolated static func footprintMB() -> Double {
@@ -216,23 +253,35 @@ enum BugReport {
         return kr == KERN_SUCCESS ? (Double(info.phys_footprint) / 1_048_576 * 10).rounded() / 10 : 0
     }
 
-    /// Takes the picture and the logs now, then opens the sheet.
-    static func begin(model: AppModel, nav: Nav) {
-        guard model.bugDraft == nil else { return }
+    /// Takes the picture and the logs now, then opens the sheet above whatever is on screen.
+    static func begin(model: AppModel, nav: Nav?) {
+        guard model.bugDraft == nil, !BugReportPresenter.shared.isActive else { return }
         let started = CACurrentMediaTime()
         let t = Date().timeIntervalSince1970
-        let image = screenshot()
+        let capturedWindow = contentWindow()
+        let topVC = topPresentedController(in: capturedWindow)
+        let hasActiveModal = topVC != nil && topVC !== capturedWindow?.rootViewController
+        let image = screenshot(window: capturedWindow, topPresented: topVC)
         let shotMs = (CACurrentMediaTime() - started) * 1000
         var context: [String: Any] = [
-            "chat": nav.current ?? NSNull(), "focused": nav.focusedSessionID ?? NSNull(),
-            "page": nav.page.map { "\($0)" } ?? NSNull(), "drawer": "\(nav.drawer)", "pane": "\(nav.pane)",
-            "connected": model.connected, "footprint_mb": footprintMB(), "screenshot_ms": (shotMs * 10).rounded() / 10,
-            "sessions": model.sessions.count, "working": model.sessions.filter(\.working).map(\.id),
-            "first_responder": firstResponder(), "presented": presentedChain(),
-            "responder_in": nav.rootHost.webView.containsFirstResponder ? "main"
-                : nav.loadedPaneHost?.webView.containsFirstResponder == true ? "pane" : "other",
+            "chat": nav?.current ?? NSNull(),
+            "focused": nav?.focusedSessionID ?? NSNull(),
+            "page": nav?.page.map { "\($0)" } ?? NSNull(),
+            "drawer": nav.map { "\($0.drawer)" } ?? "none",
+            "pane": nav.map { "\($0.pane)" } ?? "none",
+            "connected": model.connected,
+            "footprint_mb": footprintMB(),
+            "screenshot_ms": (shotMs * 10).rounded() / 10,
+            "sessions": model.sessions.count,
+            "working": model.sessions.filter(\.working).map(\.id),
+            "first_responder": firstResponder(),
+            "presented": presentedChain(in: capturedWindow),
+            "responder_in": nav.map { n in
+                n.rootHost.webView.containsFirstResponder ? "main"
+                    : n.loadedPaneHost?.webView.containsFirstResponder == true ? "pane" : "other"
+            } ?? "other",
         ]
-        if let w = keyWindow() {
+        if let w = capturedWindow {
             context["window"] = [w.bounds.width, w.bounds.height]
             context["safe"] = [w.safeAreaInsets.top, w.safeAreaInsets.left, w.safeAreaInsets.bottom, w.safeAreaInsets.right]
             context["scale"] = w.screen.scale
@@ -248,7 +297,7 @@ enum BugReport {
         }
         // The pages' rings are read now too, before the sheet adds its own events.
         let pages = webViews.keyEnumerator().allObjects.compactMap { $0 as? WKWebView }
-        draft.webReady = Task { @MainActor in
+        draft.webReady = Task { @MainActor [weak capturedWindow, weak topVC] in
             var out: [[String: Any]] = []
             for webView in pages {
                 let name = webViews.object(forKey: webView).map(String.init) ?? "page"
@@ -262,8 +311,17 @@ enum BugReport {
                 out.append(page)
             }
             draft.web = out
-            if let image, let window = keyWindow() {
-                let filled = await fillBlankPages(image, window: window, pages: pages.filter { $0.window === window && !$0.isHidden && $0.alpha > 0 })
+            if let image, let window = capturedWindow {
+                let topView = topVC?.viewIfLoaded
+                let visiblePages = pages.filter { page in
+                    guard page.window === window, !page.isHidden, page.alpha > 0 else { return false }
+                    let inTopSubtree = topView.map { page.isDescendant(of: $0) } ?? false
+                    return BugReportPresentationPolicy.shouldCaptureWebView(
+                        inTopPresentedSubtree: inTopSubtree,
+                        hasActiveModal: hasActiveModal
+                    )
+                }
+                let filled = await fillBlankPages(image, window: window, pages: visiblePages)
                 draft.fullImage = filled
                 if filled !== image || draft.previewImage == nil {
                     draft.previewImage = await makePreview(filled) ?? filled
@@ -272,6 +330,7 @@ enum BugReport {
         }
         Trace.log("bug_report_open", ["screenshot_ms": shotMs])
         model.bugDraft = draft
+        BugReportPresenter.shared.present(draft: draft, model: model, sourceWindow: capturedWindow)
     }
 
     /// Downsamples the captured window image off the main thread for display in the 300 pt preview box.
@@ -285,15 +344,45 @@ enum BugReport {
         return await image.byPreparingThumbnail(ofSize: target)
     }
 
-    /// The window as it shows. (The window server's picture of it, `MotionProbe.windowImage`, came back as an empty
-    /// frame with only the traffic lights on the user's Mac, 2026-12-02.) A wide Mac window is taken at 1x.
-    private static func screenshot() -> UIImage? {
-        guard let window = keyWindow() else { return nil }
+    /// The window as it shows, including any active `.sheet` / `.fullScreenCover` (compositing a
+    /// separate Catalyst modal `UIWindow` if UIKit hosted the active sheet outside `window`).
+    /// (The window server's picture of it, `MotionProbe.windowImage`, came back as an empty frame
+    /// with only the traffic lights on the user's Mac, 2026-12-02.) A wide Mac window is taken at 1x.
+    private static func screenshot(window: UIWindow?, topPresented: UIViewController?) -> UIImage? {
+        guard let window else { return nil }
         let format = UIGraphicsImageRendererFormat()
         format.scale = window.bounds.width > 1400 ? 1 : min(window.screen.scale, 2)
+        let modalWindow: UIWindow? = {
+            guard let w = topPresented?.viewIfLoaded?.window,
+                  w !== window,
+                  !w.isHidden,
+                  w.alpha > 0,
+                  w.bounds.width > 0,
+                  w.bounds.height > 0,
+                  !isOverlayWindow(w)
+            else { return nil }
+            return w
+        }()
         return UIGraphicsImageRenderer(bounds: window.bounds, format: format).image { _ in
             // With pending updates committed first: otherwise a web view can come out black (iPad, 2026-12-02).
             window.drawHierarchy(in: window.bounds, afterScreenUpdates: true)
+            if let modalWindow {
+                let converted = modalWindow.convert(modalWindow.bounds, to: window)
+                let targetRect: CGRect
+                if converted.width > 0, converted.height > 0, window.bounds.intersects(converted) {
+                    targetRect = converted
+                } else {
+                    let size = CGSize(width: min(modalWindow.bounds.width, window.bounds.width),
+                                      height: min(modalWindow.bounds.height, window.bounds.height))
+                    targetRect = CGRect(
+                        x: ((window.bounds.width - size.width) / 2).rounded(),
+                        y: ((window.bounds.height - size.height) / 2).rounded(),
+                        width: size.width,
+                        height: size.height
+                    )
+                }
+                modalWindow.drawHierarchy(in: targetRect, afterScreenUpdates: true)
+            }
         }
     }
 
@@ -389,6 +478,9 @@ extension UIWindow {
     /// Swapped with `sendEvent(_:)` by `Trace.watchInput`: calling it calls the original.
     @objc dynamic func swarmTracedSendEvent(_ event: UIEvent) {
         Trace.input(event, in: self)
+#if !targetEnvironment(macCatalyst)
+        TranscriptTap.handle(event, in: self)
+#endif
         swarmTracedSendEvent(event)
     }
 }
@@ -401,7 +493,7 @@ extension UIResponder {
 // MARK: Shake
 
 extension Notification.Name {
-    static let deviceShaken = Notification.Name("com.agentix.app.deviceShaken")
+    static let deviceShaken = Notification.Name("com.example.agentix.deviceShaken")
 }
 
 #if !targetEnvironment(macCatalyst)
@@ -598,7 +690,13 @@ private struct BugReportPreview: View {
 struct BugReportSheet: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
+    @AppStorage(Prefs.appearance) private var appearance = "system"
     @Bindable var draft: BugDraft
+    var onClose: (() -> Void)? = nil
+    @State private var voice: VoiceInputController?
+    @State private var recording = false
+    @State private var heard = ""
+    @State private var noteSync = 0
 
     var body: some View {
         NavigationStack {
@@ -609,8 +707,24 @@ struct BugReportSheet: View {
                     }
                 }
                 Section {
-                    BugNoteField(draft: draft, syncVersion: 0, onSubmit: submit)
-                        .frame(height: 112)
+                    HStack(alignment: .top, spacing: 8) {
+                        BugNoteField(draft: draft, syncVersion: noteSync, onSubmit: submit)
+                            .frame(height: 112)
+                        Button {
+                            recording ? stopVoice() : startVoice()
+                        } label: {
+                            Image(systemName: recording ? "stop.circle.fill" : "mic")
+                                .font(.ui(size: 17))
+                                .foregroundStyle(recording ? Color.red : Color.accentColor)
+                                .frame(width: 28, height: 28)
+                        }
+                        .buttonStyle(.plain)
+                        .hitArea(Circle())
+                        .accessibilityLabel(recording ? "Stop Recording" : "Voice Note")
+                    }
+                    if recording, !heard.isEmpty {
+                        Text(heard).foregroundStyle(.secondary)
+                    }
                 }
                 if let error = draft.error {
                     Section { Text(error).font(.footnote).foregroundStyle(.red) }
@@ -629,40 +743,452 @@ struct BugReportSheet: View {
                     } else {
                         Button("Send") { submit() }
                             .keyboardShortcut(.return, modifiers: .command)
+                            .disabled(recording)
                     }
                 }
             }
         }
+        .preferredColorScheme(Prefs.colorScheme(appearance))
         .presentationDetents([.large])
 #if targetEnvironment(macCatalyst)
         .frame(minWidth: 520, minHeight: 560)
 #endif
         .onDisappear {
-            model.bugDraft = nil
+            voice?.cancel()
         }
     }
 
     private func submit() {
-        guard !draft.sending else { return }
+        guard !draft.sending, !recording else { return }
         Task {
             if await BugReport.send(draft, model: model) { close() }
         }
     }
 
     private func close() {
-        model.bugDraft = nil
-        dismiss()
+        voice?.cancel()
+        if let onClose {
+            onClose()
+        } else {
+            if model.bugDraft?.id == draft.id { model.bugDraft = nil }
+            dismiss()
+        }
+    }
+
+    private func startVoice() {
+        let ctrl = voice ?? VoiceInputController(apiProvider: { [model] in model.api }) { msg in
+            Task { @MainActor in handleVoice(msg) }
+        }
+        voice = ctrl
+        heard = ""
+        recording = true
+        ctrl.start(sessionId: nil)
+    }
+
+    private func stopVoice() {
+        voice?.finish(mode: .stop)
+    }
+
+    private func handleVoice(_ msg: [String: Any]) {
+        switch msg["kind"] as? String {
+        case "partial":
+            heard = msg["text"] as? String ?? heard
+        case "final":
+            let text = (msg["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !text.isEmpty {
+                draft.note = draft.note.isEmpty ? text : draft.note + "\n" + text
+                noteSync += 1
+            }
+            heard = ""
+            recording = false
+        case "error":
+            draft.error = msg["message"] as? String
+            heard = ""
+            recording = false
+        case "cancelled":
+            heard = ""
+            recording = false
+        default:
+            break
+        }
     }
 }
 
-/// Hosts `BugReportSheet` in its own view so SSE updates in `RootView` never re-diff the presented sheet.
+// MARK: Top-level Presenter
+
+#if !targetEnvironment(macCatalyst)
+/// Dedicated transparent overlay window on iPhone & iPad so `BugReportSheet` presents immediately
+/// over any active `.sheet`, `.fullScreenCover`, `UIAlertController`, `UIActivityViewController`,
+/// `QLPreviewController`, or mid-transition modal without colliding with SwiftUI's presentation tree
+/// (app-bugs#322).
+private final class BugReportOverlayWindow: UIWindow {}
+
+private final class BugReportHostViewController: UIViewController {
+    weak var sourceWindow: UIWindow?
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .clear
+    }
+
+    override var supportedInterfaceOrientations: UIInterfaceOrientationMask {
+        sourceWindow?.rootViewController?.supportedInterfaceOrientations ?? super.supportedInterfaceOrientations
+    }
+
+    override var preferredStatusBarStyle: UIStatusBarStyle {
+        guard let root = sourceWindow?.rootViewController else { return super.preferredStatusBarStyle }
+        var top = root
+        while let next = top.presentedViewController, !next.isBeingDismissed { top = next }
+        return top.preferredStatusBarStyle
+    }
+}
+#endif
+
+private final class BugReportHostingController: UIHostingController<AnyView> {
+    var onDidDisappear: (@MainActor () -> Void)?
+
+    override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        if isBeingDismissed || presentingViewController == nil {
+            // Defer one main-actor turn so programmatic dismiss completion or
+            // UIAdaptivePresentationControllerDelegate runs first; this catches any unexpected
+            // UIKit dismissal (e.g. parent modal closed).
+            Task { @MainActor [weak self] in
+                self?.onDidDisappear?()
+            }
+        }
+    }
+}
+
+/// Presents `BugReportSheet` above whatever screen or modal is active on iPhone, iPad, and Mac
+/// Catalyst, and guarantees `model.bugDraft` and `ShakeMonitor` never get stuck on any close or
+/// failure path (app-bugs#322).
+///
+/// - **iPhone & iPad**: hosts the sheet inside a dedicated `BugReportOverlayWindow` at
+///   `UIWindow.Level.normal + 1` (above every modal, below keyboard / IME / edit menus), then tears
+///   the window down completely on dismiss and restores key focus to the previous window.
+/// - **Mac Catalyst**: walks the key window's `presentedViewController` chain to the outermost
+///   presentable controller and presents a native macOS sheet (`NSWindow` with `sheetParent`),
+///   waiting out in-flight transitions or clearing transient popovers/alerts (after screenshot).
+@MainActor
+final class BugReportPresenter: NSObject, UIAdaptivePresentationControllerDelegate {
+    static let shared = BugReportPresenter()
+
+    private var state = BugReportPresentationState()
+    private var activeDraft: BugDraft?
+    private weak var model: AppModel?
+    private var hostingController: BugReportHostingController?
+    private var retryTask: Task<Void, Never>?
+#if !targetEnvironment(macCatalyst)
+    private var overlayWindow: BugReportOverlayWindow?
+    private weak var previousKeyWindow: UIWindow?
+#endif
+
+    var isActive: Bool { state.isActive }
+
+    func sync(draft: BugDraft?, model: AppModel) {
+        if let draft {
+            if state.currentDraftID != draft.id {
+                present(draft: draft, model: model, sourceWindow: nil)
+            }
+        } else if state.isActive {
+            dismiss(draftID: nil)
+        }
+    }
+
+    func present(draft: BugDraft, model: AppModel, sourceWindow: UIWindow?) {
+        guard state.begin(draftID: draft.id) else { return }
+        self.activeDraft = draft
+        self.model = model
+        syncShakeMonitor()
+
+#if !targetEnvironment(macCatalyst)
+        presentInOverlayWindow(draft: draft, model: model, sourceWindow: sourceWindow)
+#else
+        attemptCatalystPresent(draftID: draft.id, sourceWindow: sourceWindow, isRetry: false)
+#endif
+    }
+
+    func dismiss(draftID: UUID?) {
+        switch state.requestDismiss(draftID: draftID) {
+        case .noop:
+            return
+        case .cancelImmediately:
+            let id = draftID ?? activeDraft?.id
+            cleanupResources(clearingDraftID: id)
+        case .waitForPresentCompletion:
+            return
+        case .dismissUIKit:
+            guard let id = state.currentDraftID else { return }
+            performUIKitDismiss(draftID: id)
+        }
+    }
+
+    func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
+        guard let id = activeDraft?.id else { return }
+        finishDismiss(draftID: id)
+    }
+
+    private func makeHostingController(draft: BugDraft, model: AppModel) -> BugReportHostingController {
+        let draftID = draft.id
+        let view = AnyView(
+            BugReportSheet(draft: draft) { [weak self] in
+                self?.dismiss(draftID: draftID)
+            }
+            .environment(model)
+        )
+        let hostingVC = BugReportHostingController(rootView: view)
+        hostingVC.overrideUserInterfaceStyle = currentUserInterfaceStyle()
+        hostingVC.onDidDisappear = { [weak self, weak hostingVC] in
+            guard let self, let hostingVC, self.hostingController === hostingVC else { return }
+            self.finishDismiss(draftID: draftID)
+        }
+        return hostingVC
+    }
+
+    private func currentUserInterfaceStyle() -> UIUserInterfaceStyle {
+        Prefs.userInterfaceStyle(UserDefaults.standard.string(forKey: Prefs.appearance) ?? "system")
+    }
+
+#if !targetEnvironment(macCatalyst)
+    private func presentInOverlayWindow(draft: BugDraft, model: AppModel, sourceWindow: UIWindow?) {
+        let targetWindow = sourceWindow ?? BugReport.contentWindow()
+        let scene = targetWindow?.windowScene
+            ?? UIApplication.shared.connectedScenes
+                .compactMap { $0 as? UIWindowScene }
+                .first { $0.activationState == .foregroundActive }
+            ?? UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+
+        guard let scene else {
+            abortPresentation(draftID: draft.id)
+            return
+        }
+
+        let window = BugReportOverlayWindow(windowScene: scene)
+        window.backgroundColor = .clear
+        window.isOpaque = false
+        let sourceLevel = Double((targetWindow?.windowLevel ?? .normal).rawValue)
+        window.windowLevel = UIWindow.Level(
+            rawValue: CGFloat(BugReportPresentationPolicy.overlayWindowLevel(above: sourceLevel))
+        )
+        window.overrideUserInterfaceStyle = currentUserInterfaceStyle()
+
+        let hostVC = BugReportHostViewController()
+        hostVC.sourceWindow = targetWindow
+        window.rootViewController = hostVC
+
+        self.overlayWindow = window
+        self.previousKeyWindow = targetWindow
+        window.makeKeyAndVisible()
+        window.layoutIfNeeded()
+
+        let hostingVC = makeHostingController(draft: draft, model: model)
+        hostingVC.modalPresentationStyle = .pageSheet
+        hostingVC.sheetPresentationController?.detents = [.large()]
+        hostingVC.presentationController?.delegate = self
+        self.hostingController = hostingVC
+
+        let draftID = draft.id
+        hostVC.present(hostingVC, animated: true) { [weak self, weak hostingVC] in
+            guard let self, let hostingVC else { return }
+            self.handlePresentCompletion(draftID: draftID, hostingVC: hostingVC)
+        }
+        if hostingVC.presentingViewController == nil {
+            abortPresentation(draftID: draftID)
+        }
+    }
+#else
+    private func attemptCatalystPresent(draftID: UUID, sourceWindow: UIWindow?, isRetry: Bool) {
+        if isRetry {
+            guard case .waitingForTransition(let id, _) = state.phase, id == draftID else { return }
+        } else {
+            guard case .presenting(let id) = state.phase, id == draftID else { return }
+        }
+        retryTask?.cancel()
+        retryTask = nil
+
+        let targetWindow = sourceWindow ?? BugReport.contentWindow()
+        guard let root = targetWindow?.rootViewController else {
+            abortPresentation(draftID: draftID)
+            return
+        }
+
+        var chainVCs: [UIViewController] = [root]
+        while let next = chainVCs.last?.presentedViewController {
+            chainVCs.append(next)
+        }
+        let nodes = chainVCs.enumerated().map { idx, vc in
+            PresentedControllerNode(
+                id: idx,
+                isBeingPresented: vc.isBeingPresented,
+                isBeingDismissed: vc.isBeingDismissed,
+                isTransientOverlay: isTransientOverlay(vc),
+                hasViewInWindow: vc.viewIfLoaded?.window != nil
+            )
+        }
+
+        switch BugReportPresenterResolver.resolve(chain: nodes) {
+        case .unavailable:
+            abortPresentation(draftID: draftID)
+
+        case .waitForTransition(let nodeID):
+            scheduleTransitionRetry(draftID: draftID, coordinator: chainVCs[nodeID].transitionCoordinator, sourceWindow: targetWindow)
+
+        case .dismissTransientThenPresent(_, let hostID):
+            switch state.deferForTransition(draftID: draftID) {
+            case .retry:
+                let host = chainVCs[hostID]
+                armFallbackRetry(draftID: draftID, sourceWindow: targetWindow)
+                host.dismiss(animated: false) { [weak self, weak targetWindow] in
+                    self?.attemptCatalystPresent(draftID: draftID, sourceWindow: targetWindow, isRetry: true)
+                }
+            case .abort:
+                abortPresentation(draftID: draftID)
+            case .ignore:
+                return
+            }
+
+        case .presentOn(let nodeID):
+            let presenter = chainVCs[nodeID]
+            if case .waitingForTransition = state.phase {
+                _ = state.beginPresentingAfterWait(draftID: draftID)
+            }
+            guard let draft = activeDraft, draft.id == draftID, let model else {
+                abortPresentation(draftID: draftID)
+                return
+            }
+
+            let hostingVC = makeHostingController(draft: draft, model: model)
+            hostingVC.modalPresentationStyle = .formSheet
+            hostingVC.preferredContentSize = CGSize(width: 560, height: 600)
+            hostingVC.presentationController?.delegate = self
+            self.hostingController = hostingVC
+
+            presenter.present(hostingVC, animated: true) { [weak self, weak hostingVC] in
+                guard let self, let hostingVC else { return }
+                self.handlePresentCompletion(draftID: draftID, hostingVC: hostingVC)
+            }
+            if hostingVC.presentingViewController == nil {
+                self.hostingController = nil
+                scheduleTransitionRetry(draftID: draftID, coordinator: presenter.transitionCoordinator, sourceWindow: targetWindow)
+            }
+        }
+    }
+
+    private func scheduleTransitionRetry(
+        draftID: UUID,
+        coordinator: (any UIViewControllerTransitionCoordinator)?,
+        sourceWindow: UIWindow?
+    ) {
+        switch state.deferForTransition(draftID: draftID) {
+        case .abort:
+            abortPresentation(draftID: draftID)
+        case .ignore:
+            return
+        case .retry:
+            if let coordinator {
+                coordinator.animate(alongsideTransition: nil) { [weak self, weak sourceWindow] _ in
+                    self?.attemptCatalystPresent(draftID: draftID, sourceWindow: sourceWindow, isRetry: true)
+                }
+            }
+            armFallbackRetry(draftID: draftID, sourceWindow: sourceWindow)
+        }
+    }
+
+    private func armFallbackRetry(draftID: UUID, sourceWindow: UIWindow?) {
+        let delayMs = Int((BugReportPresentationPolicy.transitionRetryDelay * 1000).rounded())
+        retryTask?.cancel()
+        retryTask = Task { @MainActor [weak self, weak sourceWindow] in
+            try? await Task.sleep(for: .milliseconds(delayMs))
+            guard !Task.isCancelled else { return }
+            self?.attemptCatalystPresent(draftID: draftID, sourceWindow: sourceWindow, isRetry: true)
+        }
+    }
+
+    private func isTransientOverlay(_ vc: UIViewController) -> Bool {
+        if vc is UIAlertController || vc is UIActivityViewController { return true }
+        if vc.modalPresentationStyle == .popover { return true }
+        let name = String(describing: type(of: vc))
+        return name.contains("ContextMenu")
+    }
+#endif
+
+    private func handlePresentCompletion(draftID: UUID, hostingVC: BugReportHostingController) {
+        guard self.hostingController === hostingVC else { return }
+        if hostingVC.presentingViewController == nil {
+            abortPresentation(draftID: draftID)
+            return
+        }
+        switch state.markPresented(draftID: draftID) {
+        case .settled, .ignore:
+            break
+        case .dismissNow:
+            performUIKitDismiss(draftID: draftID)
+        }
+    }
+
+    private func performUIKitDismiss(draftID: UUID) {
+        guard let hostingVC = hostingController, hostingVC.presentingViewController != nil else {
+            finishDismiss(draftID: draftID)
+            return
+        }
+        hostingVC.dismiss(animated: true) { [weak self] in
+            self?.finishDismiss(draftID: draftID)
+        }
+    }
+
+    private func finishDismiss(draftID: UUID) {
+        guard state.finishDismiss(draftID: draftID) else { return }
+        cleanupResources(clearingDraftID: draftID)
+    }
+
+    private func abortPresentation(draftID: UUID) {
+        guard state.failPresentation(draftID: draftID) else { return }
+        cleanupResources(clearingDraftID: draftID)
+    }
+
+    private func cleanupResources(clearingDraftID draftID: UUID?) {
+        retryTask?.cancel()
+        retryTask = nil
+        hostingController?.onDidDisappear = nil
+        hostingController = nil
+        activeDraft = nil
+#if !targetEnvironment(macCatalyst)
+        if let window = overlayWindow {
+            window.isHidden = true
+            window.rootViewController = nil
+            overlayWindow = nil
+        }
+        if let prev = previousKeyWindow, !prev.isHidden, prev.windowScene?.activationState == .foregroundActive {
+            prev.makeKey()
+        }
+        previousKeyWindow = nil
+#endif
+        if let draftID {
+            if model?.bugDraft?.id == draftID { model?.bugDraft = nil }
+        } else {
+            model?.bugDraft = nil
+        }
+        syncShakeMonitor()
+    }
+
+    private func syncShakeMonitor() {
+#if !targetEnvironment(macCatalyst)
+        ShakeMonitor.shared.paused = state.isShakePaused
+#endif
+    }
+}
+
+/// Keeps `BugReportPresenter` in sync with external `model.bugDraft` changes without attaching a
+/// SwiftUI `.sheet` to `RootView` (which was blocked by any active modal/fullScreenCover,
+/// app-bugs#322) and without letting SSE updates in `RootView` re-diff `BugReportSheet`
+/// (app-bugs#28).
 struct BugReportSheetHost: ViewModifier {
     @Environment(AppModel.self) private var model
 
     func body(content: Content) -> some View {
-        @Bindable var model = model
-        content.sheet(item: $model.bugDraft) { draft in
-            BugReportSheet(draft: draft).environment(model)
+        content.onChange(of: model.bugDraft?.id, initial: true) { _, _ in
+            BugReportPresenter.shared.sync(draft: model.bugDraft, model: model)
         }
     }
 }

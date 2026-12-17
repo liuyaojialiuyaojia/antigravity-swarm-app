@@ -74,8 +74,8 @@ const stripInlineComment = (line, lang) => {
 };
 
 const checkNoHardcoded = (file, lang) => {
-  const HARDCODED_MACHINES = /\b(?:work-macbook|prod-host|dev-mac|lab-workstation)\b/;
-  const HARDCODED_AGENTS = /\b(?:lead-bot|example-agent|announcements)\b/;
+  const HARDCODED_MACHINES = /\b(?:macbookpro-work|cloud-host|dev-mac|linux-workstation)\b/;
+  const HARDCODED_AGENTS = /\b(?:agentix-lead|kenil|announcements)\b/;
   let inPyDoc = false;
   let pyDocDelim = "";
   let inBlockComment = false;
@@ -332,7 +332,7 @@ for (const name of swiftFiles.filter((f) => !MARK_OWNERS.has(path.basename(f))))
   const file = path.join(root, name);
   readLines(file).forEach((line, i) => {
     if (line.includes("design-lint: allow") || /^\s*\/\//.test(line)) return;
-    const m = /Looks\.(?:session|members)\(|\bLook\((?:shape|hex|face):|IconPalette\.(?:auto|hash|start)\b/.exec(line);
+    const m = /Looks\.(?:session|members|peers)\(|\bLook\((?:shape|hex|face):|IconPalette\.(?:auto|hash|start)\b/.exec(line);
     if (m) report(file, i + 1, line, `\`${m[0]}\` makes an agent's mark here: use model.look(of: conversationID) or model.looks(of: swarm)`);
   });
 }
@@ -382,7 +382,7 @@ for (const name of jsFiles) {
     });
   }
   const webRaw = /\besc\(\s*(act|detail|line|title|s\.preview|post\.(?:text|title)|p\.(?:text|title)|t\.detail|text)\s*\)/;
-  for (const name of ["app.js", "board.js"].filter((n) => jsFiles.includes(n))) {
+  for (const name of ["app.js"].filter((n) => jsFiles.includes(n))) {
     const file = path.join(web, name);
     readLines(file).forEach((line, i) => {
       if (line.includes("design-lint: allow")) return;
@@ -512,7 +512,7 @@ if (fs.existsSync(tokensPath) && fs.existsSync(themePath)) {
     const a = cssVar(`t-${k}`), b = swiftLet(new RegExp(`static let ${n} = Animation\\.\\w+\\(duration: ([\\d.]+)`));
     if (a !== b) problems.push(`tokens: --t-${k} is ${a}s, Motion.${n} is ${b}s`);
   }
-  for (const k of ["leave", "arrive", "wait"]) {
+  for (const k of ["leave", "arrive", "quick", "wait"]) {
     const a = cssVar(`t-${k}`), b = swiftLet(new RegExp(`static let ${k}${k === "wait" ? "" : "Time"}: TimeInterval = ([\\d.]+)`));
     if (a !== b) problems.push(`tokens: --t-${k} is ${a}s, Motion.${k}${k === "wait" ? "" : "Time"} is ${b}s`);
   }
@@ -526,43 +526,31 @@ if (fs.existsSync(tokensPath) && fs.existsSync(themePath)) {
   }
 }
 
-// One progress step (DESIGN.md "Progress"): the conversation's progress rows (app.js
-// progressRowHtml, the --step-* sizes in app.css) draw a step as the Overview does
-// (PaneOverviewView.swift stepLine): the same mark, type and capsules (type at 0.8 on the Mac, like
-// Font.ui), and only progressRowHtml draws a step. Line heights differ on purpose: the conversation's
-// is a tool line's (--live-row), the Overview's its own StepRow.
+// Composer and Overview share row, mark, output and type sizes on each platform.
 {
   const appCss = path.join(web, "app.css"), overview = path.join(root, "PaneOverviewView.swift");
   if (fs.existsSync(appCss) && fs.existsSync(overview)) {
     const app = fs.readFileSync(appCss, "utf8");
     const swift = fs.readFileSync(overview, "utf8");
     const between = (src, a, b) => { const i = src.indexOf(a); const j = i < 0 ? -1 : src.indexOf(b, i); return i < 0 || j < 0 ? "" : src.slice(i, j); };
-    const line = between(swift, "private func stepLine(", "private func progressFact(");
-    const num = (src, re) => { const m = re.exec(src); return m ? +m[1] : null; };
-    const native = {
-      "step-glyph": num(line, /StepGlyph\(step: step, size: ([\d.]+)\)/),
-      "step-chip-h": num(line, /AgentSpan\([^)]*height: ([\d.]+)/),
-      "step-chip-font": num(line, /AgentSpan\([^)]*size: ([\d.]+)/),
-      "step-mark": num(line, /AgentIcon\(look: look, size: ([\d.]+), state: model\.agentState\(m\)\)\s*\n/),
-    };
+    const row = between(swift, "private enum StepRow {", "private func progressBody(");
+    const line = between(swift, "private func progressStepRow(", "// MARK: 3.");
+    const [shared, catalyst, ios] = row.split(/#if targetEnvironment\(macCatalyst\)|#else|#endif/);
+    const names = { row: "height", glyph: "glyph", font: "font", mark: "mark" };
     const block = (re) => { const m = re.exec(app); return m ? m[1] : ""; };
     const vars = (b) => Object.fromEntries([...b.matchAll(/--(step-[a-z-]+):\s*([\d.]+)px/g)].map((m) => [m[1], +m[2]]));
     const phone = vars(block(/:root\s*\{([^}]*--step-row[^}]*)\}/));
     const mac = Object.assign({}, phone, vars(block(/html\[data-platform="mac"\]\s*\{([^}]*--step-font[^}]*)\}/)));
-    for (const [k, v] of Object.entries(native)) {
-      if (v === null) { problems.push(`progress: could not read ${k} from PaneOverviewView.swift; update design-lint.js with the Overview's row`); continue; }
-      const macWant = /font/.test(k) ? Math.round(v * 0.8) : v;
-      if (phone[k] !== v) problems.push(`progress: --${k} in app.css is ${phone[k]}px, the Overview's step draws ${v}`);
-      if (mac[k] !== macWant) problems.push(`progress: Mac --${k} in app.css is ${mac[k]}px, the Overview's step draws ${macWant} on the Mac`);
+    for (const [key, name] of Object.entries(names)) {
+      if (!line.includes("StepRow." + name)) problems.push("progress: unused native StepRow." + name);
+      for (const [platform, css, branch] of [["Mac", mac, catalyst], ["iOS", phone, ios]]) {
+        const value = new RegExp("static let " + name + ": CGFloat = ([0-9.]+)").exec(shared + branch);
+        if (!value || css["step-" + key] !== +value[1])
+          problems.push(`progress: ${platform} --step-${key} (${css["step-" + key]}) must match StepRow.${name} (${value?.[1]})`);
+      }
     }
-    // In-chat progress rows match the chat's Step card height (--live-row) and font (--live-font) on both platforms (the user 2026-12-06).
-    const live = (re) => { const m = re.exec(app); return m ? +m[1] : null; };
-    const livePhone = live(/:root\s*\{\s*--live-row:\s*([\d.]+)px/), liveMac = live(/html\[data-platform="mac"\]\s*\{\s*--live-row:\s*([\d.]+)px/);
-    const liveFontPhone = live(/:root\s*\{[^}]*--live-font:\s*([\d.]+)px/), liveFontMac = live(/html\[data-platform="mac"\]\s*\{[^}]*--live-font:\s*([\d.]+)px/);
-    if (livePhone !== null && phone["step-row"] !== livePhone) problems.push(`progress: --step-row is ${phone["step-row"]}px, a tool line (--live-row) is ${livePhone}px`);
-    if (liveMac !== null && mac["step-row"] !== liveMac) problems.push(`progress: Mac --step-row is ${mac["step-row"]}px, a tool line (--live-row) is ${liveMac}px`);
-    if (liveFontPhone !== null && phone["step-font"] !== liveFontPhone) problems.push(`progress: --step-font is ${phone["step-font"]}px, a tool line (--live-font) is ${liveFontPhone}px`);
-    if (liveFontMac !== null && mac["step-font"] !== liveFontMac) problems.push(`progress: Mac --step-font is ${mac["step-font"]}px, a tool line (--live-font) is ${liveFontMac}px`);
+    if (!/StepGlyph\(step: step, size: StepRow.glyph\)/.test(line))
+      problems.push("progress: draw the native step's state with StepGlyph");
     for (const f of fs.readdirSync(web).filter((n) => n.endsWith(".js"))) {
       const lines = readLines(path.join(web, f));
       let owner = "";
@@ -572,19 +560,6 @@ if (fs.existsSync(tokensPath) && fs.existsSync(themePath)) {
         if (/class=\\?"progress-(?:title|chip)/.test(l) && !(f === "app.js" && owner === "progressRowHtml"))
           report(path.join(web, f), i + 1, l, "a second progress renderer: draw steps with progressRowHtml (the Overview's card), not your own");
       });
-    }
-  }
-  // Overview Progress hides the group title and done/total header when there is only one non-empty group (app-bugs#248).
-  if (fs.existsSync(overview)) {
-    const swift = fs.readFileSync(overview, "utf8");
-    const between = (src, a, b) => { const i = src.indexOf(a); const j = i < 0 ? -1 : src.indexOf(b, i); return i < 0 || j < 0 ? "" : src.slice(i, j); };
-    const body = between(swift, "private func progressBody(", "private func progressGroup(");
-    const group = between(swift, "private func progressGroup(", "private func progressStepRow(");
-    if (body && !/\bshowsGroupHeaders\b/.test(body)) {
-      problems.push("progress: PaneOverviewView.progressBody must drive showHeader from progress.showsGroupHeaders (single-group hides header, app-bugs#248)");
-    }
-    if (group && /Text\(group\.title/.test(group) && !/if\s+showHeader\s*\{[\s\S]*Text\(group\.title[\s\S]*tally\.done/.test(group)) {
-      problems.push("progress: PaneOverviewView.progressGroup must gate group.title and done/total behind `if showHeader` (single-group hides header, app-bugs#248)");
     }
   }
 }

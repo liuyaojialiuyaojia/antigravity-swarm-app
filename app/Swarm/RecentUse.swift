@@ -1,7 +1,7 @@
 import Foundation
 
 /// What the user used lately, kept on the device: conversations he opened (by conversation id, from
-/// `Nav.open` and `Nav.openMember`) and commands he ran from the command center (`cmd:<id>`). The
+/// `Nav.open` and `Nav.openBeside`) and commands he ran from the command center (`cmd:<id>`). The
 /// Overview's Agents list (`AgentOrder`) and the command center (`PaletteRank`) both read it.
 enum RecentUse {
     static let window: Double = 30 * 86_400

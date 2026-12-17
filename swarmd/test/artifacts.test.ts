@@ -200,7 +200,7 @@ describe("Hub offline Overview integration & prompts", () => {
     // Register conversation on the board under a cloud agent
     const adopted = await (await hub.fetch(new Request("https://x/sync/agent?machine=cloud", {
       method: "POST",
-      body: JSON.stringify({ session_id: "sess-1", cwd: "/home/alice" }),
+      body: JSON.stringify({ session_id: "sess-1", cwd: "/home/ada" }),
     }))).json() as { name: string };
     expect(adopted.name).toBeTruthy();
     putFile(`artifacts/${adopted.name}/spec.md`, "# Design Spec\nReady", { mtime: "1733280100", sha256: "abc" }, "text/markdown; charset=utf-8");
@@ -273,35 +273,38 @@ describe("Hub offline Overview integration & prompts", () => {
     // Offline /v1/file and /v1/fs fall back directly to R2 for ~/artifacts/ AND legacy ~/durable/ paths and directories.
     const scope = encodeURIComponent(adopted.name);
     for (const dirName of ["artifacts", "durable"]) {
-      const fileRes = await hub.fetch(new Request(`https://x/v1/file?path=%2Fhome%2Falice%2F${dirName}%2F${scope}%2Fspec.md`));
+      const fileRes = await hub.fetch(new Request(`https://x/v1/file?path=%2Fhome%2Fada%2F${dirName}%2F${scope}%2Fspec.md`));
       expect(fileRes.status).toBe(200);
       const fileDoc = await fileRes.json() as any;
       expect(fileDoc.source).toBe("r2");
       expect(fileDoc.text).toBe("# Design Spec\nReady");
       expect(fileDoc.is_dir).toBe(false);
 
-      const dirRes = await hub.fetch(new Request(`https://x/v1/file?path=%2Fhome%2Falice%2F${dirName}%2F${scope}`));
+      const dirRes = await hub.fetch(new Request(`https://x/v1/file?path=%2Fhome%2Fada%2F${dirName}%2F${scope}`));
       expect(dirRes.status).toBe(200);
       const dirDoc = await dirRes.json() as any;
       expect(dirDoc.is_dir).toBe(true);
       expect(dirDoc.source).toBe("r2");
       expect(dirDoc.entries.map((e: any) => e.name)).toContain("spec.md");
 
-      const fsRes = await hub.fetch(new Request(`https://x/v1/fs/home/alice/${dirName}/${scope}/spec.md`));
+      const fsRes = await hub.fetch(new Request(`https://x/v1/fs/home/ada/${dirName}/${scope}/spec.md`));
       expect(fsRes.status).toBe(200);
       expect(fsRes.headers.get("X-Agentix-Source")).toBe("r2");
       expect(await fsRes.text()).toBe("# Design Spec\nReady");
     }
   });
 
-  it("points agent instructions at ~/artifacts/<id>/, ~/artifacts/shared/, read-only ~/projects, and ~/AGENTS.md without mentioning durable", () => {
-    const text = instructions({ name: "ws-art", parent: "workspace" });
+  it("points agent instructions at ~/artifacts/<id>/, ~/artifacts/shared/, read-only ~/projects and the shared ~/personal-wiki, and ~/AGENTS.md without mentioning durable", () => {
+    const text = instructions({ name: "ws-art" });
     expect(text).toContain("~/workspace");
     expect(text).toContain("~/artifacts/ws-art/");
     expect(text).toContain("~/artifacts/shared/");
     expect(text).toContain("~/projects/<repo>/");
+    expect(text).toContain("~/personal-wiki/");
     expect(text).toContain("~/AGENTS.md");
-    expect(text).toContain("read-only");
+    expect(text).toContain("physically read-only");
+    expect(text).toContain("`~/projects/<repo>/` is physically read-only");
+    expect(text).not.toContain("`~/personal-wiki/` are physically read-only");
     expect(text).not.toMatch(/durable/i);
     expect(text).not.toContain("~/Projects/");
     expect(text).not.toContain(".local/share/agentix/artifacts/");

@@ -615,4 +615,9 @@ def close_worktree_path(
 
 
 if __name__ == "__main__":
-    print(json.dumps([asdict(it) for it in scan_worktrees()], indent=2))
+    # Only the rebuild inventory sees the shared checkout. Never pass it to worktree cleanup.
+    inventory = scan_worktrees()
+    wiki = Path.home() / "personal-wiki"
+    if (wiki / ".git").exists():
+        inventory.append(inspect_worktree(wiki, "memory-maintainer"))
+    print(json.dumps([asdict(it) for it in inventory], indent=2))

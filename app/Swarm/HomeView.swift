@@ -28,10 +28,14 @@ struct HomeView: View {
         var h = Hasher()
         h.combine(model.newMode)
         h.combine(model.newModel)
+        h.combine(model.newAuto)
+        h.combine(model.pickerUsage)
         h.combine(model.meta?.model)
         h.combine(model.meta?.models)
+        h.combine(model.meta?.engines)
         h.combine(model.meta?.claudeEngines)
         h.combine(model.meta?.agyEngines)
+        h.combine(model.meta?.codexEngines)
         h.combine(active)
         h.combine(error)
         h.combine(model.connected)
@@ -69,6 +73,7 @@ struct HomeView: View {
                 case .focus: host.sendCommand("focus")
                 case .attach: showFiles = true
                 case .queue: host.sendCommand("submitSteer")
+                case .voice: host.sendCommand("toggleVoice")
                 default: break
                 }
             }
@@ -77,6 +82,7 @@ struct HomeView: View {
                 host.claimOwner(hostOwnerID)
                 bindHost()
                 pushHome()
+                Task { await model.refreshPickerUsage() }
                 nav.syncPaneHostVisibility()
                 // New Chat, and Home itself wherever typing needs no on-screen keyboard (launch, the
                 // last chat closed): the cursor waits in the composer, as when a chat opens.
@@ -93,6 +99,7 @@ struct HomeView: View {
                 if nav.current == nil { pushHome() }
             }
             .onDisappear {
+                host.suspendVoiceInput()
                 host.releaseOwner(hostOwnerID, hide: false)
             }
             .toolbar {
@@ -109,6 +116,7 @@ struct HomeView: View {
     private func bindHost() {
         host.apiProvider = { [model] in model.api }
         host.mentionProvider = Mentions.provider(model)
+        host.composer?.agentRows = { [model] session, query in await Mentions.rows(session: session, query: query, model: model) }
         host.onAction = { action in
             handleWebAction(action)
         }
@@ -123,10 +131,11 @@ struct HomeView: View {
     private func pushHome() {
         let shownError = error ?? (!model.connected && model.connectionTrouble ? model.lastError : nil)
         host.setHome(
-            mode: activeMode,
+            mode: model.newMode,
             model: model.newModel ?? model.newDefaultModel,
             models: model.newModels,
             engines: engines,
+            chip: model.chip(model.homeSelection, models: model.newModels),
             active: active,
             sending: false,
             error: shownError,
@@ -134,21 +143,13 @@ struct HomeView: View {
         )
     }
 
-    /// Normalizes legacy "claude" mode to the first configured Claude engine id when present.
-    private var activeMode: String {
-        if model.newMode == "claude", let first = model.meta?.claudeEngines?.first?.id {
-            return first
-        }
-        return model.newMode
-    }
-
     /// Every account of both engines, each with the model chosen for it. The first Antigravity account
     /// keeps the mode "chat", the name the composer has always used for it.
     private var engines: [HomeEngine] {
         let meta = model.meta
-        let current = activeMode
+        let current = model.newMode
         var list: [HomeEngine] = []
-        let agy = (meta?.agyEngines ?? []).filter { !$0.models.isEmpty }
+        let agy = (meta?.resolvedAgyEngines ?? []).filter { !$0.models.isEmpty }
         if agy.isEmpty {
             list.append(HomeEngine(mode: "chat", name: "Antigravity", models: meta?.models ?? [],
                                    model: current == "chat" ? (model.newModel ?? meta?.model) : meta?.model))
@@ -159,11 +160,13 @@ struct HomeView: View {
                                        model: current == mode ? (model.newModel ?? eng.model) : eng.model))
             }
         }
-        if let claudeEngines = meta?.claudeEngines {
-            for eng in claudeEngines where !eng.models.isEmpty {
-                list.append(HomeEngine(mode: eng.id, name: eng.name, models: eng.models,
-                                       model: current == eng.id ? (model.newModel ?? eng.model) : eng.model))
-            }
+        for eng in (meta?.resolvedClaudeEngines ?? []) where !eng.models.isEmpty {
+            list.append(HomeEngine(mode: eng.id, name: eng.name, models: eng.models,
+                                   model: current == eng.id ? (model.newModel ?? eng.model) : eng.model))
+        }
+        for eng in (meta?.resolvedCodexEngines ?? []) where !eng.models.isEmpty {
+            list.append(HomeEngine(mode: eng.id, name: eng.name, models: eng.models,
+                                   model: current == eng.id ? (model.newModel ?? eng.model) : eng.model))
         }
         return list
     }
@@ -204,6 +207,9 @@ struct HomeView: View {
 
         case .openLink(let url):
             UIApplication.shared.open(url)
+
+        case .openModelPicker(let rect):
+            ModelPickerPresenter.present(from: host.webView, rect: rect, model: model, target: .home)
 
         default:
             break

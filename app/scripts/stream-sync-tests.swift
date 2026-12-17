@@ -102,6 +102,30 @@ wm.recordDetail("chat-x", seq: 90_000)
 wm.reset()
 check(wm.listSeq == nil && wm.detailSeq.isEmpty, "reset clears all watermarks")
 
+// 3b. A reconnect fetches the on-screen chats beside the list (app-connect-speed): the stream starts where it
+// stopped when that resumes, otherwise a little before the list's number so a snapshot taken just before the list
+// loses nothing; a chat whose snapshot is still older than that start is fetched again.
+let hubList = 1_000_000_716_635
+check(StreamWatermarks.reconnectStart(heldSeq: hubList - 40, listSeq: hubList, resumed: true, loaded: true) == hubList - 40,
+      "a resumed reconnect replays from where the stream stopped")
+check(StreamWatermarks.reconnectStart(heldSeq: hubList - 5000, listSeq: hubList, resumed: false, loaded: true)
+      == hubList - StreamWatermarks.reconnectReplay, "a long absence starts the stream a little before the list")
+check(StreamWatermarks.reconnectStart(heldSeq: 0, listSeq: hubList, resumed: false, loaded: false) == hubList,
+      "the first load starts at the list")
+check(StreamWatermarks.reconnectReplay < StreamWatermarks.maxResumeGap, "the replay before the list fits what swarmd replays")
+var shownWm = StreamWatermarks()
+shownWm.recordDetail("seen", seq: hubList - 30)
+shownWm.recordDetail("old", seq: hubList - 400)
+let start = StreamWatermarks.reconnectStart(heldSeq: hubList - 5000, listSeq: hubList, resumed: false, loaded: true)
+check(!shownWm.detailBehind("seen", streamFrom: start), "a snapshot inside the replay is not fetched again")
+check(shownWm.detailBehind("old", streamFrom: start), "a snapshot older than the replay is fetched again")
+check(shownWm.detailBehind("never", streamFrom: start), "a chat without a snapshot is fetched again")
+// The replayed events the snapshots already have are dropped by the watermarks.
+shownWm.recordList(seq: hubList)
+check(!shownWm.shouldApplyToList(seq: start + 1), "replayed list events older than the list are dropped")
+check(!shownWm.acceptDetail("seen", seq: hubList - 31), "replayed items the snapshot has are dropped")
+check(shownWm.acceptDetail("seen", seq: hubList - 29), "replayed items after the snapshot apply")
+
 // 4. EventBatchQueue coalesces bursts while delivering live single events immediately.
 struct TestError: Error, Equatable {}
 

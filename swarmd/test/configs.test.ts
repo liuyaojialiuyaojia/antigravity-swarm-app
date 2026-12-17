@@ -15,7 +15,7 @@ function makeConfigs() {
   return new Configs(sql);
 }
 
-const env = { machine: "box", plugins: ["example-tools"], repos: [{ url: "https://github.com/example/infra", path: "~/Projects/infra" }], secrets: [{ item: "Cloudflare", field: "account_id", env: "CLOUDFLARE_ACCOUNT_ID" }] };
+const env = { machine: "box", plugins: ["acme-infra"], repos: [{ url: "https://github.com/ada/infra", path: "~/Projects/infra" }], secrets: [{ item: "Cloudflare", field: "account_id", env: "CLOUDFLARE_ACCOUNT_ID" }] };
 
 describe("Configs", () => {
   it("keeps each machine's report on a file", () => {
@@ -43,7 +43,7 @@ describe("Configs", () => {
     expect(() => c.put("environment", { machine: "cloud", marketplaces: { "anthropic-agent-skills": "" } }, "app")).toThrow(/non-empty/);
     expect(c.put("environment", { machine: "cloud", marketplaces: { "anthropic-agent-skills": "anthropics/skills" } }, "app").version).toBe(1);
     expect(c.put("environment", { machine: "cloud", marketplaces: [{ name: "anthropic-agent-skills", repo: "anthropics/skills" }] }, "app").version).toBe(2);
-    expect(c.put("environment", { plugins: [{ name: "example-tools", enabled: true }], egress: { outbounds: ["us-west"] } }, "app").version).toBe(3);
+    expect(c.put("environment", { plugins: [{ name: "acme-infra", enabled: true }], egress: { outbounds: ["egress1"] } }, "app").version).toBe(3);
     expect(() => c.put("Bad Name", {}, "app")).toThrow(/name/);
     expect(() => c.put("notes", [1], "app")).toThrow(/JSON object/);
     expect(c.put("notes", { anything: [1] }, "app").version).toBe(1);

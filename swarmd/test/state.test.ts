@@ -68,14 +68,14 @@ describe("state", () => {
 
   it("lists one machine's keys with their versions", async () => {
     const { env } = bucket();
-    const files = "/state/cloud/files/home/alice/.local/state/coord";
+    const files = "/state/cloud/files/home/ada/.local/state/coord";
     await state(put(files, 1, "w"), env, files);
     await state(put("/state/other/conv/s9", 1, "x"), env, "/state/other/conv/s9");
     // The chat list's organization is a machine's object too (app-bugs#172).
     expect((await state(put("/state/cloud/org", 1, "{}"), env, "/state/cloud/org")).status).toBe(200);
     const listed = await (await state(new Request("https://x/state/cloud/"), env, "/state/cloud/")).json() as { items: unknown[] };
     expect(listed.items).toEqual([
-      { key: "files/home/alice/.local/state/coord", version: 1, size: 1, uploaded: 0, meta: { agent: "a" } },
+      { key: "files/home/ada/.local/state/coord", version: 1, size: 1, uploaded: 0, meta: { agent: "a" } },
       { key: "org", version: 1, size: 2, uploaded: 0, meta: { agent: "a" } },
     ]);
   });

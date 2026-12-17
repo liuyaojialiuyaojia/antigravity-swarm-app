@@ -254,18 +254,23 @@ class Supervisor:
         self.procs = {}  # name -> {"pid", "started", "command", "fails", "next"}
         self.last_save = 0.0
         self.lock = threading.Lock()
+        # The link calls connected()/disconnected() on its event loop, so they must never wait on `lock`, which tick()
+        # holds while it stops and starts processes. A blocked loop kept the cloud runner off swarmd 20-50 s after
+        # every drop (2026-12-15), while an R2 save ran under `lock`.
+        self.link_lock = threading.Lock()
+        self.saving = threading.Lock()
         os.makedirs(DIR, exist_ok=True)
         self._adopt()
 
     # The link tells it when swarmd has it and when not.
     def connected(self):
-        with self.lock:
+        with self.link_lock:
             if self.shutdown:
                 return
             self.up_since, self.down_since = time.monotonic(), None
 
     def disconnected(self):
-        with self.lock:
+        with self.link_lock:
             if self.down_since is None:
                 self.down_since = time.monotonic()
             self.up_since = None
@@ -325,6 +330,10 @@ class Supervisor:
             pass
 
     def _save(self, specs):
+        with self.saving:
+            self._save_folders(specs)
+
+    def _save_folders(self, specs):
         for folder in sorted({s["state"] for s in specs.values() if s.get("state")}):
             try:
                 if state.save_folder(folder):
@@ -334,12 +343,13 @@ class Supervisor:
         self.last_save = time.monotonic()
 
     def halt(self, shutdown=False):
-        """Stops every process and keeps their state: hand-off, SIGTERM, or link down."""
+        """Stops every process, keeps their state, and gracefully unmounts ~/drive: hand-off, SIGTERM, or link down."""
         with self.lock:
             self.active = False
-            self.up_since = None
-            if shutdown:
-                self.shutdown = True
+            with self.link_lock:
+                self.up_since = None
+                if shutdown:
+                    self.shutdown = True
             for name in list(self.procs):
                 self._stop(name)
             self._save(configured())
@@ -357,10 +367,12 @@ class Supervisor:
         with self.lock:
             if self.shutdown:
                 return
-            if not self.active and self.up_since is not None and now - self.up_since >= START_AFTER and specs:
+            with self.link_lock:
+                up_since, down_since = self.up_since, self.down_since
+            if not self.active and up_since is not None and now - up_since >= START_AFTER and specs:
                 self.active = True
                 log("this instance runs the services:", ", ".join(sorted(specs)))
-            elif self.active and self.down_since is not None and now - self.down_since >= STOP_AFTER:
+            elif self.active and down_since is not None and now - down_since >= STOP_AFTER:
                 stop_now = True
         if stop_now:
             log("swarmd gone for %d s: stopping the services" % STOP_AFTER)
@@ -389,8 +401,10 @@ class Supervisor:
                 if rec and now < rec["next"]:
                     continue
                 self._start(name, spec)
-            if now - self.last_save >= SAVE_EVERY:
-                self._save(specs)
+            save_now = now - self.last_save >= SAVE_EVERY
+        # An R2 save takes seconds, longer while swarmd restarts: never under `lock`.
+        if save_now:
+            self._save(specs)
 
     def loop(self):
         while True:

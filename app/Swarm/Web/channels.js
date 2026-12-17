@@ -63,26 +63,26 @@
   const mark = (id, size, tier = "flat") => { const l = look(id); return Bloub.svg({ shape: l.shape, face: l.face, color: l.color, hollow: l.hollow }, size, { badge: false, tier }); };
   const chip = (id, size = 14) => `<span class="member-ref"><span class="member-ref-icon">${mark(id, size)}</span><span class="member-ref-name">${esc(nameOf(id))}</span></span>`;
   const recips = (p) => [...new Set((p.to || []).filter((t) => t && t !== p.sender))];
-  // Sub-agents that only ever talk within their own family (their parent, its other children) are
-  // drawn as their nearest shown ancestor (the user, 16:17: one team agent had 158 workers in the
-  // channel). A sub-agent that writes to or hears from anyone outside its family keeps its own place.
+  // In the flat agent model, agents have at most one-level pin grouping (`pin` = "none" | "toplevel"
+  // | "<host>"). Nested pinned agents that only talk within their host's group can optionally fold
+  // into their pin host (`top` / `cross`), or every agent can be drawn flat (`all`).
   let FOLD = new Map();
-  // How the graph is drawn, set in its settings card and kept across visits: which agents show
-  // (top-level ones only, sub-agents that work across teams too, or every agent), whether agents
-  // that never posted show, and the force layout's repulsion, link length and mark size.
   let savedC = {};
   try { savedC = JSON.parse(localStorage.getItem("channels.graph") || "{}"); } catch (_) {}
-  const C = Object.assign({ level: "cross", silent: true, user: false, repel: 260, link: 46, size: 1, hours: DEFAULT_HOURS }, savedC);
+  const C = Object.assign({ level: "all", silent: true, person: false, repel: 260, link: 46, size: 1, hours: DEFAULT_HOURS }, savedC);
   if (!RANGES.some((r) => r.hours === C.hours)) C.hours = DEFAULT_HOURS;
   const saveC = () => localStorage.setItem("channels.graph", JSON.stringify(C));
-  const userParam = () => (C.user ? "&user=1" : "");
+  const personParam = () => (C.person ? "&person=1" : "");
   const windowPosts = () => (S.since > 0 ? S.posts.filter((p) => p.ts >= S.since) : S.posts);
   const fold = (id) => FOLD.get(id) || id;
   const snd = (p) => fold(p.sender);
   const rcv = (p) => { const s = snd(p); return [...new Set(recips(p).map(fold))].filter((t) => t !== s); };
   function computeFold() {
-    const parent = (id) => S.agents.get(id)?.parent || null;
-    const root = (id) => { const seen = new Set(); while (parent(id) && !seen.has(id)) { seen.add(id); id = parent(id); } return id; };
+    const hostOf = (id) => {
+      const pin = S.agents.get(id)?.pin || "none";
+      return pin && pin !== "none" && pin !== "toplevel" && pin !== id ? pin : null;
+    };
+    const root = (id) => hostOf(id) || id;
     const partners = new Map();
     const meet = (a, b) => { if (!a || !b || a === b) return; (partners.get(a) || partners.set(a, new Set()).get(a)).add(b); (partners.get(b) || partners.set(b, new Set()).get(b)).add(a); };
     for (const l of S.links) meet(l.a, l.b);
@@ -93,22 +93,21 @@
       ...S.channels.flatMap((c) => c.agents || []),
       ...S.posts.flatMap((p) => [p.sender, ...recips(p)]),
     ]);
-    const shown = (id) => !parent(id) || C.level === "all" || (C.level === "cross" && [...(partners.get(id) || [])].some((o) => root(o) !== root(id)));
+    const shown = (id) => !hostOf(id) || C.level === "all" || (C.level === "cross" && [...(partners.get(id) || [])].some((o) => root(o) !== root(id)));
     FOLD = new Map();
     for (const id of ids) {
       if (shown(id)) continue;
-      let up = parent(id);
-      while (up && !shown(up) && parent(up)) up = parent(up);
-      FOLD.set(id, up || root(id));
+      const up = hostOf(id);
+      if (up) FOLD.set(id, up);
     }
   }
 
   // ---- Data -------------------------------------------------------------------------------------
   async function loadChannels() {
     const hours = C.hours;
-    const user = C.user;
-    const d = await get(`/api/channels?hours=${hours}${user ? "&user=1" : ""}`);
-    if (hours !== C.hours || user !== C.user) return false;
+    const person = C.person;
+    const d = await get(`/api/channels?hours=${hours}${person ? "&person=1" : ""}`);
+    if (hours !== C.hours || person !== C.person) return false;
     S.now = Number(d.now) || 0;
     S.since = S.now > 0 ? S.now - hours * 3600000 : 0;
     S.channels = bySize(d.channels);
@@ -120,14 +119,14 @@
     return true;
   }
   async function loadAll() {
-    // Who is whose sub-agent (for folding them, see computeFold).
-    S.agents = new Map(((await get("/api/agents")) || []).map((a) => [a.name, { parent: a.parent || null }]));
+    // Pin host grouping for optional folding (`computeFold`).
+    S.agents = new Map(((await get("/api/agents")) || []).map((a) => [a.name, { pin: a.pin || "none" }]));
     await loadChannels();
     await loadPosts();
     await ensureLooks([...S.active.map((a) => a.name), ...S.links.flatMap((l) => [l.a, l.b]), ...idsOf(S.posts)]);
   }
   async function loadPosts() {
-    S.posts = (await get(`/api/posts?channel=${encodeURIComponent(S.channel || "")}&limit=${POSTS}${userParam()}`)) || [];
+    S.posts = (await get(`/api/posts?channel=${encodeURIComponent(S.channel || "")}&limit=${POSTS}${personParam()}`)) || [];
   }
   // The native channel menu (iPhone) gets the list and the pick ("" is All Channels).
   const announce = () => post({ op: "channels", selected: S.channel || "", list: S.channels.map((c) => ({ name: c.name, posts: recentOf(c), last: c.last })) });
@@ -140,7 +139,7 @@
     OLDER.busy = true;
     const ch = S.channel, first = S.posts[0].seq;
     try {
-      const older = (await get(`/api/posts?channel=${encodeURIComponent(ch || "")}&limit=${POSTS}&before=${first}${userParam()}`)) || [];
+      const older = (await get(`/api/posts?channel=${encodeURIComponent(ch || "")}&limit=${POSTS}&before=${first}${personParam()}`)) || [];
       if (ch !== S.channel || S.posts[0]?.seq !== first) return;
       const add = older.filter((p) => p.seq < first);
       if (!add.length) { OLDER.done = true; return; }
@@ -418,7 +417,9 @@
       h += `<article class="post" data-seq="${p.seq}"><div class="hd"><span class="t">${clock(d)}</span>${chip(p.sender)}` +
         `${rs.length ? ARR + rs.slice(0, 4).map((r) => chip(r)).join(" ") + (rs.length > 4 ? ` +${rs.length - 4}` : "") : ""}` +
         `${S.channel ? "" : `<span class="chn"># ${esc(p.channel)}</span>`}</div>` +
-        `${p.title ? `<div class="tt">${esc(p.title)}</div>` : ""}<div class="bd">${body(p.text)}</div></article>`;
+        `${p.title ? `<div class="tt">${esc(p.title)}</div>` : ""}` +
+        `${p.cite ? `<div class="post-cite">${body(p.cite)}</div>` : ""}` +
+        `${p.text ? `<div class="bd">${body(p.text)}</div>` : ""}</article>`;
     }
     return h;
   }
@@ -588,7 +589,7 @@
 
   // ---- Graph: force simulation, as in the app ---------------------------------------------------
   const graphEl = $("#graph"), gview = $("#gview"), linksEl = $("#links"), nodesEl = $("#nodes");
-  const G = { nodes: new Map(), links: [], alpha: 0, target: 0, view: { x: 0, y: 0, k: 1 }, fitted: false, frame: 0, members: new Set(), lit: new Set(), litLinks: new Set(), follow: null };
+  const G = { nodes: new Map(), links: [], alpha: 0, target: 0, view: { x: 0, y: 0, k: 1 }, fitted: false, frame: 0, members: new Set(), lit: new Set(), litLinks: new Set(), follow: null, hover: null, nmFrame: 0 };
   const keyOf = (a, b) => (a < b ? `${a}\u0000${b}` : `${b}\u0000${a}`);
 
   function buildGraph(refit = false) {
@@ -626,9 +627,9 @@
         const nb = [...pairs.values()].find((p) => (p.a === id && G.nodes.has(p.b)) || (p.b === id && G.nodes.has(p.a)));
         const o = nb ? G.nodes.get(nb.a === id ? nb.b : nb.a) : null;
         const ang = (placed++ * 2.39996) % (Math.PI * 2), rad = o ? 30 : 40 + Math.sqrt(placed) * 30;
-        n = { id, x: (o ? o.x : 0) + Math.cos(ang) * rad, y: (o ? o.y : 0) + Math.sin(ang) * rad, vx: 0, vy: 0, fx: null, fy: null };
+        n = { id, x: (o ? o.x : 0) + Math.cos(ang) * rad, y: (o ? o.y : 0) + Math.sin(ang) * rad, vx: 0, vy: 0, fx: null, fy: null, nmHide: true };
         n.el = document.createElement("div");
-        n.el.className = "node";
+        n.el.className = "node nm-hide";
         n.el.dataset.id = id;
         nodesEl.appendChild(n.el);
         G.nodes.set(id, n);
@@ -636,8 +637,9 @@
       if (n.size !== size) {
         n.size = size;
         n.el.innerHTML = `<span class="mk" style="--ring:${((6 * 224) / size).toFixed(1)}">${mark(id, size, "page")}</span><span class="nm" style="top:${size / 2 + 2}px">${esc(nameOf(id))}</span>`; // design-lint: allow (a graph node: mark with its name below, not a span)
+        n.nmW = 0;
       }
-      n.r = size / 2; n.posts = posts;
+      n.r = size / 2; n.posts = posts; n.deg = 0;
     }
     const old = new Map(G.links.map((l) => [l.key, l]));
     G.links = [...pairs.values()].map((p) => {
@@ -647,6 +649,7 @@
       return Object.assign(l, { n: p.n, inCh: p.inCh });
     });
     for (const l of old.values()) l.el.remove();
+    for (const l of G.links) { const p = G.nodes.get(l.a), o = G.nodes.get(l.b); if (p) p.deg++; if (o) o.deg++; }
     // Only a new agent or a new link wakes the simulation; a refresh with nothing new leaves it still.
     const shape = [...ids].sort().join() + "|" + G.links.length;
     if (shape !== G.shape) { G.shape = shape; G.alpha = Math.max(G.alpha, G.fitted ? 0.5 : 1); G.settled = false; }
@@ -713,7 +716,7 @@
   }
   const ksOf = (k) => Math.max(0.7, Math.min(1.15, Math.sqrt(k)));
   // Panning moves one layer (`gview`); only zoom and the simulation move marks and redraw lines.
-  function pan() { gview.style.transform = `translate(${G.view.x.toFixed(1)}px, ${G.view.y.toFixed(1)}px)`; }
+  function pan() { gview.style.transform = `translate(${G.view.x.toFixed(1)}px, ${G.view.y.toFixed(1)}px)`; nameSoon(); }
   function draw() {
     pan();
     const { k } = G.view, cx = graphEl.clientWidth / 2, cy = graphEl.clientHeight / 2, ks = ksOf(k);
@@ -721,6 +724,7 @@
       n.sx = cx + n.x * k; n.sy = cy + n.y * k;
       n.el.style.transform = `translate(${n.sx.toFixed(1)}px, ${n.sy.toFixed(1)}px) scale(${ks.toFixed(3)})`;
     }
+    nameSoon();
     for (const l of G.links) {
       const p = G.nodes.get(l.a), o = G.nodes.get(l.b);
       if (p && o) l.el.setAttribute("d", linkPath(p, o, l));
@@ -744,9 +748,10 @@
   function style() {
     const anyLit = G.lit.size > 0;
     for (const n of G.nodes.values()) {
-      const cls = G.lit.has(n.id) ? "node in lit" : G.members.has(n.id) ? "node in" : "node out";
+      const cls = (G.lit.has(n.id) ? "node in lit" : G.members.has(n.id) ? "node in" : "node out") + (n.nmHide ? " nm-hide" : "");
       if (n.el.className !== cls) n.el.className = cls;
     }
+    nameSoon();
     // Only the lines whose state changed are touched, so a scroll step repaints a few, not all.
     for (const l of G.links) {
       const lit = G.litLinks.has(l.key), inCh = l.inCh && G.members.has(l.a) && G.members.has(l.b);
@@ -765,6 +770,53 @@
       if (lit) linksEl.appendChild(l.el);
     }
   }
+
+  // ---- Graph names: capped per viewport, none on top of another (the user, #272 + build 450) ---------
+  // After the view moves, the names shown are picked among the channel's agents whose mark is in view:
+  // the one under the pointer or being dragged first, then the lit ones (the posts in view), then by
+  // posts and links. A name that would touch one already picked is left out, and so is one that would
+  // cover another mark unless its agent is lit; at most one name per
+  // NAME_AREA px² of graph shows (12 on an iPhone, 28 on a Mac or iPad), so zooming in brings out the
+  // names of the agents in view.
+  const NAMES_MIN = 12, NAMES_MAX = 28, NAME_AREA = 10000, NAME_GAP_X = 6, NAME_GAP_Y = 2;
+  const nameCap = (W, H) => Math.max(NAMES_MIN, Math.min(NAMES_MAX, Math.round((W * H) / NAME_AREA)));
+  function nameSoon() {
+    if (G.nmFrame) return;
+    G.nmFrame = requestAnimationFrame(() => { G.nmFrame = 0; pickNames(); });
+  }
+  function pickNames() {
+    const W = graphEl.clientWidth, H = graphEl.clientHeight;
+    if (!W || !H) return;
+    const ks = ksOf(G.view.k), ox = G.view.x, oy = G.view.y;
+    const held = drag && drag.node ? drag.node.id : G.hover;
+    const rank = (n) => (n.id === held ? 2 : G.lit.has(n.id) ? 1 : 0);
+    const cands = [], marks = [];
+    for (const n of G.nodes.values()) {
+      if (n.sx == null) continue;
+      const x = n.sx + ox, y = n.sy + oy, r = n.r * ks;
+      if (x < -r || x > W + r || y < -r || y > H + r) continue;
+      if (G.members.has(n.id)) { marks.push({ id: n.id, x0: x - r, x1: x + r, y0: y - r, y1: y + r }); if (x >= 0 && x <= W && y >= 0 && y <= H) cands.push(n); }
+    }
+    cands.sort((a, b) => rank(b) - rank(a) || b.posts - a.posts || b.deg - a.deg || (a.id < b.id ? -1 : 1));
+    const cap = nameCap(W, H), boxes = [], show = new Set();
+    for (const n of cands) {
+      if (show.size >= cap && n.id !== held) break;
+      if (!n.nmW) { const el = n.el.lastElementChild; n.nmW = el.offsetWidth; n.nmH = el.offsetHeight; }
+      const x = n.sx + ox, y0 = n.sy + oy + (n.size / 2 + 2) * ks, w = (n.nmW * ks) / 2;
+      const b = { x0: x - w - NAME_GAP_X, x1: x + w + NAME_GAP_X, y0: y0 - NAME_GAP_Y, y1: y0 + n.nmH * ks + NAME_GAP_Y };
+      const hit = (o) => b.x0 < o.x1 && o.x0 < b.x1 && b.y0 < o.y1 && o.y0 < b.y1;
+      if (n.id !== held && (boxes.some(hit) || (!rank(n) && marks.some((o) => o.id !== n.id && hit(o))))) continue;
+      boxes.push(b); show.add(n.id);
+    }
+    for (const n of G.nodes.values()) {
+      const hide = !show.has(n.id);
+      if (n.nmHide === hide) continue;
+      n.nmHide = hide;
+      n.el.classList.toggle("nm-hide", hide);
+    }
+  }
+  nodesEl.addEventListener("pointerover", (e) => { if (e.pointerType !== "mouse") return; const el = e.target.closest(".node"); const id = el ? el.dataset.id : null; if (id !== G.hover) { G.hover = id; nameSoon(); } });
+  nodesEl.addEventListener("pointerleave", () => { if (G.hover) { G.hover = null; nameSoon(); } });
 
   // ---- Graph view: fit, pan, zoom ----------------------------------------------------------------
   function bounds(ids) {
@@ -958,7 +1010,7 @@
   function paintSettings() {
     for (const b of gcard.querySelectorAll("[data-level]")) b.classList.toggle("on", b.dataset.level === C.level);
     gcard.querySelector("#g-silent").checked = C.silent;
-    gcard.querySelector("#g-user").checked = !!C.user;
+    gcard.querySelector("#g-person").checked = !!C.person;
     for (const k of ["repel", "link", "size"]) gcard.querySelector(`#g-${k}`).value = C[k];
   }
   gset.addEventListener("click", () => { const open = gcard.hidden; gcard.hidden = !open; gset.classList.toggle("on", open); if (open) paintSettings(); });
@@ -969,8 +1021,8 @@
     computeFold(); renderSeq(); buildGraph(); S.focusKey = null; syncFocus();
   });
   gcard.querySelector("#g-silent").addEventListener("change", (e) => { C.silent = e.target.checked; saveC(); buildGraph(); S.focusKey = null; syncFocus(); });
-  gcard.querySelector("#g-user").addEventListener("change", async (e) => {
-    C.user = e.target.checked; saveC();
+  gcard.querySelector("#g-person").addEventListener("change", async (e) => {
+    C.person = e.target.checked; saveC();
     const req = ++rangeReq;
     try {
       const ok = await loadChannels();
@@ -1050,7 +1102,7 @@
     try {
       const prevCh = S.channel;
       const last = S.posts.length ? S.posts[S.posts.length - 1].seq : 0;
-      const more = (await get(`/api/posts?channel=${encodeURIComponent(S.channel || "")}&since=${last}${userParam()}`)) || [];
+      const more = (await get(`/api/posts?channel=${encodeURIComponent(S.channel || "")}&since=${last}${personParam()}`)) || [];
       const ok = await loadChannels();
       if (!ok) return;
       if (S.channel !== prevCh) {

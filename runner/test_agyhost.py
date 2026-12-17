@@ -6,6 +6,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import agyhost  # noqa: E402
@@ -98,6 +99,10 @@ class AgyHost(unittest.TestCase):
                 "params": {"sessionId": "s1", "modelId": "m2"}})
         a.recv()
         a.send({"jsonrpc": "2.0", "id": 4, "method": "session/prompt", "params": {"sessionId": "s1"}})
+        # Confirm the host has read the prompt before another client takes
+        # over. The next request on this socket completes during the prompt.
+        a.send({"jsonrpc": "2.0", "id": 5, "method": "ping", "params": {}})
+        self.assertEqual(a.recv(), {"jsonrpc": "2.0", "id": 5, "result": {"method": "ping"}})
         a.close()  # the runner restarts mid-turn
 
         b = Client(self.path)
@@ -114,6 +119,40 @@ class AgyHost(unittest.TestCase):
         self.assertEqual(b.recv()["result"], {"method": "other2"})
         self.assertIsNone(self.host.proc.poll())
         b.close()
+
+    def test_broken_write_reconnects_without_killing_the_engine_or_replaying(self):
+        import runner
+
+        first = Client(self.path)
+        first.send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+        self.assertEqual(first.recv()["id"], 1)
+        first.f.close()
+        first.close()
+        acp = runner.Acp(lambda *_: None, lambda *_: {}, cwd=self.tmp, socket_path=self.path)
+        with mock.patch.object(runner, "TELEMETRY", runner.Telemetry(os.path.join(self.tmp, "events.db"))):
+            try:
+                acp.start()
+                self.assertTrue(acp.ready.wait(5))
+                pid = self.host.proc.pid
+                self.assertEqual(acp.pid, pid)
+                # Keep the host from closing its side until after the failed write.
+                # Otherwise EOF alone could make the test pass.
+                with self.host.lock:
+                    sent = self.host.next_id
+                    acp.sock.shutdown(socket.SHUT_WR)
+                    with self.assertRaises(runner.AcpError) as failure:
+                        acp.call("session/prompt", {"sessionId": "broken"}, timeout=2)
+                    self.assertIsInstance(failure.exception.__context__, BrokenPipeError)
+                    self.assertFalse(acp.ready.is_set())
+                    self.assertIsNone(acp.sock)
+                    self.assertEqual(acp.pending, {})
+                self.assertTrue(acp.ready.wait(6))
+                self.assertEqual(acp.generation, 2)
+                self.assertEqual(acp.pid, pid)
+                self.assertEqual(acp.call("ping", {}, timeout=2), {"method": "ping"})
+                self.assertEqual(self.host.next_id, sent + 1)
+            finally:
+                acp.detach()
 
     def test_replacing_client_notifies_old_client_without_stopping_engine(self):
         a = Client(self.path)
@@ -167,6 +206,21 @@ class AgyHost(unittest.TestCase):
         c = Client(self.path)
         self.assertEqual(c.hello["sessions"]["c1"]["configOptions"], [{"id": "model", "currentValue": "claude-opus-5"}])
         c.close()
+
+    def test_hello_reports_touched_sessions_even_after_session_close(self):
+        a = Client(self.path)
+        a.send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+        a.recv()
+        a.send({"jsonrpc": "2.0", "id": 2, "method": "session/load", "params": {"sessionId": "s1"}})
+        a.recv()
+        a.send({"jsonrpc": "2.0", "id": 3, "method": "session/close", "params": {"sessionId": "s1"}})
+        a.recv()
+        a.close()
+
+        b = Client(self.path)
+        self.assertNotIn("s1", b.hello["sessions"])
+        self.assertIn("s1", b.hello["touched"])
+        b.close()
 
     def test_exits_with_agy(self):
         a = Client(self.path)

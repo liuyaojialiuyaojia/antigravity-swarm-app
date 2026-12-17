@@ -4,11 +4,6 @@
 //           (SwiftUI's interactive glass). Release beyond 70 pt cancels, like a UIControl.
 //   row     rows and cards: a grey fill while held that fades out on release (a list cell).
 //   dim     small icon buttons and links: the control fades while held (a plain UIButton).
-//   field   the composer's glass box: lights up under the finger and grows like a glass button, but
-//           never leans, captures the touch or cancels. While its text has focus it only lights up:
-//           any change to the box's geometry makes iOS drop the edit menu (Paste) that a tap on the
-//           caret brings up.
-//           Touch only: a mouse click into a text field does not bounce on the Mac.
 //
 // Rows and dims inside the scrolling transcript wait a moment before lighting up, as a scroll view
 // delays content touches, so a scroll never flashes them. Springs run only while a control is held
@@ -17,18 +12,17 @@
   "use strict";
 
   const LIQUID = [
-    ".plus-btn", ".tool-chip", ".send-btn", ".voice-btn", ".voice-slot", ".embed-expand-btn", ".selection-reply",
+    ".embed-expand-btn", ".selection-reply", ".back-bottom-btn",
   ].join(",");
   const ROW = [
     ".checklist", ".artifact-card", ".home-active-row", ".question-opt", ".question-btn", ".earlier-btn",
     ".live-card", ".pop-item", ".bpanel-row[data-open-board-msg]", ".bm", ".msg-context-menu [role=menuitem]",
   ].join(",");
-  const FIELD = ".composer-box";
   const DIM = [
-    ".md-copy-btn", ".md-carousel-btn", ".md-carousel-dot", ".att-remove", ".att-thumb-btn",
+    ".md-copy-btn", ".md-carousel-btn", ".md-carousel-dot",
     ".pending-retry", ".pending-discard", ".empty-retry",
     ".user-media-tile", ".pending-media-tile", ".member-ref", ".md a", ".board-who[role=link]", "[data-open-member]",
-    ".live-status-btn", ".live-head",
+    ".progress-chip",
   ].join(",");
 
   // UIControl keeps tracking a touch this far outside its bounds before it counts as outside.
@@ -43,13 +37,13 @@
   };
   const find = (target) => {
     if (!target || !target.closest) return null;
-    const el = target.closest(`${LIQUID},${ROW},${DIM},${FIELD}`);
+    const el = target.closest(`${LIQUID},${ROW},${DIM}`);
     if (!isInteractive(el)) return null;
-    if (el.classList.contains("live-head") && target.closest(".live-avatar")) return null;
-    const kind = el.matches(LIQUID) ? "liquid" : el.matches(ROW) ? "row" : el.matches(FIELD) ? "field" : "dim";
+    if (el.classList.contains("live-card") && !el.dataset.openReasoning) return null;
+    const kind = el.matches(LIQUID) ? "liquid" : el.matches(ROW) ? "row" : "dim";
     return { el, kind };
   };
-  const inFixedChrome = (el) => !!el.closest("#composer-dock, #composer-slot, .pop-menu, .selection-reply, .msg-context-menu");
+  const inFixedChrome = (el) => !!el.closest("#composer-dock, .pop-menu, .selection-reply, .msg-context-menu");
 
   // ---------- row and dim: a class while held ----------
 
@@ -116,8 +110,8 @@
     const sx = sc * (1 + s.sx.value);
     const sy = sc * (1 - s.sx.value * 0.6);
     // Individual transform properties compose with any transform the control already has.
-    if (s.kind !== "field") s.el.style.translate = `${s.tx.value.toFixed(2)}px ${s.ty.value.toFixed(2)}px`;
-    if (s.kind !== "field" || s.grows) s.el.style.scale = `${sx.toFixed(4)} ${sy.toFixed(4)}`;
+    s.el.style.translate = `${s.tx.value.toFixed(2)}px ${s.ty.value.toFixed(2)}px`;
+    s.el.style.scale = `${sx.toFixed(4)} ${sy.toFixed(4)}`;
     s.glow.style.opacity = Math.max(0, Math.min(1, s.light.value)).toFixed(3);
   }
 
@@ -166,7 +160,7 @@
   }
   function engage(s, x, y) {
     s.inside = true;
-    s.scale.set(0.3, 0.68); s.scale.target = s.kind === "field" && !s.grows ? 1 : 1 + growFor(s.rect);
+    s.scale.set(0.3, 0.68); s.scale.target = 1 + growFor(s.rect);
     s.light.set(0.16, 1); s.light.target = 1;
     follow(s, x, y);
   }
@@ -192,10 +186,9 @@
   }
 
   // Let go of every control still held by a pointer other than `keep`. WebKit does not always finish
-  // a touch that its own text interaction takes over (caret placement, loupe, selection, the keyboard
-  // coming up): neither pointerup nor pointercancel arrives, and the composer box stayed lit until it
-  // was rebuilt by the next send. Any later touch, the end of all touches, or focus leaving the page
-  // releases such a stale press.
+  // a touch that its own text interaction takes over (caret placement, loupe, selection): neither
+  // pointerup nor pointercancel arrives, and a control stayed lit. Any later touch, the end of all
+  // touches, or focus leaving the page releases such a stale press.
   function releaseStale(keep) {
     if (held && held.pointer !== keep) releaseHeld(false);
     let changed = false;
@@ -204,15 +197,11 @@
       const pid = s.pointer;
       s.pointer = null;
       releaseCapture(s.el, pid);
-      clearTimeout(s.fieldTimer);
       settle(s);
       changed = true;
     }
     if (changed) run();
   }
-  // How long the composer box stays lit under a still finger: past this WebKit's long press (loupe,
-  // selection) owns the touch and may never report its end.
-  const FIELD_HOLD = 700;
 
   document.addEventListener("pointerdown", (e) => {
     releaseStale(e.pointerId);
@@ -220,8 +209,7 @@
     const hit = find(e.target);
     if (!hit) return;
     const { el, kind } = hit;
-    if (kind === "field" && e.pointerType === "mouse") return;
-    if (kind === "liquid" || kind === "field") {
+    if (kind === "liquid") {
       const s = liquidFor(el, kind);
       s.pointer = e.pointerId;
       s.moved = false;
@@ -231,19 +219,12 @@
       el.style.scale = "";
       s.rect = el.getBoundingClientRect();
       if (getComputedStyle(el).position === "static") el.style.position = "relative";
-      // The box grows only while its text has no focus: there is no caret to tap for the edit menu yet.
-      s.grows = kind === "field" && !el.contains(document.activeElement);
-      if (kind !== "field") el.style.willChange = "translate, scale";
+      el.style.willChange = "translate, scale";
       if (!s.glow.isConnected) el.appendChild(s.glow);
       // Do not call el.setPointerCapture(e.pointerId): document-level capture listeners already
       // track drags across the viewport, and on iPadOS trackpad (indirect mouse pointerId 1)
-      // WebKit can leave capture stuck on a button that hides itself on click (e.g. .voice-btn
-      // under .voice-active), hijacking all later clicks on the page.
-      clearTimeout(s.fieldTimer);
-      if (kind === "field") {
-        const id = e.pointerId;
-        s.fieldTimer = setTimeout(() => { if (s.pointer === id) { s.pointer = null; settle(s); run(); } }, FIELD_HOLD);
-      }
+      // WebKit can leave capture stuck on a button that hides itself on click, hijacking all later
+      // clicks on the page.
       engage(s, e.clientX, e.clientY);
       run();
       return;
@@ -267,12 +248,6 @@
     }
     for (const s of springs.values()) {
       if (s.pointer !== e.pointerId) continue;
-      if (s.kind === "field") {
-        // A finger that travels is selecting text or scrolling: let go and leave it to WebKit.
-        if (Math.hypot(e.clientX - s.x, e.clientY - s.y) > 10) { s.pointer = null; clearTimeout(s.fieldTimer); settle(s); run(); }
-        else follow(s, e.clientX, e.clientY);
-        continue;
-      }
       s.moved = true;
       const inside = within(s.rect, e.clientX, e.clientY, CANCEL_MARGIN);
       if (inside && !s.inside) engage(s, e.clientX, e.clientY);
@@ -289,8 +264,6 @@
       const pid = s.pointer;
       s.pointer = null;
       releaseCapture(s.el, pid);
-      clearTimeout(s.fieldTimer);
-      if (s.kind === "field") { settle(s); run(); continue; }
       const hit = !cancelled && within(s.rect, e.clientX, e.clientY, CANCEL_MARGIN);
       if (!hit) {
         suppressClick = s.el;

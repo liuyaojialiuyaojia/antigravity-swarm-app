@@ -1,12 +1,11 @@
-// What the whole app shares, kept here rather than on any one machine: the app's settings (display switches, voice)
-// and the chat list's sections, in order. Their definitions and checks live here too; the runners keep copies,
-// written through them so that they tell their open apps, but swarmd's copy is the one that counts
-// (2026-12-03, mac-free).
+// What the whole app shares, kept here rather than on any one machine: the app's settings (display switches, voice).
+// Their definitions and checks live here too; the runners keep copies, written through them so that they tell their
+// open apps, but swarmd's copy is the one that counts (2026-12-03, mac-free).
 
 import type { Row, Sql } from "./board";
 import type { StoredUsage } from "./usage";
 
-export interface Shared { prefs: Record<string, unknown>; sections: string[] }
+export interface Shared { prefs: Record<string, unknown> }
 
 /** The app's own settings every device shares (Settings > General and Display). A value is one of `options` when
  *  given, else a switch. The defaults are the app's own (SettingsView.swift). Appearance stays on each device:
@@ -17,6 +16,7 @@ export const APP_PREFS: Record<string, { label: string; default: unknown; option
   showEvents: { label: "Show Events", default: false },
   hideRevive: { label: "Hide Revive Messages", default: false },
   showAgentMessages: { label: "Show Agent Messages", default: false },
+  sendAudioAttachment: { label: "Send Audio as Attachment", default: false },
 };
 
 /** A setting's value as stored, or an error naming what it takes. */
@@ -27,12 +27,6 @@ export function appPref(key: string, value: unknown): unknown {
   const option = typeof value === "number" ? spec.options.find((o) => o === value) : undefined;
   if (option === undefined) throw new TypeError(`${key} must be one of ${spec.options.join(", ")}`);
   return option;
-}
-
-/** Section names as the list keeps them: trimmed, none empty, each once. */
-export function sectionNames(names: unknown): string[] {
-  if (!Array.isArray(names)) return [];
-  return [...new Set(names.filter((n): n is string => typeof n === "string").map((n) => n.trim()).filter(Boolean))];
 }
 
 export class AppState {
@@ -107,11 +101,6 @@ export class AppState {
     return out;
   }
 
-  sections(): string[] | undefined {
-    const value = this.read("sections");
-    return Array.isArray(value) ? sectionNames(value) : undefined;
-  }
-
   /** `POST /v1/prefs`: unknown keys and values are skipped (an older or newer app), or refused when `strict` (an
    *  agent's call). Answers every setting someone has set, as the runners did. */
   setPrefs(body: unknown, strict = false): Record<string, unknown> {
@@ -125,57 +114,32 @@ export class AppState {
     return prefs;
   }
 
-  /** `POST /v1/sections`: `{sections}` in order, or `{rename, to}`. */
-  setSections(body: { sections?: unknown; rename?: unknown; to?: unknown }): string[] {
-    let sections: string[];
-    if (typeof body.rename === "string" && body.rename) {
-      const now = this.sections() ?? [];
-      const to = typeof body.to === "string" ? body.to.trim() : "";
-      if (!to || !now.includes(body.rename)) return now;
-      sections = sectionNames(now.map((n) => (n === body.rename ? to : n)));
-    } else sections = sectionNames(body.sections);
-    this.write("sections", sections);
-    return sections;
-  }
-
   /** Whether the `settings` tool's `key` is one of these. */
   static owns(key: string): boolean {
-    return key === "sections" || key in APP_PREFS;
+    return key in APP_PREFS;
   }
 
   /** These settings as rows of the `settings` tool (and `GET /v1/control`). */
   rows(): Row[] {
     const prefs = this.prefs() ?? {};
-    const rows: Row[] = Object.entries(APP_PREFS).map(([key, spec]) => ({
+    return Object.entries(APP_PREFS).map(([key, spec]) => ({
       key, group: "App", label: spec.label, value: key in prefs ? prefs[key] : spec.default,
       ...(spec.options ? { options: spec.options } : {}),
     }));
-    rows.push({ key: "sections", group: "Chat list", label: "Sections, in order", value: this.sections() ?? [] });
-    return rows;
   }
 
   /** `POST /v1/control` for one of these: the row as it is now, and what every machine is to be sent. */
   change(key: string, value: unknown): { row: Row; path: string; body: unknown } {
-    let path: string;
-    let body: unknown;
-    if (key === "sections") {
-      if (!Array.isArray(value) || !value.every((v) => typeof v === "string")) throw new TypeError("sections must be a list of names, in order");
-      body = { sections: this.setSections({ sections: value }) };
-      path = "/v1/sections";
-    } else {
-      const prefs = this.setPrefs({ [key]: value }, true);
-      body = { [key]: prefs[key] };
-      path = "/v1/prefs";
-    }
+    const prefs = this.setPrefs({ [key]: value }, true);
+    const body = { [key]: prefs[key] };
+    const path = "/v1/prefs";
     return { row: this.rows().find((r) => r.key === key)!, path, body };
   }
 
   /** A list (a runner's, merged, or the copy's) with what is kept here in place of the machine's own. */
   dress<T extends Row>(list: T): T {
     const prefs = this.prefs();
-    const sections = this.sections();
     const out: Row = { ...list };
-    if (sections) out.sections = sections;
     if (prefs) out.appPrefs = prefs;
     return out as T;
   }

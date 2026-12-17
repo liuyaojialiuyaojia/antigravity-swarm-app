@@ -19,7 +19,7 @@ struct API {
     nonisolated static var defaultBase: String {
         let raw = (Bundle.main.object(forInfoDictionaryKey: "SwarmDefaultBase") as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return raw.isEmpty ? "http://127.0.0.1:41120" : raw
+        return raw.isEmpty ? "http://127.0.0.1:41100" : raw
     }
     /// The main machine name learned from `/v1/meta`, persisted so localhost/file previews know where to open.
     nonisolated static var mainMachine: String? {
@@ -33,11 +33,11 @@ struct API {
     private static var machines: [String: String] = [:]
     static func machine(of id: String?) -> String? { id.flatMap { machines[$0] } }
 
-    /// Remembers the machine named on an answer about one conversation (`/v1/sessions/<id>…`, `/v1/swarms/<id>`).
+    /// Remembers the machine named on an answer about one conversation (`/v1/sessions/<id>…`).
     private static func noteMachine(_ response: URLResponse, for url: URL?) {
         guard let machine = (response as? HTTPURLResponse)?.value(forHTTPHeaderField: "X-Agentix-Machine"), !machine.isEmpty,
               let parts = url?.pathComponents, parts.count >= 4, parts[1] == "v1",
-              parts[2] == "sessions" || parts[2] == "swarms" else { return }
+              parts[2] == "sessions" else { return }
         machines[parts[3]] = machine
     }
 
@@ -46,8 +46,7 @@ struct API {
     }
 
     nonisolated static var configuredBase: String {
-        let d = UserDefaults.standard
-        let saved = d.string(forKey: "base")?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let saved = UserDefaults.standard.string(forKey: "base")?.trimmingCharacters(in: .whitespacesAndNewlines)
         return (saved?.isEmpty == false ? saved! : defaultBase)
     }
 
@@ -244,23 +243,30 @@ struct API {
 
     // MARK: Calls
 
-    func sessions() async throws -> SessionList { try await get("/v1/sessions") }
+    func sessions() async throws -> SessionList { try await get("/v1/sessions?v=2") }
 
-    func detail(_ id: String, limit: Int? = 80, before: String? = nil, includeSwarm: Bool = false) async throws -> DetailResponse {
+    func searchSessions(_ query: String, limit: Int = 20) async throws -> [SearchHit] {
+        struct R: Decodable, Sendable { var hits: [SearchHit] }
+        var allowed = CharacterSet.urlQueryAllowed
+        allowed.remove(charactersIn: "&+=?")
+        let encoded = query.addingPercentEncoding(withAllowedCharacters: allowed) ?? query
+        return try await get("/v1/search?q=\(encoded)&limit=\(limit)", as: R.self, timeout: 15).hits
+    }
+
+    func detail(_ id: String, limit: Int? = 80, before: String? = nil) async throws -> DetailResponse {
         var params: [String] = []
         if let limit { params.append("limit=\(limit)") }
         if let before, !before.isEmpty {
             let encoded = before.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? before
             params.append("before=\(encoded)")
         }
-        if includeSwarm { params.append("include_swarm=1") }
         let query = params.isEmpty ? "" : "?" + params.joined(separator: "&")
         return try await get("/v1/sessions/\(id)\(query)", timeout: 120)
     }
 
-    func swarm(_ coord: String) async throws -> SwarmDetail {
-        struct Wrapped: Decodable, Sendable { var swarm: SwarmDetail }
-        return try await get("/v1/swarms/\(coord)", as: Wrapped.self, timeout: 60).swarm
+    func peers(_ id: String) async throws -> [PeerAgent] {
+        struct R: Decodable, Sendable { var peers: [PeerAgent] }
+        return try await get("/v1/sessions/\(id)/peers", as: R.self, timeout: 30).peers
     }
 
     func meta() async throws -> Meta { try await get("/v1/meta") }
@@ -270,17 +276,21 @@ struct API {
         return try await get("/v1/sessions/\(session)/items/\(id)", as: R.self).item
     }
 
+    struct CreatedSession: Decodable, Sendable {
+        var session: SessionSummary
+        var agent: String?
+    }
+
     /// `mode`: "chat" (the default Antigravity account) or an engine id of either engine
     /// ("claude", "claude-code", "claude-code-2", "antigravity-2").
-    func create(text: String, model: String?, mode: String, attachments: [Attachment]) async throws -> SessionSummary {
-        struct R: Decodable, Sendable { var session: SessionSummary }
+    func create(text: String, model: String?, mode: String, attachments: [Attachment]) async throws -> CreatedSession {
         var body: [String: Any] = ["text": text]
         if mode != "chat" { body["engine"] = mode }
         if let model { body["model"] = model }
         if !attachments.isEmpty { body["attachments"] = Self.encode(attachments) }
         let data = try await post("/v1/sessions", body, timeout: 300)
         do {
-            return try await Self.decode(R.self, from: data).session
+            return try await Self.decode(CreatedSession.self, from: data)
         } catch let error as DecodingError {
             Self.reportDecode(error, path: "POST /v1/sessions", data: data, response: URLResponse())
             throw error
@@ -298,20 +308,49 @@ struct API {
         return try? await Self.decode(R.self, from: data).item
     }
 
+    struct KillCleared: Decodable, Sendable {
+        var subs: Int?
+        var later: Int?
+        var inbox: Int?
+    }
+
+    struct KillResponse: Decodable, Sendable {
+        var ok: Bool?
+        var cleared: KillCleared?
+    }
+
     func cancel(_ id: String) async throws { try await post("/v1/sessions/\(id)/cancel") }
+
+    @discardableResult
+    func kill(_ id: String) async throws -> KillResponse {
+        let data = try await post("/v1/sessions/\(id)/kill")
+        return try await Self.decode(KillResponse.self, from: data)
+    }
 
     func setModel(_ id: String, model: String) async throws {
         try await post("/v1/sessions/\(id)/model", ["model": model], timeout: 200)
+    }
+
+    private struct EngineSwitch: Decodable, Sendable { var moved: Bool? }
+
+    /// Another account or engine for a conversation (swarmd's board for an agent). True when it moved to a new
+    /// conversation (another engine family).
+    func setEngine(_ id: String, engine: String, model: String) async throws -> Bool {
+        let data = try await post("/v1/sessions/\(id)/engine", ["engine": engine, "model": model], timeout: 200)
+        return (try? await Self.decode(EngineSwitch.self, from: data))?.moved ?? false
     }
 
     func organize(_ id: String, _ change: [String: Any]) async throws {
         try await post("/v1/sessions/\(id)/organize", change)
     }
 
-    func setSections(_ names: [String]) async throws { try await post("/v1/sections", ["sections": names]) }
+    func pinByCreator(_ id: String) async throws -> SidebarFolds.Placement {
+        let data = try await post("/v1/sessions/\(id)/organize", ["pin_default": true])
+        return try await Self.decode(SidebarFolds.Placement.self, from: data)
+    }
 
-    func renameSection(_ old: String, to new: String) async throws {
-        try await post("/v1/sections", ["rename": old, "to": new])
+    func reorderPins(host: String, order: [String]) async throws {
+        try await post("/v1/pins/reorder", ["host": host, "order": order])
     }
 
     func answer(_ requestID: String, payload: Data) async throws {
@@ -324,15 +363,27 @@ struct API {
         try await post("/v1/sessions/\(sessionID)/read", body, timeout: 20)
     }
 
-    func updatePresence(deviceID: String, activeSession: String?, active: Bool, liveVisible: Bool? = nil, liveSessions: [String]? = nil) async throws {
+    func updatePresence(deviceID: String, activeSession: String?, active: Bool) async throws {
         var body: [String: Any] = [
             "device_id": deviceID,
             "active": active,
         ]
         body["active_session"] = activeSession ?? NSNull()
-        if let liveVisible { body["live_visible"] = liveVisible }
-        if let liveSessions { body["live_sessions"] = liveSessions }
         try await post("/v1/presence", body, timeout: 15)
+    }
+
+    func registerPushDevice(deviceID: String, token: String, platform: String, env: String) async throws {
+        try await post("/v1/devices/push", [
+            "device_id": deviceID,
+            "token": token,
+            "platform": platform,
+            "env": env,
+        ], timeout: 20)
+    }
+
+    func unregisterPushDevice(deviceID: String) async throws {
+        let encoded = deviceID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? deviceID
+        try await delete("/v1/devices/push/\(encoded)", timeout: 20)
     }
 
     // MARK: Stateless background HTTP (for lock-screen / background notification actions)
@@ -363,15 +414,22 @@ struct API {
         try await postBackground("/v1/sessions/\(sessionID)/read", body, timeout: 15)
     }
 
-    nonisolated static func updateBackgroundPresence(deviceID: String, activeSession: String?, active: Bool, liveVisible: Bool? = nil, liveSessions: [String]? = nil) async throws {
+    nonisolated static func updateBackgroundPresence(deviceID: String, activeSession: String?, active: Bool) async throws {
         var body: [String: Any] = [
             "device_id": deviceID,
             "active": active,
         ]
         body["active_session"] = activeSession ?? NSNull()
-        if let liveVisible { body["live_visible"] = liveVisible }
-        if let liveSessions { body["live_sessions"] = liveSessions }
         try await postBackground("/v1/presence", body, timeout: 12)
+    }
+
+    nonisolated static func registerBackgroundPushDevice(deviceID: String, token: String, platform: String, env: String) async throws {
+        try await postBackground("/v1/devices/push", [
+            "device_id": deviceID,
+            "token": token,
+            "platform": platform,
+            "env": env,
+        ], timeout: 20)
     }
 
     /// Submits a free-text notification reply to a pending `ask_question` / elicitation request.
@@ -397,7 +455,7 @@ struct API {
 
     nonisolated private static func fetchBackgroundQuestion(sessionID: String) async -> Question? {
         guard let req = try? backgroundRequest(
-            "/v1/sessions/\(sessionID)?slim=1&limit=1&include_swarm=0",
+            "/v1/sessions/\(sessionID)?slim=1&limit=1",
             method: "GET",
             timeout: 8
         ) else { return nil }
@@ -474,7 +532,7 @@ struct API {
     func resolveMachine(of id: String?) async -> String? {
         guard let id, !id.isEmpty else { return nil }
         if let machine = Self.machine(of: id) { return machine }
-        guard let req = try? request("/v1/sessions/\(id)?slim=1&limit=1&include_swarm=0", timeout: 15) else { return nil }
+        guard let req = try? request("/v1/sessions/\(id)?slim=1&limit=1", timeout: 15) else { return nil }
         _ = try? await load(req)
         return Self.machine(of: id)
     }
@@ -527,15 +585,13 @@ struct API {
     }
 
     /// The live event stream on its own URLSession and background decoding task.
-    /// Sends `v=3`: incremental `swarm_board` appends and `swarm_members_delta` (only the members that
-    /// changed) instead of the whole member list on every change (an older runner treats it as `v=2`).
     /// Yields batches via `EventBatchQueue`: single live events arrive with zero delay while replay
     /// bursts coalesce into one batch per MainActor turn.
     func events(since: Int, boot: String) -> EventBatchStream<ServerEvent> {
         let queue = EventBatchQueue<ServerEvent>()
         let req: URLRequest
         do {
-            req = try request("/v1/events?v=3&since=\(since)&boot=\(boot)", timeout: 45)
+            req = try request("/v1/events?since=\(since)&boot=\(boot)", timeout: 45)
         } catch {
             queue.finish(throwing: error)
             return EventBatchStream(queue: queue)
@@ -595,7 +651,7 @@ struct API {
                         Trace.log("sse", ["type": event.type ?? "", "seq": event.seq ?? -1, "session": event.session ?? "",
                                           "upsert": event.upsert?.count ?? 0, "remove": event.remove?.count ?? 0,
                                           "working": event.state.map { $0.working } ?? NSNull(),
-                                          "members": event.members?.map { "\($0.name):\($0.state)" } ?? []])
+                                          "peers": event.peers?.map { "\($0.name):\($0.state)" } ?? []])
                         queue.push(event)
                     }
                 }
@@ -608,5 +664,48 @@ struct API {
         }
         queue.setOnCancel { task.cancel() }
         return EventBatchStream(queue: queue)
+    }
+
+    // MARK: Voice (the device streams to Volcengine itself, see `VolcStream`)
+
+    struct ASRUtterance: Decodable, Sendable {
+        var text: String
+        var definite: Bool?
+    }
+
+    private func rawRequest(_ path: String, method: String, body: Data? = nil, contentType: String? = nil, timeout: TimeInterval = 30) throws -> URLRequest {
+        let trimmed = base.hasSuffix("/") ? String(base.dropLast()) : base
+        guard let url = URL(string: trimmed + path) else { throw APIError.badURL }
+        var req = URLRequest(url: url, timeoutInterval: timeout)
+        req.httpMethod = method
+        if !token.isEmpty {
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
+        if let body {
+            req.httpBody = body
+            if let contentType {
+                req.setValue(contentType, forHTTPHeaderField: "Content-Type")
+            }
+        }
+        return req
+    }
+
+    /// What the device needs to stream to Volcengine itself (see `DirectASRConfig`), as the runner's JSON.
+    func asrDirect(sessionId: String?) async throws -> Data {
+        var path = "/v1/asr/direct"
+        if let sessionId, !sessionId.isEmpty,
+           let enc = sessionId.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) {
+            path += "?session_id=\(enc)"
+        }
+        return try await data(path, timeout: 5)
+    }
+
+    /// Send Audio as Attachment: the recording (16 kHz mono Int16 PCM) kept on the runner as `<name>.wav` in the
+    /// `recording_dir` that `asrDirect` named.
+    func asrSaveRecording(name: String, pcm: Data) async throws {
+        let req = try rawRequest("/v1/asr/recordings/\(name)", method: "POST", body: pcm,
+                                 contentType: "application/octet-stream", timeout: 30 + Double(pcm.count) / 32_000)
+        let (data, response) = try await Self.restSession.data(for: req)
+        try Self.check(data, response)
     }
 }

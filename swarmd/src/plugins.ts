@@ -71,12 +71,6 @@ export function mergeDetail(answers: [string, Plugin][]): Plugin | null {
   return out;
 }
 
-/** The recent calls of each machine as one list, newest first, each naming its machine. */
-export function mergeCalls(answers: [string, Record<string, any>[]][], limit: number): Record<string, any>[] {
-  return answers.flatMap(([machine, calls]) => calls.map((c): Record<string, any> => ({ ...c, machine })))
-    .sort((a, b) => (b.ts ?? 0) - (a.ts ?? 0)).slice(0, limit);
-}
-
 /** The machines that stay on first, each kind in the order given (by conversations, most first). */
 export function keepersFirst<T>(machines: T[], alwaysOn: (m: T) => boolean): T[] {
   return [...machines.filter(alwaysOn), ...machines.filter((m) => !alwaysOn(m))];

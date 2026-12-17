@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import shutil
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -21,33 +22,52 @@ HOME = os.path.expanduser("~")
 STATE = os.path.join(HOME, ".local", "share", "agentix")
 
 
-def swarmd_url():
-    """HTTP base URL of swarmd, from AGENTIX_SWARMD / AGENTIX_SWARMD_HTTP or ~/.config/agentix/swarmd."""
-    raw = (os.environ.get("AGENTIX_SWARMD_HTTP") or os.environ.get("AGENTIX_SWARMD") or "").strip()
-    if not raw:
+def socket_root(state=None):
+    """Directory for ACP Unix sockets: `state` when it leaves room under the 104-byte AF_UNIX sun_path cap
+    (macOS 104, Linux 108), else a deterministic short directory under /tmp keyed by `state`."""
+    st = state or STATE
+    if len(st.encode("utf-8")) <= 60:
+        return st
+    tag = hashlib.sha256(os.path.realpath(st).encode("utf-8")).hexdigest()[:12]
+    root = os.path.join(tempfile.gettempdir(), "agx-%s" % tag)
+    os.makedirs(root, mode=0o700, exist_ok=True)
+    return root
+try:
+    import personal  # the owner's own deployment (personal.py); a public copy leaves it out
+except ImportError:
+    personal = None
+
+
+def hub_address():
+    """The hub this machine works with, as an http(s) address: AGENTIX_SWARMD_HTTP or AGENTIX_SWARMD when set, else
+    ~/.config/agentix/hub (written by `agentix up`), else the owner's own hub, else a hub on this machine."""
+    url = os.environ.get("AGENTIX_SWARMD_HTTP") or os.environ.get("AGENTIX_SWARMD") or ""
+    if not url:
         try:
-            with open(os.path.join(HOME, ".config", "agentix", "swarmd")) as f:
-                raw = f.read().strip()
+            with open(os.path.join(HOME, ".config", "agentix", "hub"), encoding="utf-8") as f:
+                url = f.read().strip()
         except OSError:
-            raw = ""
-    if raw.startswith("wss://"):
-        raw = "https://" + raw[6:]
-    elif raw.startswith("ws://"):
-        raw = "http://" + raw[5:]
-    return raw.rstrip("/")
+            pass
+    url = url or getattr(personal, "HUB", "") or "http://127.0.0.1:41100"
+    return url.replace("wss://", "https://", 1).replace("ws://", "http://", 1).rstrip("/")
 
 
-SWARMD = swarmd_url()
+SWARMD = hub_address()
+# The marketplace the owner's plugins are installed from: the agentix plugin's folder is "<marketplace>-agentix".
+MARKETPLACE = getattr(personal, "MARKETPLACE", "agentix")
 TOKEN = b"{{HOME}}"
 LIMIT = 1_000_000  # bytes of one file; swarmd keeps a file in one row
 # Folders end with a slash. Everything is relative to the home folder.
 ROOTS = (
     "AGENTS.md",
+    "PRINCIPLES.md",
+    "MEMORY-RULES.md",
     ".gemini/AGENTS.md", ".gemini/antigravity-cli/settings.json", ".gemini/bin/",
     ".gemini/config/config.json", ".gemini/config/hooks.json", ".gemini/config/mcp_config.json", ".gemini/config/skills.json",
     ".gemini/config/rules/", ".gemini/config/skills/", ".gemini/config/agents/", ".gemini/config/plugins/",
-    ".claude/CLAUDE.md", ".claude/settings.json", ".claude/keybindings.json", ".claude/hooks/", ".claude/skills/", ".claude/agents/",
+    ".claude/CLAUDE.md", ".claude/rules/", ".claude/settings.json", ".claude/keybindings.json", ".claude/hooks/", ".claude/skills/", ".claude/agents/",
     ".claude/commands/",
+    ".codex/rules/",
 )
 # In containers (AGENTIX_INSTANCE set), bootstrap.py reconciles Antigravity plugins, their hooks,
 # skills.json, config.json plugin switches and CLIs from the `environment` config. Non-container machines
@@ -63,6 +83,30 @@ CONTAINER_ENV_ROOTS = (
 SKIP = (".claude/skills/synced/", "/node_modules/", "/__pycache__/",
         "/.git/", "/.trash/", ".DS_Store")
 NUDGE = threading.Event()  # swarmd said another machine changed something
+
+
+def board_mcp_url(configs=()):
+    """The board's MCP address that the runner gives every engine session. In order: AGENTIX_MCP_URL; the `agentix`
+    server in the first of `configs` (JSON files with `mcpServers`) that names one, which is how a Cloudflare swarmd
+    with its own plugin key is reached; else this machine's swarmd at /mcp/<runner key>, which is what a Node swarmd
+    (one token for everything) answers. Empty when none applies."""
+    url = os.environ.get("AGENTIX_MCP_URL", "").strip()
+    if url:
+        return url
+    for path in configs:
+        try:
+            with open(path, encoding="utf-8") as f:
+                cfg = (json.load(f).get("mcpServers") or {}).get("agentix")
+        except (OSError, ValueError, AttributeError):
+            continue
+        if isinstance(cfg, dict) and cfg.get("url"):
+            return str(cfg["url"])
+    try:
+        with open(os.path.join(HOME, ".config", "agentix", "runner.key")) as f:
+            key = f.read().strip()
+    except OSError:
+        return ""
+    return "%s/mcp/%s" % (SWARMD.rstrip("/"), urllib.parse.quote(key, safe="")) if key else ""
 
 
 def _in_container():
@@ -93,10 +137,7 @@ def swarmd(path, body=None, method=None, timeout=60, retries=0):
         key = f.read().strip()
     with open(os.path.join(HOME, ".config", "agentix", "machine")) as f:
         machine = f.read().strip()
-    base = SWARMD or swarmd_url()
-    if not base:
-        raise FileNotFoundError("swarmd URL is not configured (set AGENTIX_SWARMD or ~/.config/agentix/swarmd)")
-    url = "%s/sync/%s%smachine=%s" % (base, path, "&" if "?" in path else "?", urllib.parse.quote(machine))
+    url = "%s/sync/%s%smachine=%s" % (SWARMD, path, "&" if "?" in path else "?", urllib.parse.quote(machine))
     data = json.dumps(body, ensure_ascii=False).encode() if body is not None else None
     for attempt in range(retries + 1):
         try:

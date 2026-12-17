@@ -11,6 +11,8 @@
 // The Hub closing the socket ends the app's stream, and the app connects again. The runners' keepalives are not
 // forwarded (each would wake the Hub); this side sends its own.
 
+import { say } from "./text";
+
 const KEEPALIVE_MS = 15_000;
 const HEAD_TIMEOUT_MS = 45_000;
 
@@ -74,7 +76,7 @@ export function feedResponse(ws: FeedSocket, keepaliveMs = KEEPALIVE_MS): Promis
         enqueue(encoder.encode(m.e));
       }
     });
-    ws.addEventListener("close", () => { clearTimeout(giveUp); fail(503, "机器离线"); });
-    ws.addEventListener("error", () => { clearTimeout(giveUp); fail(503, "机器离线"); });
+    ws.addEventListener("close", () => { clearTimeout(giveUp); fail(503, say("机器离线", "machine offline")); });
+    ws.addEventListener("error", () => { clearTimeout(giveUp); fail(503, say("机器离线", "machine offline")); });
   });
 }

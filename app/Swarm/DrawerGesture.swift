@@ -13,6 +13,10 @@ func dismissKeyboard() {
 /// Using a UIKit recognizer with `cancelsTouchesInView = true` cancels underlying List/Button presses
 /// the moment a horizontal drawer pan begins, preventing accidental row taps when swiping a drawer closed.
 struct DrawerPanGesture: UIGestureRecognizerRepresentable {
+    /// True while a direct-touch press-and-hold voice gesture is active on the composer, so sliding
+    /// toward the left/right edges to snap Stop or Send never pulls a drawer open.
+    @MainActor static var voiceHoldActive = false
+
     enum Mode: Equatable {
         /// Compact iPhone root: left edge opens Chats, right edge opens full-width right pane;
         /// open Chats swipes left to close; open right pane swipes right 1:1 to return to main chat.
@@ -27,6 +31,7 @@ struct DrawerPanGesture: UIGestureRecognizerRepresentable {
     }
 
     let mode: Mode
+    var enabled = true
     let onBegin: () -> Void
     let onChange: (_ translationX: CGFloat) -> Void
     let onEnd: (_ translationX: CGFloat, _ velocityX: CGFloat) -> Void
@@ -38,6 +43,7 @@ struct DrawerPanGesture: UIGestureRecognizerRepresentable {
 
     func makeUIGestureRecognizer(context: Context) -> UIPanGestureRecognizer {
         let pan = UIPanGestureRecognizer()
+        pan.isEnabled = enabled
         pan.maximumNumberOfTouches = 1
         pan.cancelsTouchesInView = true
         pan.delaysTouchesBegan = false
@@ -47,6 +53,7 @@ struct DrawerPanGesture: UIGestureRecognizerRepresentable {
 
     func updateUIGestureRecognizer(_ recognizer: UIPanGestureRecognizer, context: Context) {
         context.coordinator.mode = mode
+        if recognizer.isEnabled != enabled { recognizer.isEnabled = enabled }
     }
 
     func handleUIGestureRecognizerAction(_ recognizer: UIPanGestureRecognizer, context: Context) {
@@ -111,6 +118,7 @@ struct DrawerPanGesture: UIGestureRecognizerRepresentable {
         }
 
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            if DrawerPanGesture.voiceHoldActive { return false }
             if case .trailingOverlay(let isOpen, let canOpen, _) = mode, !isOpen, !canOpen {
                 return false
             }
@@ -126,6 +134,7 @@ struct DrawerPanGesture: UIGestureRecognizerRepresentable {
         }
 
         func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            if DrawerPanGesture.voiceHoldActive { return false }
             guard let pan = gestureRecognizer as? UIPanGestureRecognizer,
                   let view = pan.view else { return false }
             let v = pan.velocity(in: view)

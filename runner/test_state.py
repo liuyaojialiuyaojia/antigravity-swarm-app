@@ -230,12 +230,12 @@ class StateTest(unittest.TestCase):
 
     def test_restore_takes_only_what_is_newer_and_skips_legacy_ws_keys(self):
         state._save("s1")
-        FakeR2.objects["ws/home/alice/repo"] = (3, b"old-worktree-blob", {})
+        FakeR2.objects["ws/home/ada/repo"] = (3, b"old-worktree-blob", {})
         self.assertEqual(state.restore(), 0)  # this instance wrote conv/s1, ignores ws/
         state._versions.clear()
         self.assertEqual(state.restore(), 1)
         self.assertEqual([(sid, restore) for sid, _, restore in self.store.imported], [("s1", True)])
-        self.assertNotIn("ws/home/alice/repo", state._versions)
+        self.assertNotIn("ws/home/ada/repo", state._versions)
         self.assertEqual(state.restore(), 0)
 
     def test_flush_waits_for_queued_saves_and_syncs_artifacts(self):
@@ -443,6 +443,51 @@ class StateTest(unittest.TestCase):
             elapsed = time.monotonic() - t0
         self.assertIsNone(res)
         self.assertLess(elapsed, 1.0)
+
+    def test_in_place_restart_marker_is_one_shot_and_preserves_pending_saves(self):
+        marker = os.path.join(self.tmp.name, "in-place-restart.json")
+        with mock.patch.object(state, "IN_PLACE_MARKER", marker):
+            # Needs r2-versions.json on disk (cold/fresh disk must never skip restore).
+            state._save_versions()
+            with state._lock:
+                state._pending_sids.add("s1")
+            self.assertTrue(state.mark_in_place_restart())
+            self.assertTrue(os.path.isfile(marker))
+
+            ok, pending = state.consume_in_place_restart()
+            self.assertTrue(ok)
+            self.assertEqual(pending, ["s1"])
+            self.assertFalse(os.path.exists(marker))
+            # Second call is False (strictly one-shot).
+            self.assertEqual(state.consume_in_place_restart(), (False, []))
+
+            # Expired marker is unlinked and rejected (cold restore still runs).
+            with open(marker, "w") as f:
+                json.dump({"ts": time.time() - 300, "pid": 1, "pending_saves": ["s1"]}, f)
+            self.assertEqual(state.consume_in_place_restart(), (False, []))
+            self.assertFalse(os.path.exists(marker))
+
+            # Missing r2-versions.json rejects marker even if fresh (empty container).
+            os.remove(state.VERSIONS)
+            with open(marker, "w") as f:
+                json.dump({"ts": time.time(), "pid": 1, "pending_saves": ["s1"]}, f)
+            self.assertEqual(state.consume_in_place_restart(), (False, []))
+            self.assertFalse(os.path.exists(marker))
+
+    def test_skip_restore_in_place_sets_restored_and_queues_async_sync(self):
+        state._restored.clear()
+        saved = []
+        synced = []
+        org_saved = []
+        with mock.patch.object(state, "save", side_effect=saved.append), \
+             mock.patch.object(state, "sync_artifacts", side_effect=synced.append), \
+             mock.patch.object(state, "save_org", side_effect=org_saved.append), \
+             mock.patch.object(state, "_worker_started", True):
+            state.skip_restore_in_place(["s1"])
+        self.assertTrue(state._restored.is_set())
+        self.assertEqual(saved, ["s1"])
+        self.assertEqual(synced, [None])
+        self.assertEqual(len(org_saved), 1)
 
 
 if __name__ == "__main__":

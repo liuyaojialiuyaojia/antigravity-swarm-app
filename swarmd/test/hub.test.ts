@@ -2,6 +2,7 @@
 import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
 import { Hub } from "../src/hub";
+import { person, setPerson } from "../src/text";
 
 if (typeof (globalThis as any).WebSocketRequestResponsePair === "undefined") {
   (globalThis as any).WebSocketRequestResponsePair = class {
@@ -17,7 +18,7 @@ interface CapturedHttp {
   body: string;
 }
 
-function makeHub() {
+function makeHub(env: Record<string, unknown> = {}) {
   const db = new DatabaseSync(":memory:");
   const sql = {
     exec(query: string, ...bindings: any[]) {
@@ -50,7 +51,7 @@ function makeHub() {
     waitUntil(_p: Promise<unknown>) {},
   };
 
-  const hub = new Hub(ctx as any, {});
+  const hub = new Hub(ctx as any, env as any);
   const requests: CapturedHttp[] = [];
 
   function connectRunner(
@@ -124,9 +125,9 @@ describe("Hub /v1/sessions and /v1/meta", () => {
       { text: "empty cwd", cwd: "" },
       { text: "tilde cwd", cwd: "~" },
       { text: "legacy mac folder", cwd: "mac:~/Projects/infra" },
-      { text: "legacy abs path", cwd: "/Users/alice/Projects/infra" },
+      { text: "legacy abs path", cwd: "/Users/ada/Projects/infra" },
     ]) {
-      const res = await hub.fetch(new Request("https://agentix.example.com/v1/sessions", {
+      const res = await hub.fetch(new Request("https://hub.test/v1/sessions", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
@@ -146,17 +147,50 @@ describe("Hub /v1/sessions and /v1/meta", () => {
     // Cloud reconnects as on_demand fallback (default: false, on_demand: true).
     connectRunner("cloud", { always_on: true, default: false, on_demand: true }, () => ({ body: { session: { id: "cloud-od" } } }));
 
-    const res = await hub.fetch(new Request("https://agentix.example.com/v1/sessions", {
+    const res = await hub.fetch(new Request("https://hub.test/v1/sessions", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ text: "fallback chat", cwd: "mac:~/Projects/infra" }),
     }));
     expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ session: { id: "cloud-od" } });
+    const created: any = await res.json();
+    expect(created).toMatchObject({
+      agent: expect.stringMatching(/^[a-z0-9-]+$/),
+      session: { id: "cloud-od", pin: "toplevel", pin_order: 1000, pin_folded: false },
+    });
     const sessionReqs = requests.filter((r) => r.path === "/v1/sessions");
     expect(sessionReqs).toHaveLength(1);
     expect(sessionReqs[0].machine).toBe("cloud");
     expect(JSON.parse(sessionReqs[0].body)).toEqual({ text: "fallback chat", cwd: "~/workspace" });
+  });
+
+  it("POST /v1/sessions returns the adopted board agent id matching GET /v1/sessions?v=2 agents map", async () => {
+    const { hub, connectRunner } = makeHub();
+    connectRunner("cloud", { always_on: true, default: true }, (req) => {
+      if (req.method === "POST" && req.path === "/v1/sessions") {
+        return { body: { session: { id: "cloud-new-1", title: "New chat", model: "opus", engine: "claude" } } };
+      }
+      if (req.method === "GET" && (req.path === "/v1/sessions" || req.path.startsWith("/v1/sessions?"))) {
+        return { body: { boot: "c1", seq: 1, sessions: [{ id: "cloud-new-1", title: "New chat", updated: 1000 }], archived: [] } };
+      }
+      return { status: 404, body: { error: "not found" } };
+    });
+
+    const createRes = await hub.fetch(new Request("https://hub.test/v1/sessions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text: "hello avatar" }),
+    }));
+    expect(createRes.status).toBe(200);
+    const created: any = await createRes.json();
+    expect(typeof created.agent).toBe("string");
+    expect(created.agent.length).toBeGreaterThan(0);
+    expect(created.session).toMatchObject({ id: "cloud-new-1", pin: "toplevel" });
+
+    const listRes = await hub.fetch(new Request("https://hub.test/v1/sessions?v=2"));
+    expect(listRes.status).toBe(200);
+    const list: any = await listRes.json();
+    expect(list.agents?.["cloud-new-1"]).toBe(created.agent);
   });
 
   it("GET /v1/meta queries only the default cloud machine and returns empty folders", async () => {
@@ -168,7 +202,7 @@ describe("Hub /v1/sessions and /v1/meta", () => {
       body: { models: ["cloud-m"], folders: [{ path: "~/Projects/infra", name: "infra", mtime: 2 }] },
     }));
 
-    const res = await hub.fetch(new Request("https://agentix.example.com/v1/meta"));
+    const res = await hub.fetch(new Request("https://hub.test/v1/meta"));
     expect(res.status).toBe(200);
     const meta: any = await res.json();
     expect(meta).toEqual({ models: ["cloud-m"], machine: "cloud", folders: [] });
@@ -186,8 +220,8 @@ describe("Hub /v1/usage", () => {
         groups: [{ name: "Gemini Models", models: "Gemini 4 Neon", buckets: [{ id: "gemini-weekly", window: "weekly", remaining: 0.45, reset: 100 }] }],
         note: "quota note",
         accounts: [
-          { name: "Claude 1", plan: null, limits: [], note: "a@example.com", error: "Claude usage answered 429" },
-          { name: "Antigravity", plan: "Google AI Ultra", limits: [{ id: "gemini-weekly", title: "Gemini, Week", remaining: 0.45, reset: 100, key: true }], note: "Gemini 4 Neon" },
+          { name: "Claude 1", kind: "claude", plan: null, limits: [], note: "a@example.com", error: "Claude usage answered 429" },
+          { name: "Antigravity", kind: "antigravity", email: "g@example.com", plan: "Google AI Ultra", limits: [{ id: "gemini-weekly", title: "Gemini, Week", remaining: 0.45, reset: 100, key: true }], note: "Gemini 4 Neon" },
         ],
       },
     }));
@@ -196,9 +230,9 @@ describe("Hub /v1/usage", () => {
         groups: [{ name: "Gemini Models", models: "Gemini 4 Neon", buckets: [{ id: "gemini-weekly", window: "weekly", remaining: 0.53, reset: 100 }] }],
         note: "quota note",
         accounts: [
-          { name: "Claude 1", plan: "Max 5x", limits: [{ id: "weekly_all", title: "Week", remaining: 0.75, reset: 200, key: true }], note: "a@example.com", updated: 1000 },
-          { name: "Claude 2", plan: "Max 20x", limits: [{ id: "weekly_all", title: "Week", remaining: 0.9, reset: 200, key: true }], note: "b@example.com", updated: 1000 },
-          { name: "Antigravity", plan: "Google AI Ultra", limits: [{ id: "gemini-weekly", title: "Gemini, Week", remaining: 0.53, reset: 100, key: true }], note: "Gemini 4 Neon" },
+          { name: "Claude 1", kind: "claude", plan: "Max 5x", limits: [{ id: "weekly_all", title: "Week", remaining: 0.75, reset: 200, key: true }], note: "a@example.com", updated: 1000 },
+          { name: "Claude 2", kind: "claude", plan: "Max 20x", limits: [{ id: "weekly_all", title: "Week", remaining: 0.9, reset: 200, key: true }], note: "b@example.com", updated: 1000 },
+          { name: "Antigravity", kind: "antigravity", email: "g@example.com", plan: "Google AI Ultra", limits: [{ id: "gemini-weekly", title: "Gemini, Week", remaining: 0.53, reset: 100, key: true }], note: "Gemini 4 Neon" },
         ],
       },
     }));
@@ -207,13 +241,13 @@ describe("Hub /v1/usage", () => {
         groups: [],
         note: "",
         accounts: [
-          { name: "Claude", plan: null, limits: [], note: "", error: "Claude Code is not signed in" },
-          { name: "Antigravity", plan: null, limits: [], note: "", error: "Antigravity quota unavailable: agy is not running" },
+          { name: "Claude", kind: "claude", plan: null, limits: [], note: "", error: "Claude Code is not signed in" },
+          { name: "Antigravity", kind: "antigravity", email: "g@example.com", plan: null, limits: [], note: "", error: "Antigravity quota unavailable: agy is not running" },
         ],
       },
     }));
 
-    const res1 = await hub.fetch(new Request("https://agentix.example.com/v1/usage"));
+    const res1 = await hub.fetch(new Request("https://hub.test/v1/usage"));
     expect(res1.status).toBe(200);
     const body1: any = await res1.json();
     expect(body1.accounts.map((a: any) => [a.name, a.plan, a.limits[0]?.remaining, a.error ?? null])).toEqual([
@@ -225,7 +259,7 @@ describe("Hub /v1/usage", () => {
     expect(usageCountAfterFirst).toBe(3);
 
     // Second request immediately uses hub cache without polling any runner again.
-    const res2 = await hub.fetch(new Request("https://agentix.example.com/v1/usage"));
+    const res2 = await hub.fetch(new Request("https://hub.test/v1/usage"));
     expect(res2.status).toBe(200);
     expect(await res2.json()).toEqual(body1);
     expect(requests.filter((r) => r.path === "/v1/usage")).toHaveLength(usageCountAfterFirst);
@@ -239,8 +273,8 @@ describe("Hub /v1/usage", () => {
         groups: [],
         note: "",
         accounts: [
-          { name: "Claude 1", plan: null, limits: [], note: "a@example.com", error: "Claude usage answered 429" },
-          { name: "Antigravity", plan: "Google AI Ultra", limits: [{ id: "gemini-weekly", title: "Gemini, Week", remaining: cloudAg, reset: 100, key: true }], note: "Gemini 4 Neon" },
+          { name: "Claude 1", kind: "claude", plan: null, limits: [], note: "a@example.com", error: "Claude usage answered 429" },
+          { name: "Antigravity", kind: "antigravity", email: "g@example.com", plan: "Google AI Ultra", limits: [{ id: "gemini-weekly", title: "Gemini, Week", remaining: cloudAg, reset: 100, key: true }], note: "Gemini 4 Neon" },
         ],
       },
     }));
@@ -249,13 +283,13 @@ describe("Hub /v1/usage", () => {
         groups: [],
         note: "",
         accounts: [
-          { name: "Claude 1", plan: "Max 5x", limits: [{ id: "weekly_all", title: "Week", remaining: 0.75, reset: 200, key: true }], note: "a@example.com", updated: 1000 },
-          { name: "Claude 2", plan: "Max 20x", limits: [{ id: "weekly_all", title: "Week", remaining: 0.9, reset: 200, key: true }], note: "b@example.com", updated: 1000 },
+          { name: "Claude 1", kind: "claude", plan: "Max 5x", limits: [{ id: "weekly_all", title: "Week", remaining: 0.75, reset: 200, key: true }], note: "a@example.com", updated: 1000 },
+          { name: "Claude 2", kind: "claude", plan: "Max 20x", limits: [{ id: "weekly_all", title: "Week", remaining: 0.9, reset: 200, key: true }], note: "b@example.com", updated: 1000 },
         ],
       },
     }));
 
-    const first = await hub.fetch(new Request("https://agentix.example.com/v1/usage"));
+    const first = await hub.fetch(new Request("https://hub.test/v1/usage"));
     expect(first.status).toBe(200);
 
     // Mac disconnects, cloud reconnects (clearing short-term memory cache) and still returns 429 for Claude 1.
@@ -266,13 +300,13 @@ describe("Hub /v1/usage", () => {
         groups: [],
         note: "",
         accounts: [
-          { name: "Claude 1", plan: null, limits: [], note: "a@example.com", error: "Claude usage answered 429" },
-          { name: "Antigravity", plan: "Google AI Ultra", limits: [{ id: "gemini-weekly", title: "Gemini, Week", remaining: cloudAg, reset: 100, key: true }], note: "Gemini 4 Neon" },
+          { name: "Claude 1", kind: "claude", plan: null, limits: [], note: "a@example.com", error: "Claude usage answered 429" },
+          { name: "Antigravity", kind: "antigravity", email: "g@example.com", plan: "Google AI Ultra", limits: [{ id: "gemini-weekly", title: "Gemini, Week", remaining: cloudAg, reset: 100, key: true }], note: "Gemini 4 Neon" },
         ],
       },
     }));
 
-    const second = await hub.fetch(new Request("https://agentix.example.com/v1/usage"));
+    const second = await hub.fetch(new Request("https://hub.test/v1/usage"));
     expect(second.status).toBe(200);
     const body2: any = await second.json();
     expect(body2.accounts.map((a: any) => [a.name, a.plan, a.limits[0]?.remaining, a.error ?? null])).toEqual([
@@ -296,15 +330,15 @@ describe("Hub /v1/usage", () => {
     };
 
     // Adopt top-level chat and start an app turn (working=2)
-    await hub.fetch(new Request("https://agentix.example.com/sync/agent", {
+    await hub.fetch(new Request("https://hub.test/sync/agent", {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-Agentix-Machine": "cloud" },
       body: JSON.stringify({ session_id: "S-TOP", cwd: "~", engine: "antigravity", model: "gemini-4-neon-high" }),
     }));
     hub.webSocketMessage(ws as any, JSON.stringify({ type: "own_turn", session_id: "S-TOP" }));
 
-    // the user clicks Stop in the app
-    const res = await hub.fetch(new Request("https://agentix.example.com/v1/sessions/S-TOP/cancel", { method: "POST" }));
+    // Ada clicks Stop in the app
+    const res = await hub.fetch(new Request("https://hub.test/v1/sessions/S-TOP/cancel", { method: "POST" }));
     expect(res.status).toBe(200);
 
     // Runner immediately reconnects with empty busy/own
@@ -312,6 +346,44 @@ describe("Hub /v1/usage", () => {
     hub.webSocketMessage(ws as any, JSON.stringify({ type: "hello", home: "~", engines: {}, busy: [], own: [], always_on: true, default: true }));
     const sends = received.slice(before).filter((m) => m.type === "send");
     expect(sends).toEqual([]);
+  });
+
+  it("POST /v1/sessions/<id>/engine switches a board agent through the board and forwards other conversations", async () => {
+    const { hub, requests, connectRunner } = makeHub();
+    const received: any[] = [];
+    const engines = {
+      "claude-code": { models: ["opus", "haiku"], default: "opus", family: "claude-code" },
+      "claude-code-2": { models: ["opus", "haiku"], default: "opus", family: "claude-code" },
+    };
+    const ws = connectRunner("cloud", { always_on: true, default: true, engines }, (req) => {
+      if (req.path === "/v1/sessions/LONE/model") return { status: 200, body: { ok: true } };
+      return { status: 200, body: {} };
+    });
+    const origSend = ws.send.bind(ws);
+    ws.send = (data: string) => {
+      try { received.push(JSON.parse(data)); } catch { /* ignore */ }
+      origSend(data);
+    };
+    await hub.fetch(new Request("https://hub.test/sync/agent?machine=cloud", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ session_id: "S-AG", cwd: "~", engine: "claude-code", model: "opus" }),
+    }));
+    const before = received.length;
+    const res = await hub.fetch(new Request("https://hub.test/v1/sessions/S-AG/engine", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ engine: "claude-code-2", model: "haiku" }),
+    }));
+    const got: any = await res.json();
+    expect(got.error ?? null).toBeNull();
+    expect(got).toMatchObject({ engine: "claude-code-2", model: "haiku", moved: false });
+    expect(received.slice(before)).toContainEqual({ type: "set_engine", session_id: "S-AG", engine: "claude-code-2", model: "haiku" });
+
+    const lone = await hub.fetch(new Request("https://hub.test/v1/sessions/LONE/engine", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ engine: "claude-code-2", model: "opus" }),
+    }));
+    expect(lone.status).toBe(200);
+    const fwd = requests.find((r: any) => r.path === "/v1/sessions/LONE/model");
+    expect(fwd && JSON.parse(fwd.body)).toEqual({ model: "opus", engine: "claude-code-2" });
   });
 
   it("forwards /v1/instructions?target=... and preserves raw string values for instructions:* in settings", async () => {
@@ -354,7 +426,7 @@ describe("Hub /v1/usage", () => {
       return { status: 200, body: {} };
     });
 
-    const getRes = await hub.fetch(new Request("https://agentix.example.com/v1/instructions?target=agentix"));
+    const getRes = await hub.fetch(new Request("https://hub.test/v1/instructions?target=agentix"));
     expect(getRes.status).toBe(200);
     expect(await getRes.json()).toEqual({ target: "agentix", text: "shared", max: 24000 });
     expect(requests.some((r) => r.method === "GET" && r.path === "/v1/instructions?target=agentix")).toBe(true);
@@ -375,7 +447,7 @@ describe("Hub /v1/usage", () => {
 
 describe("Hub MCP caller", () => {
   async function mcp(hub: any, body: Record<string, unknown>, session?: string): Promise<{ session: string; json: any }> {
-    const res = await hub.fetch(new Request("https://agentix.example.com/mcp", {
+    const res = await hub.fetch(new Request("https://hub.test/mcp", {
       method: "POST",
       headers: { "Content-Type": "application/json", ...(session ? { "Mcp-Session-Id": session } : {}) },
       body: JSON.stringify({ jsonrpc: "2.0", ...body }),
@@ -447,14 +519,14 @@ describe("Hub WebSocket close resilience", () => {
       tags: ["cloud"],
     });
 
-    const okRes = await hub.fetch(new Request("https://agentix.example.com/v1/meta"));
+    const okRes = await hub.fetch(new Request("https://hub.test/v1/meta"));
     expect(okRes.status).toBe(200);
     expect(staleSent).toBe(0);
 
     // When the only socket is CLOSED, /v1/meta returns 503 offline instead of 500.
     sockets.splice(0, 1);
     sockets[0].ws.readyState = 3;
-    const offlineRes = await hub.fetch(new Request("https://agentix.example.com/v1/meta"));
+    const offlineRes = await hub.fetch(new Request("https://hub.test/v1/meta"));
     expect(offlineRes.status).toBe(503);
     expect(staleSent).toBe(0);
   });
@@ -465,7 +537,7 @@ describe("Hub WebSocket close resilience", () => {
     // Simulate a socket whose readyState still looks OPEN at selection time, then throws on send().
     ws.send = () => { throw new TypeError("Can't call WebSocket send() after close()."); };
 
-    const listRes = await hub.fetch(new Request("https://agentix.example.com/v1/sessions"));
+    const listRes = await hub.fetch(new Request("https://hub.test/v1/sessions"));
     expect(listRes.status).toBe(200);
     const listBody: any = await listRes.json();
     expect(Array.isArray(listBody.sessions)).toBe(true);
@@ -473,7 +545,7 @@ describe("Hub WebSocket close resilience", () => {
     // Re-attach a socket that throws on send() for an unmirrored POST endpoint: must fall back to 503, not 500.
     const ws2 = connectRunner("cloud", { always_on: true, default: true }, () => ({ body: {} }));
     ws2.send = () => { throw new TypeError("Can't call WebSocket send() after close()."); };
-    const presRes = await hub.fetch(new Request("https://agentix.example.com/v1/presence", {
+    const presRes = await hub.fetch(new Request("https://hub.test/v1/presence", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ active: true }),
@@ -494,7 +566,7 @@ describe("Hub WebSocket close resilience", () => {
       origSend(raw);
     };
 
-    const res = await hub.fetch(new Request("https://agentix.example.com/sync/shared?machine=cloud", {
+    const res = await hub.fetch(new Request("https://hub.test/sync/shared?machine=cloud", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ put: { "a.txt": { hash: "h1", body: "aGk=", exec: false } }, gone: [] }),
@@ -506,7 +578,7 @@ describe("Hub WebSocket close resilience", () => {
 
   it("GET /exec/<machine> requires Upgrade: websocket (400) and handoff survives a dead on-demand socket", async () => {
     const { hub, connectRunner } = makeHub();
-    const badRes = await hub.fetch(new Request("https://agentix.example.com/exec/cloud"));
+    const badRes = await hub.fetch(new Request("https://hub.test/exec/cloud"));
     expect(badRes.status).toBe(400);
 
     // On-demand runner whose serializeAttachment throws because the socket died mid-handoff.
@@ -526,7 +598,7 @@ describe("Hub WebSocket close resilience", () => {
       get status() { return this.init?.status ?? 200; }
     };
     try {
-      const res = await hub.fetch(new Request("https://agentix.example.com/exec/cloud", {
+      const res = await hub.fetch(new Request("https://hub.test/exec/cloud", {
         headers: { Upgrade: "websocket" },
       }));
       expect(res.status).toBe(101);
@@ -555,15 +627,15 @@ describe("Hub WebSocket close resilience", () => {
     }));
 
     // Seed environment config with both named and URL-only repos.
-    const putRes = await hub.fetch(new Request("https://agentix.example.com/v1/configs/environment", {
+    const putRes = await hub.fetch(new Request("https://hub.test/v1/configs/environment", {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         body: {
           machine: "cloud",
           repos: [
-            { name: "infra", url: "https://github.com/example/infra", branch: "main" },
-            { url: "https://github.com/example/app-repo.git", branch: "main" },
+            { name: "infra", url: "https://github.com/ada/infra", branch: "main" },
+            { url: "https://github.com/ada/bigrepo.git", branch: "main" },
           ],
         },
       }),
@@ -571,12 +643,12 @@ describe("Hub WebSocket close resilience", () => {
     expect(putRes.status).toBe(200);
 
     // Adopt a top-level agent and call spawn via admin /board/tool (same Board instance).
-    const adopted = await (await hub.fetch(new Request("https://agentix.example.com/sync/agent?machine=cloud", {
+    const adopted = await (await hub.fetch(new Request("https://hub.test/sync/agent?machine=cloud", {
       method: "POST",
       body: JSON.stringify({ session_id: "S-TOP", cwd: "~/workspace", engine: "claude-code", model: "opus" }),
     }))).json() as { name: string };
 
-    const agentsRes = await (await hub.fetch(new Request(`https://agentix.example.com/api/agents/${adopted.name}/call`, {
+    const agentsRes = await (await hub.fetch(new Request(`https://hub.test/api/agents/${adopted.name}/call`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ tool: "agents", args: {} }),
@@ -584,18 +656,308 @@ describe("Hub WebSocket close resilience", () => {
     expect(agentsRes.isError).toBe(false);
     expect(agentsRes.text).toContain("## Repos (repo)");
     expect(agentsRes.text).toContain("- infra");
-    expect(agentsRes.text).toContain("- app-repo");
+    expect(agentsRes.text).toContain("- bigrepo");
 
-    const spawnRes = await (await hub.fetch(new Request(`https://agentix.example.com/api/agents/${adopted.name}/call`, {
+    const spawnRes = await (await hub.fetch(new Request(`https://hub.test/api/agents/${adopted.name}/call`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         tool: "spawn",
-        args: { id: "worker-1", name: "Worker 1", channel: "ch-1", brief_title: "Do", brief: "Work", repo: "app-repo" },
+        args: { id: "worker-1", name: "Worker 1", channel: "ch-1", brief_title: "Do", brief: "Work", repo: "bigrepo" },
       }),
     }))).json() as { text: string; isError: boolean };
     expect(spawnRes.isError).toBe(false);
-    expect(spawnRes.text).toContain("cloud:~/worktrees/worker-1/app-repo");
-    expect(sent.some((m) => m.type === "send" && m.agent === "worker-1" && m.cwd === "~/worktrees/worker-1/app-repo" && m.repo === "app-repo")).toBe(true);
+    expect(spawnRes.text).toContain("cloud:~/worktrees/worker-1/bigrepo");
+    expect(sent.some((m) => m.type === "send" && m.agent === "worker-1" && m.cwd === "~/worktrees/worker-1/bigrepo" && m.repo === "bigrepo")).toBe(true);
+  });
+});
+
+describe("Hub offline mirror fallback and organize (app-bugs#304)", () => {
+  async function seedMirrored(hub: Hub, machine: string, id: string, opts: { title?: string; unread?: boolean; worker?: boolean; archived?: boolean } = {}) {
+    const res = await hub.fetch(new Request(`https://hub.test/sync/session?machine=${encodeURIComponent(machine)}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        machine,
+        id,
+        summary: {
+          id,
+          title: opts.title ?? "Offline Chat",
+          updated: 1000,
+          sort_at: 1000,
+          unread_at: opts.unread ? 1050 : 0,
+          read_at: opts.unread ? 900 : 1000,
+          pinned: false,
+          pinned_at: 0,
+          section: null,
+        },
+        detail: {
+          id,
+          title: opts.title ?? "Offline Chat",
+          updated: 1000,
+          sort_at: 1000,
+          unread_at: opts.unread ? 1050 : 0,
+          read_at: opts.unread ? 900 : 1000,
+          pinned: false,
+          pinned_at: 0,
+          section: null,
+        },
+        archived: opts.archived ?? false,
+        worker: opts.worker ?? false,
+        stamp: "s1",
+        first: true,
+        items: [
+          { id: "m1", ord: 1, kind: "user", text: "first" },
+          { id: "m2", ord: 2, kind: "agent", text: "second" },
+          { id: "m3", ord: 3, kind: "user", text: "third" },
+          { id: "m4", ord: 4, kind: "agent", text: "fourth" },
+        ],
+      }),
+    }));
+    expect(res.status).toBe(200);
+  }
+
+  it("falls back to Mirror on GET /v1/sessions/<id> (and pagination/item) when another machine is online and returns 404", async () => {
+    const { hub, connectRunner } = makeHub();
+    connectRunner("cloud", { always_on: true, default: true }, (req) => {
+      if (req.path === "/v1/sessions") return { status: 200, body: { boot: "c1", seq: 1, sessions: [], archived: [] } };
+      return { status: 404, body: { error: "not found" } };
+    });
+    await seedMirrored(hub, "work-mac", "S-OFFLINE", { title: "资源监控" });
+
+    // Full / paginated GET falls back to Mirror instead of returning cloud's 404.
+    const page1Res = await hub.fetch(new Request("https://hub.test/v1/sessions/S-OFFLINE?limit=2"));
+    expect(page1Res.status).toBe(200);
+    expect(page1Res.headers.get("X-Agentix-Machine")).toBeNull();
+    const page1: any = await page1Res.json();
+    expect(page1.has_older).toBe(true);
+    expect(page1.oldest_id).toBe("m3");
+    expect(page1.session).toMatchObject({ id: "S-OFFLINE", title: "资源监控", offline: true, can_send: false });
+    expect(page1.session.items.map((i: any) => i.id)).toEqual(["m3", "m4"]);
+
+    const page2Res = await hub.fetch(new Request("https://hub.test/v1/sessions/S-OFFLINE?limit=2&before=m3"));
+    expect(page2Res.status).toBe(200);
+    const page2: any = await page2Res.json();
+    expect(page2.has_older).toBe(false);
+    expect(page2.session.items.map((i: any) => i.id)).toEqual(["m1", "m2"]);
+
+    // Item expansion falls back to Mirror too.
+    const itemRes = await hub.fetch(new Request("https://hub.test/v1/sessions/S-OFFLINE/items/m2"));
+    expect(itemRes.status).toBe(200);
+    expect(await itemRes.json()).toEqual({ item: { id: "m2", ord: 2, kind: "agent", text: "second" } });
+
+    // Unsupported mutation on an offline mirrored session returns 503 (machine offline), not 404.
+    const sendRes = await hub.fetch(new Request("https://hub.test/v1/sessions/S-OFFLINE/messages", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text: "hello" }),
+    }));
+    expect(sendRes.status).toBe(503);
+
+    // Truly nonexistent session still returns 404.
+    const missingRes = await hub.fetch(new Request("https://hub.test/v1/sessions/S-UNKNOWN?limit=10"));
+    expect(missingRes.status).toBe(404);
+  });
+
+  it("supports POST /v1/sessions/<id>/organize (pin/rename) and /read on offline Mirror sessions while another runner is online, emitting pins/list events", async () => {
+    const { hub, connectRunner, sockets } = makeHub();
+    connectRunner("cloud", { always_on: true, default: true }, (req) => {
+      if (req.path === "/v1/sessions" || req.path.startsWith("/v1/sessions?")) return { status: 200, body: { boot: "c1", seq: 1, sessions: [], archived: [] } };
+      return { status: 404, body: { error: "not found" } };
+    });
+    await seedMirrored(hub, "codelab-neo", "S-PONG", { title: "Reply with just the word pong", unread: true });
+
+    // Attach a fake app feed socket to verify sidebar refresh events.
+    const feedEvents: any[] = [];
+    sockets.push({
+      ws: {
+        readyState: 1,
+        send(raw: string) { feedEvents.push(JSON.parse(raw)); },
+        close() {},
+      },
+      tags: ["feed"],
+    });
+
+    // Pin + rename offline mirror session brings it into the pin sidebar and broadcasts pins/list.
+    const renameRes = await hub.fetch(new Request("https://hub.test/v1/sessions/S-PONG/organize", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ title: "Old Pong", pin: "toplevel" }),
+    }));
+    expect(renameRes.status).toBe(200);
+    expect(await renameRes.json()).toEqual({ ok: true });
+    expect(feedEvents.some((e) => typeof e.e === "string" && e.e.includes('"type":"pins"'))).toBe(true);
+
+    let list: any = await (await hub.fetch(new Request("https://hub.test/v1/sessions?v=2"))).json();
+    expect(list.sessions.map((s: any) => s.id)).toEqual(["S-PONG"]);
+    expect(list.sessions[0]).toMatchObject({ id: "S-PONG", title: "Old Pong", pin: "toplevel", pin_order: 1000 });
+    expect(list.sessions[0].unread_at).toBeGreaterThan(list.sessions[0].read_at);
+
+    // Marking read clears unread dot and broadcasts list.
+    feedEvents.length = 0;
+    const readRes = await hub.fetch(new Request("https://hub.test/v1/sessions/S-PONG/read", { method: "POST" }));
+    expect(readRes.status).toBe(200);
+    expect(feedEvents.some((e) => typeof e.e === "string" && e.e.includes('"type":"list"'))).toBe(true);
+    list = await (await hub.fetch(new Request("https://hub.test/v1/sessions?v=2"))).json();
+    expect(list.sessions[0].read_at).toBeGreaterThanOrEqual(list.sessions[0].unread_at);
+
+    // Unpin removes it from the sidebar.
+    feedEvents.length = 0;
+    const unpinRes = await hub.fetch(new Request("https://hub.test/v1/sessions/S-PONG/organize", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ pin: "none" }),
+    }));
+    expect(unpinRes.status).toBe(200);
+    expect(await unpinRes.json()).toEqual({ ok: true });
+    expect(feedEvents.some((e) => typeof e.e === "string" && e.e.includes('"type":"pins"'))).toBe(true);
+
+    list = await (await hub.fetch(new Request("https://hub.test/v1/sessions?v=2"))).json();
+    expect(list.sessions).toEqual([]);
+  });
+
+  it("excludes unpinned retired sessions from pin sidebar while still allowing direct Mirror reads", async () => {
+    const { hub, connectRunner } = makeHub();
+    const ws = connectRunner("cloud", { always_on: true, default: true }, (req) => {
+      if (req.path === "/v1/sessions" || req.path.startsWith("/v1/sessions?")) return { status: 200, body: { boot: "c1", seq: 1, sessions: [{ id: "S-LEAD", title: "大项目", updated: 2000 }], archived: [] } };
+      return { status: 404, body: { error: "not found" } };
+    });
+    hub.webSocketMessage(ws as any, JSON.stringify({
+      type: "hello", home: "~", default: true,
+      engines: { antigravity: { models: ["gemini-4-neon-high"], default: "gemini-4-neon-high" } },
+      busy: [],
+    }));
+
+    const board = (hub as any).board;
+    board.adopt("cloud", { session_id: "S-LEAD", cwd: "~/workspace", engine: "antigravity", model: "gemini-4-neon-high", pin: "toplevel" });
+    const sql = (hub as any).ctx.storage.sql;
+    sql.exec(
+      "INSERT INTO retired (session, machine, at, agent) VALUES ('S-OLD-RW', 'work-mac', ?, 'resource-watch')",
+      Date.now(),
+    );
+    await seedMirrored(hub, "work-mac", "S-OLD-RW", { title: "资源监控", worker: false, archived: false });
+
+    // Pin sidebar only lists pinned sessions.
+    const list: any = await (await hub.fetch(new Request("https://hub.test/v1/sessions?v=2"))).json();
+    expect(list.sessions.map((s: any) => s.id)).toEqual(["S-LEAD"]);
+
+    // Opening the retired session directly still serves Mirror instead of 404.
+    const detailRes = await hub.fetch(new Request("https://hub.test/v1/sessions/S-OLD-RW?limit=10"));
+    expect(detailRes.status).toBe(200);
+    const detail: any = await detailRes.json();
+    expect(detail.session).toMatchObject({ id: "S-OLD-RW", title: "资源监控", offline: true, can_send: false });
+  });
+
+  it("supports POST /v1/sessions/<id>/organize even when every runner is offline", async () => {
+    const { hub } = makeHub();
+    await seedMirrored(hub, "work-mac", "S-SOLO", { title: "Solo Offline" });
+
+    const pinRes = await hub.fetch(new Request("https://hub.test/v1/sessions/S-SOLO/organize", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ pin: "toplevel" }),
+    }));
+    expect(pinRes.status).toBe(200);
+    expect(await pinRes.json()).toEqual({ ok: true });
+
+    let list: any = await (await hub.fetch(new Request("https://hub.test/v1/sessions?v=2"))).json();
+    expect(list.sessions.map((s: any) => s.id)).toEqual(["S-SOLO"]);
+
+    const unpinRes = await hub.fetch(new Request("https://hub.test/v1/sessions/S-SOLO/organize", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ pin: "none" }),
+    }));
+    expect(unpinRes.status).toBe(200);
+    list = await (await hub.fetch(new Request("https://hub.test/v1/sessions?v=2"))).json();
+    expect(list.sessions).toEqual([]);
+  });
+
+  it("never routes requests into a pre-hello runner socket and routes immediately once hello completes", async () => {
+    const { hub, sockets } = makeHub();
+    const savedPair = (globalThis as any).WebSocketPair;
+    const savedResp = globalThis.Response;
+    let serverWs: any = null;
+    const sent: any[] = [];
+    (globalThis as any).WebSocketPair = class {
+      0: any;
+      1: any;
+      constructor() {
+        let attachment: unknown = null;
+        const pending = new Map<number, { path: string }>();
+        this[0] = {};
+        this[1] = {
+          readyState: 1,
+          serializeAttachment(v: unknown) { attachment = v; },
+          deserializeAttachment() { return attachment; },
+          send(raw: string) {
+            const msg = JSON.parse(raw);
+            sent.push(msg);
+            if (msg.type === "http") {
+              pending.set(msg.id, { path: msg.path });
+              if (msg.path === "/v1/meta") {
+                const wsSelf = this;
+                queueMicrotask(() => {
+                  hub.webSocketMessage(wsSelf as any, JSON.stringify({
+                    type: "http_head", id: msg.id, status: 200, headers: { "Content-Type": "application/json" },
+                  }));
+                  hub.webSocketMessage(wsSelf as any, JSON.stringify({
+                    type: "http_body", id: msg.id, data: Buffer.from(JSON.stringify({ models: ["m1"], folders: [] })).toString("base64"),
+                  }));
+                  hub.webSocketMessage(wsSelf as any, JSON.stringify({ type: "http_end", id: msg.id }));
+                });
+              }
+            }
+          },
+          close() { this.readyState = 3; },
+        };
+        serverWs = this[1];
+      }
+    };
+    (globalThis as any).Response = class extends savedResp {
+      constructor(body: BodyInit | null, init?: ResponseInit & { webSocket?: unknown }) {
+        super(body, init?.status === 101 ? { ...init, status: 200 } : init);
+      }
+    };
+    try {
+      const up = await hub.fetch(new Request("https://hub.test/exec/cloud", { headers: { Upgrade: "websocket" } }));
+      expect(up.status).toBe(200);
+      expect(sockets.length).toBe(1);
+      expect(serverWs.deserializeAttachment()).toMatchObject({ ready: false });
+
+      // Before `hello`, Hub must NOT tunnel /v1/meta into the half-open socket (no hang; returns 503 immediately).
+      const beforeMeta = await hub.fetch(new Request("https://hub.test/v1/meta"));
+      expect(beforeMeta.status).toBe(503);
+      expect(sent.filter((m) => m.type === "http")).toEqual([]);
+
+      // Once `hello` arrives, Hub calls `follow(ws)` and marks the socket ready for routing.
+      hub.webSocketMessage(serverWs, JSON.stringify({
+        type: "hello", home: "~", engines: {}, busy: [], own: [], always_on: true, default: true,
+      }));
+      expect(serverWs.deserializeAttachment()).toMatchObject({ ready: true });
+      expect(sent.some((m) => m.type === "http" && String(m.path).startsWith("/v1/events"))).toBe(true);
+
+      const afterMeta = await hub.fetch(new Request("https://hub.test/v1/meta"));
+      expect(afterMeta.status).toBe(200);
+      expect(await afterMeta.json()).toMatchObject({ models: ["m1"] });
+    } finally {
+      (globalThis as any).WebSocketPair = savedPair;
+      (globalThis as any).Response = savedResp;
+    }
+  });
+});
+
+describe("the person the board works for", () => {
+  it("comes from PERSON, and the channels page shows their posts with ?person=1 or ?<id>=1", async () => {
+    try {
+      const { hub } = makeHub({ PERSON: "grace/Grace/he" });
+      expect(person).toMatchObject({ id: "grace", name: "Grace", him: "him", his: "his" });
+      const shown: boolean[] = [];
+      (hub as any).board.channels = (_hours: number, withPerson: boolean) => (shown.push(withPerson), {});
+      for (const query of ["", "?person=1", "?grace=1", "?ada=1"]) await hub.fetch(new Request(`https://hub.test/api/channels${query}`));
+      expect(shown).toEqual([false, true, true, false]);
+    } finally {
+      setPerson("ada", "Ada", "she", "zh");
+    }
   });
 });

@@ -1,9 +1,13 @@
-import glob
+import subprocess
+import sys
+import tempfile
 import json
 import os
 import unittest
 
 import tools as T
+
+
 
 def mcp(server, tool, args=None):
     return T.row("call_mcp_tool", "", tool, {"ServerName": server, "ToolName": tool, "Arguments": args or {}})
@@ -15,9 +19,9 @@ def done(r):
 
 class Builtins(unittest.TestCase):
     def test_command_summary_is_the_row(self):
-        r = T.row("run_command", "Ran", "run fixed 417477 scan on build-box", {})
+        r = T.row("run_command", "Ran", "run fixed 417477 scan on codelab-neo", {})
         self.assertEqual(r["act"], ["Run", "Run"])
-        self.assertEqual(r["detail"], "fixed 417477 scan on build-box")
+        self.assertEqual(r["detail"], "fixed 417477 scan on codelab-neo")
         self.assertEqual(done(T.row("run_command", "Ran", "check skills and CLI tools", {})), ("Check", "skills and CLI tools"))
         # The summary stays as written: no tense to get wrong.
         self.assertEqual(done(T.row("run_command", "Ran", "reset to main and restore files", {})), ("Reset", "to main and restore files"))
@@ -62,23 +66,34 @@ class Builtins(unittest.TestCase):
     def test_rows_say_what_happened(self):
         # What the review gallery (2026-11-30) found wrong: reversed meanings, empty details, raw ids.
         kill = T.row("manage_subagents", "Killed", "subagent", {"Action": "kill", "ConversationIds": ["f9"]},
-                     out="Successfully killed 1 subagent(s) and their descendants.\nKilled roles: Swarm Worker (research-worker)")
-        self.assertEqual(done(kill), ("Stop subagent", "research-worker"))
+                     out="Successfully killed 1 subagent(s) and their descendants.\nKilled roles: Swarm Worker (worldbench-research)")
+        self.assertEqual(done(kill), ("Stop subagent", "worldbench-research"))
         self.assertEqual(done(T.row("manage_subagents", "Found", "6 subagents", {"Action": "list"}, out="You have 6 active subagent(s):")),
                          ("List subagents", "6 active"))
-        self.assertEqual(done(T.row("swarm", "Killed", "worker worker-a", {})), ("Stop", "@worker-a"))
-        self.assertEqual(done(T.row("read_board", "", "", {"since": 1420}, out="# project\n\nNo posts after #1420; the newest is #1420.")),
+        self.assertEqual(done(T.row("swarm", "Killed", "worker hard-env", {})), ("Stop", "@hard-env"))
+        self.assertEqual(done(T.row("read_board", "", "", {"since": 1420}, out="# bigrepo\n\nNo posts after #1420; the newest is #1420.")),
                          ("Read the board", "no new posts"))
-        self.assertEqual(done(T.row("send_message", "", "Swarm Worker (worker-a)", {"Message": "go"})),
-                         ("Message @worker-a", "go"))
+        self.assertEqual(done(T.row("send_message", "", "Swarm Worker (hard-env-15-accept)", {"Message": "go"})),
+                         ("Message @hard-env-15-accept", "go"))
+        self.assertEqual(done(T.row("send_message", "", "Swarm Worker (Parent Agent)", {"Message": "hi"})),
+                         ("Message the parent agent", "hi"))
         self.assertEqual(done(T.row("read_conversation", "", "", {"agent": "sv"})), ("Read conversation", "@sv"))
+        self.assertEqual(done(T.row("read_conversation", "", "", {"agent": "@codex-v2-audit"})),
+                         ("Read conversation", "@codex-v2-audit"))
+        # Display names with spaces or CJK are not board ids: keep plain text without blindly prefixing @ (app-bugs#381).
+        self.assertEqual(done(T.row("read_conversation", "", "", {"agent": "Codex 异源审计"})),
+                         ("Read conversation", "Codex 异源审计"))
+        self.assertEqual(done(T.row("read_conversation", "", "", {"agent": "中文显示名"})),
+                         ("Read conversation", "中文显示名"))
+        self.assertEqual(done(T.row("swarm", "Spawned", "", {"action": "add", "name": "Codex 异源审计"})),
+                         ("Start", "Codex 异源审计"))
         self.assertEqual(T.row("schedule", "", "", {"CronExpression": "0 * * * *"})["act"][0], "Schedule a repeat")
-        self.assertEqual(done(T.row("read_file", "", "", {"Path": "/u/.gemini/antigravity-cli/mcp/example-docs_docs/docs_read.json"})),
+        self.assertEqual(done(T.row("read_file", "", "", {"Path": "/u/.gemini/antigravity-cli/mcp/acme-docs_docs/docs_read.json"})),
                          ("Read tool docs", "docs/docs_read"))
-        self.assertEqual(done(T.row("ToolSearch", "", "", {"query": "select:mcp__claude_ai_hosts__hosts_list,mcp__claude_ai_hosts__host_exec"})),
-                         ("Load tools", "hosts: hosts_list, host_exec"))
+        self.assertEqual(done(T.row("ToolSearch", "", "", {"query": "select:mcp__claude_ai_search__web_search,mcp__claude_ai_search__web_fetch"})),
+                         ("Load tools", "search: web_search, web_fetch"))
         self.assertEqual(done(T.row("TaskStop", "", "", {})), ("Stop background task", ""))
-        self.assertEqual(done(T.row("mcp_agentix_dc5f743c_plan", "", "", {"goal": "ship it"})), ("Update plan", '"ship it"'))
+        self.assertEqual(done(T.row("swarm", "", "", {"action": "progress", "title": "ship it"})), ("Update progress", "ship it"))
 
     def test_long_text_is_cut_at_a_word(self):
         r = T.row("run_command", "Ran", "check " + "very long words " * 20, {})
@@ -87,37 +102,48 @@ class Builtins(unittest.TestCase):
 
 
 class Mcp(unittest.TestCase):
-    def test_rows(self):
-        T.MCP["notes_read"] = lambda a: (T.A("read", "note"), T.q(a.get("title")))
-        try:
-            self.assertEqual(mcp("notes_notes", "notes_read", {"title": "Groceries"}),
-                             {"icon": "extension", "act": ["Read note", "Read note"], "detail": '"Groceries"'})
-        finally:
-            del T.MCP["notes_read"]
-        r = T.row("mcp__github__search_issues", "", "", {"query": "crash on launch"})
-        self.assertEqual(r["icon"], "extension")
-        self.assertEqual(done(r), ("Search issues", '"crash on launch", on github'))
-
     def test_unknown(self):
         r = mcp("figma_figma", "figma_get_file", {"name": "Board"})
         self.assertEqual(r["icon"], "extension")
         self.assertEqual(done(r), ("Fetch file", "Board, on figma"))
-        self.assertEqual(mcp("todo_todo", "todo_frobnicate")["act"][1], "Call todo_frobnicate")
+        self.assertEqual(mcp("acme-things_things", "things_frobnicate")["act"][1], "Call things_frobnicate")
+
+
+class CoreWithoutPersonalTest(unittest.TestCase):
+    """The runner without personal.py (a public copy): plugin tools read by their name, no checks, no gateway plugins."""
+
+    def test_runs_without_the_personal_module(self):
+        code = (
+            "import sys, json; sys.modules['personal'] = None\n"
+            "import tools, pluginstats, runner\n"
+            "r = tools.row('mcp__plugin_acme-chat_chat__chat_search', args={'query': 'x'})\n"
+            "print(json.dumps([len(tools.MCP), len(pluginstats.CANARIES), list(runner.GATEWAY_PLUGINS), r['icon']]))\n"
+        )
+        with tempfile.TemporaryDirectory() as home:
+            out = subprocess.run([sys.executable, "-c", code], cwd=os.path.dirname(os.path.abspath(__file__)),
+                                 env=dict(os.environ, HOME=home), capture_output=True, text=True, timeout=60)
+        self.assertEqual(out.returncode, 0, out.stderr[-2000:])
+        mcp, canaries, gateway, icon = json.loads(out.stdout.strip().splitlines()[-1])
+        self.assertEqual((mcp, canaries, gateway), (0, 0, []))
+        self.assertEqual(icon, "extension")
+
+if __name__ == "__main__":
+    unittest.main()
 
 
 class WaitingStateTest(unittest.TestCase):
-    """A turn parked in swarm_wait is not working, for the app; the turn itself stays open."""
+    """A turn parked on a schedule is not working, for the app; the turn itself stays open."""
 
     def test_wait_is_not_busy(self):
         import runner
         s = runner.Session("wait-test", "cli")
         s.turn = True
-        s.last_step = (132, 1, "swarm_wait")
+        s.last_step = (132, 1, "schedule")
         self.assertTrue(s.working)
         self.assertTrue(s.waiting)
         self.assertFalse(s.busy)
         s.read_db = lambda: False
-        s.chunk("agent", "more")  # the wait returned and the model is writing again
+        s.chunk("agent", "more")  # the schedule fired and the model is writing again
         self.assertTrue(s.busy)
         s.tail_open = False
         s.last_step = (132, 1, "run_command")

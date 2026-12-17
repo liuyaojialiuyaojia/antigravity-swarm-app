@@ -3,7 +3,7 @@ import SwiftUI
 /// A conversation's header: one quiet plain label in the toolbar's row (the bar's principal item
 /// on iPhone and iPad, laid over the titlebar on the Mac, and reused for worker titles in the
 /// right pane). No glass capsule, chevron or menu — `AgentMenu` lives on the agent's avatar
-/// (right-click / long-press on `.live-avatar`, sidebar rows, Overview cards). It hugs the name
+/// (short tap on `.live-avatar`, sidebar rows, Overview cards). It hugs the name
 /// and shrinks (the name truncating) to the width its parent offers; connection trouble shows as
 /// a pill above the composer, never in here.
 struct ChatHeader: View {
@@ -28,8 +28,8 @@ struct ChatHeader: View {
         let _ = Perf.count("body.ChatHeader")
         let size = fontSize ?? Self.nameSize
         Text(title)
-            .font(.system(size: size, weight: .medium))
-            .foregroundStyle(Color.ink2)
+            .font(.system(size: size, weight: .semibold))
+            .foregroundStyle(.primary)
             .lineLimit(1)
             .truncationMode(.tail)
             .padding(.horizontal, 8)

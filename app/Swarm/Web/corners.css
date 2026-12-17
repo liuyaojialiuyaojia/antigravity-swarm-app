@@ -38,7 +38,6 @@
 .live-area.paned { -webkit-mask-box-image: none; }
 .checklist { -webkit-mask-box-image: var(--sq-22); border-image: var(--sqb-line-22); }
 .checklist.joined { -webkit-mask-box-image: var(--sq-22-t); border-image: var(--sqb-line-22-t); }
-.live-area.paned .live-card { -webkit-mask-box-image: var(--sq-22); border-image: var(--sqb-line-22); }
 
 /* Composer: queued messages, attachments, menus' rows, the drop target */
 .pending-quote { -webkit-mask-box-image: var(--sq-9); }

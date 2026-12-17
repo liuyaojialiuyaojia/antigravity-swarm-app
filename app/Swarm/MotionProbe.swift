@@ -12,12 +12,14 @@ final class MotionProbe: NSObject {
     static let shared = MotionProbe()
     static var enabled: Bool { UserDefaults.standard.bool(forKey: "motionProbe") }
 
+    weak var keyboardDock: UIView?
     private var link: CADisplayLink?
     private let views = NSHashTable<UIView>.weakObjects()
     private(set) var hits = 0
     private var frames = 0
     private var lastScroll = ""
     private var lastGeom = ""
+    private var lastFoot = ""
 
     func watch(_ view: UIView) {
         guard Self.enabled else { return }
@@ -86,9 +88,46 @@ final class MotionProbe: NSObject {
     }
 #endif
 
+    private var second = (start: 0.0, frames: 0)
+
     @objc private func tick() {
         frames += 1
+        let now = CACurrentMediaTime()
+        if now - second.start >= 1 {
+            if second.start > 0 { Self.log("fps \(frames - second.frames)") }
+            second = (now, frames)
+        }
         shoot()
+        // The native composer and the keyboard as shown in this frame, as heights over the window's
+        // foot: the composer must ride the keyboard, never fall behind it or run ahead
+        // (`KeyboardMotionUITests`). The keyboard is this process's placeholder for it.
+        if let dock = keyboardDock, let window = dock.window, let shown = dock.layer.presentation() {
+            let height = window.bounds.height
+            let foot = height - shown.convert(shown.bounds, to: nil).maxY
+            var kb: CGFloat? = 0
+            search: for w in window.windowScene?.windows ?? [] where w !== window {
+                var stack: [UIView] = [w]
+                while let v = stack.popLast() {
+                    if String(describing: type(of: v)).contains("KeyboardPlaceholder") {
+                        // A placeholder not drawn yet has no presentation: neither is the frame it is in.
+                        guard let p = v.layer.presentation() else { kb = nil; break search }
+                        let r = window.convert(w.convert(p.convert(p.bounds, to: nil), to: nil), from: nil)
+                        if r.height > 1 { kb = max(0, height - r.minY) }
+                        break search
+                    }
+                    if stack.count < 400 { stack.append(contentsOf: v.subviews) }
+                }
+            }
+            let host = dock.superview.map { window.convert($0.bounds, from: $0) } ?? .zero
+            let panel = window.convert((dock as? ComposerView)?.panelFrame ?? .zero, from: dock)
+            if let kb, case let line = String(format: "keyboard composer foot %.1f kb=%.1f model=%.1f h=%.1f host=%.1f-%.1f panel=%.1f-%.1f", foot, kb,
+                              height - window.convert(dock.bounds, from: dock).maxY, dock.frame.height, host.minY, host.maxY,
+                              panel.minY, panel.maxY),
+               line != lastFoot {
+                lastFoot = line
+                Self.log(line)
+            }
+        }
         for view in views.allObjects where view.window != nil {
             var v: UIView? = view
             var depth = 0
@@ -170,8 +209,14 @@ final class MotionProbe: NSObject {
         }
     }
 
-    /// The page side: every frame, compares the composer dock (fixed) with the page's own width
-    /// and reports a frame where they disagree or the dock moved.
+    /// The page's script errors, into the same log.
+    static let errorScript = """
+    window.addEventListener("error", (e) => window.webkit.messageHandlers.swarm.postMessage({action: "motionProbe",
+      line: `js_error ${e.message} at ${(e.filename || "").split("/").pop()}:${e.lineno}:${e.colno}`}));
+    """
+
+    /// The page side: every frame, reports the scroll position and where the dock (what hangs above
+    /// the native composer) sits, when either changed.
     static let pageScript = """
     (function(){
       const post = (line) => window.webkit.messageHandlers.swarm.postMessage({action: "motionProbe", line});
@@ -186,11 +231,10 @@ final class MotionProbe: NSObject {
       function tick(){ n++; setTimeout(measure, 0); requestAnimationFrame(tick); }
       function measure(){
         const dock = document.getElementById("composer-dock");
-        const box = dock && dock.querySelector(".composer-box");
-        if (box) {
-          const r = box.getBoundingClientRect();
+        if (dock) {
+          const r = dock.getBoundingClientRect();
           const cw = document.documentElement.clientWidth, ch = document.documentElement.clientHeight;
-          const s = `y=${Math.round(window.scrollY)}/${Math.max(0, document.documentElement.scrollHeight - innerHeight)} box=${Math.round(r.left)},${Math.round(r.top)},${Math.round(r.width)}x${Math.round(r.height)} page=${cw}x${ch} inner=${innerWidth}x${innerHeight} vw=${Math.round(vw.getBoundingClientRect().width)}x${Math.round(vw.getBoundingClientRect().height)} vp=${root.style.getPropertyValue("--vp-h")} kb=${root.style.getPropertyValue("--kb-offset")} vvtop=${root.style.getPropertyValue("--vv-top") || "0"}${root.classList.contains("keyboard-open") ? "/open" : ""} vv=${visualViewport ? Math.round(visualViewport.height) + "+" + Math.round(visualViewport.offsetTop) : "-"} pad=${getComputedStyle(dock).paddingBottom} dock=${Math.round(dock.getBoundingClientRect().top)} dockh=${Math.round(dock.getBoundingClientRect().height)} dockvar=${root.style.getPropertyValue("--dock-height")}`;
+          const s = `y=${Math.round(window.scrollY)}/${Math.max(0, document.documentElement.scrollHeight - innerHeight)} box=${Math.round(r.left)},${Math.round(r.top)},${Math.round(r.width)}x${Math.round(r.height)} page=${cw}x${ch} inner=${innerWidth}x${innerHeight} vw=${Math.round(vw.getBoundingClientRect().width)}x${Math.round(vw.getBoundingClientRect().height)} vp=${root.style.getPropertyValue("--vp-h")} kb=${root.style.getPropertyValue("--kb-offset")} vvtop=${root.style.getPropertyValue("--vv-top") || "0"}${root.classList.contains("keyboard-open") ? "/open" : ""} vv=${visualViewport ? Math.round(visualViewport.height) + "+" + Math.round(visualViewport.offsetTop) : "-"} pad=${getComputedStyle(dock).paddingBottom} float=${getComputedStyle(root).getPropertyValue("--dock-float")} dock=${Math.round(dock.getBoundingClientRect().top)} dockh=${Math.round(dock.getBoundingClientRect().height)} dockvar=${root.style.getPropertyValue("--dock-height")}`;
           if (s !== last) { post(`raf=${n} ${s}`); last = s; }
         }
       }

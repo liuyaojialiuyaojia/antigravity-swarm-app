@@ -32,9 +32,11 @@ import moving
 import shared
 
 ENABLED = os.environ.get("AGENTIX_STATE") == "r2"
-BASE = shared.swarmd_url()
+BASE = shared.hub_address()
 HOME = os.path.expanduser("~")
 VERSIONS = os.path.join(HOME, ".local", "share", "agentix", "r2-versions.json")
+IN_PLACE_MARKER = os.path.join(HOME, ".local", "share", "agentix", "in-place-restart.json")
+IN_PLACE_MAX_AGE = 60.0  # seconds: only a fresh same-machine SIGUSR1 restart skips blocking R2 restore
 TIMEOUT = 300
 ARTIFACT_MAX_BYTES = 50 * 1024 * 1024
 
@@ -59,6 +61,7 @@ _jobs = queue.Queue()
 _idle = threading.Event()
 _idle.set()
 _pending = 0
+_pending_sids = set()  # conversation ids queued or uploading to R2, carried across SIGUSR1 in-place restarts
 _lock = threading.Lock()
 _artifacts_lock = threading.Lock()
 _artifacts_queued = set()
@@ -88,22 +91,15 @@ def _config(name):
         return f.read().strip()
 
 
-def _base():
-    base = BASE or shared.swarmd_url()
-    if not base:
-        raise FileNotFoundError("swarmd URL is not configured (set AGENTIX_SWARMD or ~/.config/agentix/swarmd)")
-    return base
-
-
 def _request(method, key, data=None, headers=None):
-    url = "%s/state/%s/%s" % (_base(), urllib.parse.quote(_config("machine")), urllib.parse.quote(key, safe="/"))
+    url = "%s/state/%s/%s" % (BASE, urllib.parse.quote(_config("machine")), urllib.parse.quote(key, safe="/"))
     req = urllib.request.Request(url, data=data, method=method, headers=dict({
         "Authorization": "Bearer " + _config("runner.key"), "User-Agent": "agentix-runner"}, **(headers or {})))
     return urllib.request.urlopen(req, timeout=TIMEOUT)
 
 
 def _artifacts_request(method, rel="", data=None, headers=None):
-    url = "%s/state/artifacts/%s" % (_base(), urllib.parse.quote(rel, safe="/"))
+    url = "%s/state/artifacts/%s" % (BASE, urllib.parse.quote(rel, safe="/"))
     req = urllib.request.Request(url, data=data, method=method, headers=dict({
         "Authorization": "Bearer " + _config("runner.key"), "User-Agent": "agentix-runner"}, **(headers or {})))
     return urllib.request.urlopen(req, timeout=TIMEOUT)
@@ -145,28 +141,34 @@ def files_key(path):
     return "files" + os.path.realpath(os.path.expanduser(path))
 
 
-def _folder_fingerprint(folder):
+def _folder_fingerprint(folder, only=None):
     digest = hashlib.sha256()
+    allow = set(only) if only is not None else None
     for root, dirs, files in os.walk(folder):
         dirs.sort()
         for name in sorted(files):
             if name.endswith((".tmp", ".r2tmp")):
                 continue
             full = os.path.join(root, name)
+            rel = os.path.relpath(full, folder)
+            if allow is not None and rel not in allow:
+                continue
             try:
                 st = os.lstat(full)
             except OSError:
                 continue
-            digest.update(("%s\0%d\0%d\n" % (os.path.relpath(full, folder), st.st_size, st.st_mtime_ns)).encode())
+            digest.update(("%s\0%d\0%d\n" % (rel, st.st_size, st.st_mtime_ns)).encode())
     return digest.hexdigest()
 
 
-def save_folder(path):
-    """Keeps a services' state folder in R2 when it changed since the last write. True when it wrote."""
+def save_folder(path, only=None):
+    """Keeps a services' state folder in R2 when it changed since the last write. True when it wrote.
+    When `only` is given (iterable of relative paths, e.g. `{"auth.json"}`), only those files are hashed and archived."""
     folder = os.path.realpath(os.path.expanduser(path))
     if not ENABLED or not os.path.isdir(folder):
         return False
-    fingerprint = _folder_fingerprint(folder)
+    allow = set(only) if only is not None else None
+    fingerprint = _folder_fingerprint(folder, only=allow)
     with _lock:
         if (_versions.get(files_key(folder)) or {}).get("fingerprint") == fingerprint:
             return False
@@ -182,9 +184,12 @@ def save_folder(path):
                 if name.endswith((".tmp", ".r2tmp")):
                     continue
                 full = os.path.join(root, name)
+                rel = os.path.relpath(full, folder)
+                if allow is not None and rel not in allow:
+                    continue
                 try:
                     if os.path.isfile(full) and not os.path.islink(full):
-                        tar.add(full, arcname="files/" + os.path.relpath(full, folder), recursive=False)
+                        tar.add(full, arcname="files/" + rel, recursive=False)
                         kept += 1
                 except OSError:
                     continue
@@ -486,7 +491,7 @@ def _save(sid):
         s = _store.get(sid)
     except KeyError:
         return
-    if s is None or s.source not in ("claude", "cli") or type(s).__name__ == "ClaudeSubagent":
+    if s is None or s.source not in ("claude", "cli", "codex") or type(s).__name__ == "ClaudeSubagent":
         return
     started = time.monotonic()
     blob = _export(s)
@@ -515,7 +520,11 @@ def _work():
                     _artifacts_queued.discard(scope)
                 sync_artifacts_now(scope)
             else:
-                _save(job[1])
+                try:
+                    _save(job[1])
+                finally:
+                    with _lock:
+                        _pending_sids.discard(job[1])
         except Exception:
             log("save failed", job, traceback.format_exc().strip().splitlines()[-1])
         finally:
@@ -532,6 +541,7 @@ def save(sid):
         return
     with _lock:
         _pending += 1
+        _pending_sids.add(sid)
         _idle.clear()
     _jobs.put(("conv", sid))
 
@@ -585,6 +595,71 @@ def _take_org(items):
         _idle.clear()
     _jobs.put(("org",))
     return False
+
+
+def mark_in_place_restart():
+    """Write a short-lived one-shot local marker before exiting on SIGUSR1 so the immediately-starting
+    same-machine runner can skip blocking R2 restore while preserving any interrupted conv uploads."""
+    if not ENABLED:
+        return False
+    with _lock:
+        pending_saves = sorted(_pending_sids)
+    payload = {"ts": time.time(), "pid": os.getpid(), "pending_saves": pending_saves}
+    try:
+        os.makedirs(os.path.dirname(IN_PLACE_MARKER), exist_ok=True)
+        tmp = IN_PLACE_MARKER + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(payload, f)
+        os.replace(tmp, IN_PLACE_MARKER)
+        return True
+    except OSError:
+        return False
+
+
+def consume_in_place_restart(max_age=IN_PLACE_MAX_AGE):
+    """Consume (atomically unlink) the one-shot SIGUSR1 marker. Returns (True, pending_saves) only for
+    a fresh same-machine in-place restart on a disk that already has `r2-versions.json`."""
+    try:
+        with open(IN_PLACE_MARKER) as f:
+            raw = json.load(f)
+    except (OSError, ValueError):
+        raw = None
+    try:
+        os.unlink(IN_PLACE_MARKER)
+    except OSError:
+        pass
+    if not ENABLED or not isinstance(raw, dict) or not os.path.isfile(VERSIONS):
+        return False, []
+    try:
+        age = time.time() - float(raw.get("ts") or 0.0)
+    except (TypeError, ValueError):
+        return False, []
+    if age < -5.0 or age > max_age:
+        return False, []
+    pending_saves = [str(s) for s in (raw.get("pending_saves") or []) if isinstance(s, str) and s]
+    return True, pending_saves
+
+
+def skip_restore_in_place(pending_saves=()):
+    """Fast path for same-machine SIGUSR1 restarts: local disk and agyhosts stayed intact, so mark R2
+    restored immediately and sync any interrupted saves/org/artifacts asynchronously in the background."""
+    _restored.set()
+    if not ENABLED or _store is None:
+        return
+    log("in-place restart, skipping blocking R2 restore")
+    for sid in pending_saves or ():
+        save(sid)
+    try:
+        blob = _store.org_blob()
+        fp = hashlib.sha256(blob).hexdigest()
+        with _lock:
+            have_fp = (_versions.get(ORG_KEY) or {}).get("fingerprint")
+        if fp != have_fp:
+            save_org(blob)
+    except Exception:
+        pass
+    if _worker_started:
+        sync_artifacts(None)
 
 
 def flush(timeout=120):

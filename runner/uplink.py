@@ -5,7 +5,7 @@
 
 Reads every conversation the way the runner does (it imports the runner for that, without starting it, so
 the running the runner is left alone) and pushes each one's summary and slim transcript items to
-https://agentix.example.com/sync. A conversation whose files have not changed since it was pushed
+<hub>/sync. A conversation whose files have not changed since it was pushed
 is skipped, and of one that changed only the items that are new or different are sent (SENT remembers a
 digest of each item pushed); the whole conversation goes again only when swarmd's copy does not match what
 SENT says it holds. `--dry` only counts.
@@ -42,8 +42,10 @@ def stamp_of(s):
             parts.append("%d:%d" % (st.st_mtime, st.st_size) if st.st_size else "-")
         except (OSError, TypeError):
             parts.append("-")
-    mine = json.dumps([s.mine, runner.STORE.session_notify_fields(s.id, 0)[1:]], sort_keys=True, ensure_ascii=False)
-    return "|".join(parts) + "|" + mine
+    visual_mine = {k: v for k, v in (s.mine or {}).items() if k in ("title", "shape", "face", "color")}
+    mine = json.dumps([visual_mine, runner.STORE.session_notify_fields(s.id, 0)[1:]], sort_keys=True, ensure_ascii=False)
+    # Refresh unchanged offline mirrors once when the transcript projection changes.
+    return "chat-v2:" + "|".join(parts) + "|" + mine
 
 
 def load_sent():
@@ -93,7 +95,6 @@ def main():
                 s.read_db()
                 detail = s.detail()
                 summary = s.summary()
-                worker = s.role == "worker"
             items = detail.pop("items")
             if not summary.get("updated"):
                 summary["updated"] = detail["updated"] = max([it.get("ts") or 0 for it in items] or [0])
@@ -123,8 +124,8 @@ def main():
                 for i, run in enumerate(runs):
                     last = i == len(runs) - 1
                     call("POST", "session", {
-                        "machine": machine, "id": s.id, "summary": summary, "detail": detail, "archived": bool(s.archived),
-                        "worker": worker, "stamp": stamp if last else "", "first": first and i == 0, "items": run})
+                        "machine": machine, "id": s.id, "summary": summary, "detail": detail,
+                        "stamp": stamp if last else "", "first": first and i == 0, "items": run})
                 sent[s.id] = digests
             total["pushed"] += 1
             total["whole"] += first

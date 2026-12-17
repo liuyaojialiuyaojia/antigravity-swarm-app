@@ -85,6 +85,14 @@ const cases = [
     expectCount: 0,
   },
   {
+    name: "blocks Composer step sizing drifting from the Overview",
+    files: {
+      "ios/Swarm/PaneOverviewView.swift": "private enum StepRow {\nstatic let mark: CGFloat = 24\n}\nprivate func progressBody() {}\n",
+      "ios/Swarm/Web/app.css": ":root { --step-row: 36px; --step-mark: 22px; }\n",
+    },
+    expect: /iOS --step-mark \(22\) must match StepRow.mark \(24\)/,
+  },
+  {
     name: "blocks a second progress renderer outside progressRowHtml",
     files: {
       "ios/Swarm/PaneOverviewView.swift": "",
@@ -140,11 +148,11 @@ const cases = [
     // Swarm/Marks is compiled into the notification extension too; it is checked like the rest.
     name: "blocks mark code in a Swarm subfolder, allows it in Marks.swift",
     files: {
-      "ios/Swarm/Marks/MessageSender.swift": "let c = IconPalette.auto[0]\n",
+      "ios/Swarm/Marks/OtherMarkHelper.swift": "let c = IconPalette.auto[0]\n",
       "ios/Swarm/Marks/Marks.swift": "let c = IconPalette.auto[0]\nCanvas { g, size in }\n",
     },
     expectCount: 1,
-    expect: /MessageSender\.swift.*makes an agent's mark/,
+    expect: /OtherMarkHelper\.swift.*makes an agent's mark/,
   },
   {
     // Marks follow the agent's id: a walk past teammates' colors repainted agents on a restart or a new parent.
@@ -203,8 +211,8 @@ const cases = [
   {
     name: "blocks hardcoded machine name in Swift/TS/Python production code",
     files: {
-      "ios/Swarm/API.swift": 'static let defaultNode = "work-macbook"\n',
-      "runner/runner.py": 'DEFAULT_HOST = "prod-host"\n',
+      "ios/Swarm/API.swift": 'static let defaultNode = "macbookpro-work"\n',
+      "runner/runner.py": 'DEFAULT_HOST = "cloud-host"\n',
     },
     expectCount: 2,
     expect: /hardcoded machine name/,
@@ -212,15 +220,15 @@ const cases = [
   {
     name: "allows machine name in comments and docstrings",
     files: {
-      "ios/Swarm/API.swift": "// work-macbook historical note\n",
-      "runner/runner.py": '"""Example: Run on dev-mac"""\n# prod-host note\n',
+      "ios/Swarm/API.swift": "// macbookpro-work historical note\n",
+      "runner/runner.py": '"""Example: Run on dev-mac"""\n# cloud-host note\n',
     },
     expectCount: 0,
   },
   {
     name: "blocks hardcoded agent id and non-empty board.post recipient",
     files: {
-      "swarmd/src/hub.ts": 'this.board.post("agentix", "app-bugs", "bug", "body", ["lead-bot"]);\n',
+      "swarmd/src/hub.ts": 'this.board.post("agentix", "app-bugs", "bug", "body", ["agentix-lead"]);\n',
     },
     expect: /hardcoded board\.post recipient/,
   },
@@ -281,27 +289,6 @@ const cases = [
   {
     name: "allows the shared @id pattern",
     files: { "ios/Swarm/Web/app.js": "const AGENT_ID_RE = /(^|[^A-Za-z0-9_@./&#-])(`?)@([A-Za-z0-9](?:[A-Za-z0-9_-]*[A-Za-z0-9])?)\\2/g;\nconst M = /@([A-Za-z0-9](?:[A-Za-z0-9_-]*[A-Za-z0-9])?)/y;\n" },
-    expectCount: 0,
-  },
-  {
-    name: "blocks unconditional Overview progress group header",
-    files: {
-      "ios/Swarm/PaneOverviewView.swift":
-        "private func progressBody(_ progress: WorkProgress) -> some View {\n    progressGroup(group)\n}\n" +
-        "private func progressGroup(_ group: WorkProgress.Group) -> some View {\n    Text(group.title ?? \"\")\n    Text(\"\\(tally.done)/\\(tally.total)\")\n}\n" +
-        "private func progressStepRow() -> some View { EmptyView() }\n",
-    },
-    expectCount: 2,
-    expect: /single-group hides header/,
-  },
-  {
-    name: "allows Overview progress group header gated by showsGroupHeaders",
-    files: {
-      "ios/Swarm/PaneOverviewView.swift":
-        "private func progressBody(_ progress: WorkProgress) -> some View {\n    progressGroup(group, showHeader: progress.showsGroupHeaders)\n}\n" +
-        "private func progressGroup(_ group: WorkProgress.Group, showHeader: Bool) -> some View {\n    if showHeader {\n        Text(group.title ?? \"\")\n        Text(\"\\(tally.done)/\\(tally.total)\")\n    }\n}\n" +
-        "private func progressStepRow() -> some View { EmptyView() }\n",
-    },
     expectCount: 0,
   },
 ];

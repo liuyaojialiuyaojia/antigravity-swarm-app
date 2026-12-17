@@ -64,7 +64,7 @@ class AgyPackTest(unittest.TestCase):
             os.makedirs(os.path.join(a, "annotations"))
             with open(os.path.join(a, "annotations", sid + ".pbtxt"), "w") as f:
                 f.write("title: x")
-            blob = moving.pack_agy(a, sid, {"session_id": sid, "cwd": "/home/alice"})
+            blob = moving.pack_agy(a, sid, {"session_id": sid, "cwd": "/home/ada"})
             self.assertEqual(moving.read_meta(blob)["engine"], "antigravity")
             moving.unpack_agy(blob, b, sid)
             db = sqlite3.connect(os.path.join(b, "conversations", sid + ".db"))

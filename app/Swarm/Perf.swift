@@ -7,7 +7,7 @@ import UIKit
 /// ran past a frame. Every 10 s it appends one JSON line to `Documents/perf.jsonl` and logs it
 /// (`PERF {...}`). In a Release build every call is an empty inline function.
 ///
-/// Read it with `xcrun simctl get_app_container <device> com.agentix.app data`, then
+/// Read it with `xcrun simctl get_app_container <device> com.example.agentix data`, then
 /// `Documents/perf.jsonl`. docs/notes/swarm.md ("Performance pass") has the scenarios.
 @MainActor
 enum Perf {
@@ -97,6 +97,9 @@ enum Perf {
     private static func dump() {
         let now = CACurrentMediaTime()
         let window = now - windowStart
+        // A timer that fires twice in a row after a stall leaves no window to divide by (a NaN
+        // share made JSONSerialization throw); its numbers go into the next line.
+        guard window >= 1 else { return }
         windowStart = now
         var line: [String: Any] = [
             "t": Date().timeIntervalSince1970,

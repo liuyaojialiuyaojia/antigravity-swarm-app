@@ -4,7 +4,7 @@ import Foundation
 ///
 /// - A `file://` page (an HTML, PDF or SVG file an agent linked) opens through swarmd's `/__fs/open`
 ///   endpoint (or the runner's `/v1/fs/<path>` in direct mode), which serves relative assets cleanly.
-/// - An `http://localhost:<port>` server opens directly against the runner host in direct mode
+/// - An `http://localhost:<port>` server opens directly against the configured host
 ///   (replacing `localhost`/`127.0.0.1` with the configured server host).
 enum PageRoute {
     /// The runner's default port on a machine, which serves its files at `/v1/fs/<absolute path>`.
@@ -18,7 +18,7 @@ enum PageRoute {
     }
 
     /// The address to show for what the page has loaded: a `/__fs/` or `/v1/fs/` file as its `file://`
-    /// address, a rewritten runner-host page as its `localhost` address, and nil while a redirect is in flight.
+    /// address, a rewritten server-host page as its `localhost` address, and nil while a redirect is in flight.
     static func shown(_ loaded: URL, port: Int?, base: String) -> URL? {
         if let baseHost = URL(string: base)?.host(), loaded.host() == baseHost {
             let path = loaded.path(percentEncoded: false)

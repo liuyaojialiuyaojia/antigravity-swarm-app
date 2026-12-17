@@ -7,8 +7,8 @@ func check(_ cond: Bool, _ what: String, line: Int = #line) {
     if !cond { failures += 1; print("FAIL line \(line): \(what)") }
 }
 func state() -> SessionState {
-    SessionState(id: "c", title: "", cwd: nil, role: "coordinator", source: "cli", swarm: nil, working: true,
-                 waitingOnYou: false, pinned: nil, section: nil, updated: 0, preview: "", model: nil, members: nil,
+    SessionState(id: "c", title: "", cwd: nil, source: "cli", swarm: nil, working: true,
+                 waitingOnYou: false, updated: 0, preview: "", model: nil,
                  shape: nil, face: nil, color: nil, models: nil, question: nil, canSend: true, offline: nil)
 }
 func user(_ id: String, _ text: String, ts: Double, ord: Double, live: Bool? = nil, local: String? = nil, images: Int = 0) -> Item {
@@ -126,6 +126,38 @@ d = SessionDetail(state: state(), items: [
 ])
 d.dropStaleLiveErrors()
 check(d.items.map(\.id) == ["s50a"], "dropStaleLiveErrors clears stale error on full load: \(d.items.map(\.id))")
+
+// A reset can be followed by a snapshot of the question and then only the final state.
+var asking = state()
+asking.preview = "Question"
+var finished = asking
+finished.working = false
+finished.preview = "Answer now"
+d = SessionDetail(state: asking, items: [user("s0", "Question", ts: 1, ord: 0)])
+check(d.missingUpdate(finished, receivedItems: false, progress: nil), "a state cannot substitute for a missing answer")
+var idle = asking
+idle.working = false
+check(d.missingUpdate(idle, receivedItems: false, progress: nil), "idle alone with no delta")
+var unread = asking
+unread.unreadAt = 5
+check(d.missingUpdate(unread, receivedItems: false, progress: nil), "unread alone with no delta")
+check(!d.missingUpdate(asking, receivedItems: false, progress: nil), "duplicate state")
+var partial = finished
+partial.working = true
+check(d.missingUpdate(partial, receivedItems: true, progress: nil), "other deltas cannot cover a missing preview")
+let answer = makeItem("s2a", kind: "agent", text: "Answer\n  now", ts: 3, ord: 2)
+d.apply(upsert: [answer], remove: [])
+check(!d.missingUpdate(finished, receivedItems: true, progress: nil), "normal items then idle needs no fetch")
+d.state = partial
+check(!d.missingUpdate(finished, receivedItems: false, progress: nil), "idle after the matching answer needs no fetch")
+d.state = finished
+finished.unreadAt = 6
+check(!d.missingUpdate(finished, receivedItems: false, progress: nil), "delayed unread after matching answer")
+var checklist = makeItem("s1", kind: "tool", ts: 2, ord: 1)
+checklist.tool = ToolInfo(name: "update_steps")
+d.apply(upsert: [checklist], remove: [])
+check(d.missingUpdate(finished, receivedItems: true, progress: WorkProgress(updated: 1, groups: [])), "lost progress")
+check(!d.missingUpdate(finished, receivedItems: true, progress: WorkProgress(updated: 2, groups: [])), "progress arrived")
 
 print(failures == 0 ? "echo tests: ok" : "echo tests: \(failures) failed")
 exit(failures == 0 ? 0 : 1)

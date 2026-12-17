@@ -2,7 +2,12 @@
 
 import datetime
 import json
+import shutil
 import os
+from pathlib import Path
+import socket
+import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -52,6 +57,87 @@ class ClaudeTranscriptTest(unittest.TestCase):
 
     def kinds(self):
         return [(it["kind"], (it.get("tool") or {}).get("name"), (it.get("tool") or {}).get("status")) for it in self.s.db_items]
+
+    @staticmethod
+    def steer(prompt, **extra):
+        a = dict(type="queued_command", commandMode="prompt", origin={"kind": "human"}, humanTurn=True, prompt=prompt)
+        return line(type="attachment", timestamp="2026-11-28T14:04:20.000Z", attachment={**a, **extra})
+
+    def test_two_native_steers_during_stream_and_on_reopen(self):
+        self.write(user("start"))
+        self.s.read_db()
+        self.s.turn = True
+        expected = ["start"]
+        for prompt, reply in [("check", "checking"), ("ship", "shipping")]:
+            self.write(line(type="queue-operation", operation="remove", content=prompt),
+                       self.steer([{"type": "text", "text": prompt + "\n<sent-at>now</sent-at>"}]))
+            self.s.chunk("agent", reply)
+            expected += [prompt, reply]
+            self.assertEqual([i["text"] for i in self.s.chat_items()], expected)
+            self.write(assistant([{"type": "text", "text": reply}]))
+            self.s.tail_open = False
+            self.s.read_db()
+            self.assertEqual([i["text"] for i in self.s.chat_items()], expected)
+        reopened = runner.ClaudeSession(self.s.id, self.cwd)
+        reopened.read_db()
+        items = sorted(reopened.chat_items(), key=lambda i: i["ord"])
+        self.assertEqual([i["text"] for i in items], expected)
+        self.assertEqual([i.get("turn_start") for i in items if i["kind"] == "user"], [None, False, False])
+        self.assertEqual(reopened.user_steps, 3)
+
+    def test_steer_ignores_notifications_and_preserves_media_and_open_tool(self):
+        self.write(assistant([{"type": "tool_use", "id": "a", "name": "Bash", "input": {"command": "pwd"}}]),
+                   self.steer("background", commandMode="task-notification", origin={"kind": "task-notification"}),
+                   self.steer("internal", humanTurn=False),
+                   self.steer([{"type": "image", "source": {"data": "YWJj", "media_type": "image/png"}}]))
+        self.s.read_db()
+        self.assertEqual(self.kinds(), [("tool", "Bash", "running"), ("user", None, None)])
+        self.assertEqual(self.s.media_bytes(2, 0), (b"abc", "image/png"))
+        self.write(result("a", "done"))
+        self.s.read_db()
+        self.assertEqual(self.kinds()[0], ("tool", "Bash", "done"))
+
+    def test_two_steers_in_flight_before_transcript_catches_up(self):
+        self.s.turn = self.s.loaded = True
+        with mock.patch.object(runner, "STATE", self.tmp.name), mock.patch.object(runner, "steering", return_value=True):
+            store = runner.Store()
+            accepted = threading.Event()
+            store.wake = lambda: accepted.set() if not self.s.sent else None
+            with mock.patch.object(runner, "STORE", store), mock.patch.object(runner.CLAUDE, "ready_for", return_value=True), \
+                    mock.patch.object(store, "rpc") as rpc:
+                rpc.return_value.call.return_value = {"outcome": "injected"}
+                for text in ("one", "two"):
+                    accepted.clear()
+                    store.send(self.s, text)
+                    self.assertTrue(accepted.wait(2))
+                self.s.chunk("agent", "reply")
+
+                def visible():
+                    return [i["text"] for i in sorted(self.s.chat_items(), key=lambda i: i["ord"])]
+
+                self.assertEqual(visible(), ["one", "two", "reply"])
+                # Both wait for the model's next read, also as a page loads them (app-bugs#495).
+                page = self.s.page()[0]["items"]
+                self.assertEqual([i.get("held") for i in page if i["kind"] == "user" and i.get("live")], [True, True])
+                self.write(self.steer("one"))
+                self.s.read_db()
+                self.assertEqual(visible(), ["one", "two", "reply"])
+                self.assertEqual([p["text"] for p in self.s.pending], ["two"])
+                self.write(self.steer("two"))
+                self.s.read_db()
+                self.assertEqual(visible(), ["one", "two", "reply"])
+                self.assertFalse(self.s.pending)
+
+    def test_text_block_preceding_tool_and_multipart_final(self):
+        self.write(user("check"), line(type="assistant", message={"role": "assistant", "stop_reason": "tool_use",
+                   "content": [{"type": "text", "text": "Checking"}]}))
+        self.assertTrue(self.s.read_db())
+        self.assertEqual(self.s.chat_items()[-1]["kind"], "commentary")
+        self.write(assistant([{"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "pwd"}}]),
+                   result("t1", "/tmp"), assistant([{"type": "text", "text": "Done"},
+                                                  {"type": "text", "text": "More detail"}]))
+        self.assertTrue(self.s.read_db())
+        self.assertEqual([i["text"] for i in self.s.chat_items() if i["kind"] == "agent"], ["Done", "More detail"])
 
     def test_a_turn_reads_as_message_tool_and_reply(self):
         q = {"questions": [{"question": "你喜欢哪种颜色？", "header": "颜色", "options": [{"label": "红色"}, {"label": "蓝色"}],
@@ -141,8 +227,8 @@ class ClaudeTranscriptTest(unittest.TestCase):
         live = self.s.live_subagents()
         self.assertEqual([(x["name"], x["conversation"], x["steps"], x["doing"]) for x in live],
                          [("Audit memory", "abc-1~a9f", 1, "List files")])
-        # The chat leads no board, so its summary says a subagent is at work: the app loads its overview from it.
-        self.assertEqual((self.s.summary()["subagents"], self.s.summary()["members"]), (1, 0))
+        # Its summary says a subagent is at work.
+        self.assertEqual(self.s.summary()["subagents"], 1)
         # Its own transcript, read-only, opens from the row: the task arrives from the parent, not as the user's bubble.
         child = runner.ClaudeSubagent("abc-1~a9f", self.s)
         self.assertTrue(child.read_db())
@@ -159,6 +245,8 @@ class ClaudeTranscriptTest(unittest.TestCase):
         self.assertTrue(self.s.read_db())
         last = self.s.db_items[-1]
         self.assertEqual((last["kind"], last["sender"], last["text"], last["subagent"]), ("inbox", "Audit memory", "Found 3 problems.", True))
+        self.assertEqual(self.s.last_step[0], 101)  # delivery step, not error (17): keeps working state during autonomous wake
+        self.assertTrue(self.s.working)
         self.assertEqual(self.s.live_subagents(), [])
         self.assertEqual(self.s.summary()["subagents"], 0)
         # It was waiting on its own background job and carries on: live again until the next report.
@@ -303,7 +391,7 @@ class ClaudeInfoTest(unittest.TestCase):
 
 class SessionCostTest(unittest.TestCase):
     """The equivalent API cost of a conversation: what its tokens would have cost on the metered API
-    at list price (the user, 2026-12-04, app-bugs#126). Prices in runner.PRICES."""
+    at list price (2026-12-04, app-bugs#126). Prices in runner.PRICES."""
 
     def test_a_model_is_priced_by_family_whatever_the_effort_or_display_name(self):
         for model, key in [("claude-opus-5-5", "claude-opus-5-5"),
@@ -384,7 +472,7 @@ class SessionCostTest(unittest.TestCase):
 
 
 class UsageTest(unittest.TestCase):
-    """Settings > Usage: each plan's limits, the ones that run out first (the user, 2026-12-02)."""
+    """Settings > Usage: each plan's limits, the ones that run out first (2026-12-02)."""
 
     def test_claude_weekly_and_fable_are_key_and_an_idle_five_hour_window_is_all_left(self):
         data = {"five_hour": None, "limits": [
@@ -604,7 +692,7 @@ class ClaudeLoginRenewalTest(unittest.TestCase):
         self.renewals = []
         self.err401 = lambda: urllib.error.HTTPError("https://api.anthropic.com/api/oauth/usage", 401, "err", {}, None)
         self.acc = {"id": "claude-code-2", "name": "Claude Code 2", "usage_name": "Claude 2",
-                    "dir": "/tmp/claude-acct-2", "email": "b@example.com"}
+                    "dir": "/tmp/bob", "email": "b@example.com"}
 
     def tearDown(self):
         for p in reversed(self.patches):
@@ -701,7 +789,7 @@ class ClaudeLoginRenewalTest(unittest.TestCase):
         cmd, kw = sp.call_args[0][0], sp.call_args[1]
         self.assertEqual(cmd[1:3], ["-p", "/usage"])  # a local command: no model call
         self.assertIn("--no-session-persistence", cmd)
-        self.assertEqual(kw["env"]["CLAUDE_SECURESTORAGE_CONFIG_DIR"], "/tmp/claude-acct-2")
+        self.assertEqual(kw["env"]["CLAUDE_SECURESTORAGE_CONFIG_DIR"], "/tmp/bob")
         self.assertNotIn("sk-ant-ort01", " ".join(cmd) + json.dumps(kw["env"]))  # never handles the refresh token
         with mock.patch.object(runner.subprocess, "run", return_value=mock.Mock(returncode=1)):
             self.assertFalse(runner.claude_renew_login(self.acc, "sk-ant-oat01-new"))
@@ -716,26 +804,57 @@ class ClaudeMcpServersTest(unittest.TestCase):
             old_dir, old_repo = runner.PLUGINS_DIR, runner.REPO_AGENTIX_MCP
             try:
                 pdir = os.path.join(tmp, "plugins")
-                os.makedirs(os.path.join(pdir, "agentix"))
-                with open(os.path.join(pdir, "agentix", "mcp_config.json"), "w") as f:
-                    json.dump({"mcpServers": {"agentix": {"url": "https://agentix.example.com/mcp/from-plugin"}}}, f)
+                os.makedirs(os.path.join(pdir, runner.shared.MARKETPLACE + "-agentix"))
+                with open(os.path.join(pdir, runner.shared.MARKETPLACE + "-agentix", "mcp_config.json"), "w") as f:
+                    json.dump({"mcpServers": {"agentix": {"url": "https://hub.test/mcp/from-plugin"}}}, f)
                 repo_mcp = os.path.join(tmp, "repo-agentix.json")
                 with open(repo_mcp, "w") as f:
-                    json.dump({"mcpServers": {"agentix": {"url": "https://agentix.example.com/mcp/from-repo"}}}, f)
+                    json.dump({"mcpServers": {"agentix": {"url": "https://hub.test/mcp/from-repo"}}}, f)
                 runner.PLUGINS_DIR = pdir
                 runner.REPO_AGENTIX_MCP = repo_mcp
                 self.assertEqual(
                     runner.claude_mcp_servers(),
-                    [{"type": "http", "name": "agentix", "url": "https://agentix.example.com/mcp/from-plugin", "headers": []}],
+                    [{"type": "http", "name": "agentix", "url": "https://hub.test/mcp/from-plugin", "headers": []}],
                 )
-                # Falls back to repo copy when PLUGINS_DIR has no agentix.
+                # Falls back to repo copy when PLUGINS_DIR has no agentix plugin.
                 runner.PLUGINS_DIR = os.path.join(tmp, "empty")
                 self.assertEqual(
                     runner.claude_mcp_servers(),
-                    [{"type": "http", "name": "agentix", "url": "https://agentix.example.com/mcp/from-repo", "headers": []}],
+                    [{"type": "http", "name": "agentix", "url": "https://hub.test/mcp/from-repo", "headers": []}],
                 )
             finally:
                 runner.PLUGINS_DIR, runner.REPO_AGENTIX_MCP = old_dir, old_repo
+
+    def test_agy_mcp_servers_only_when_needed_or_overridden(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            old_dir = runner.PLUGINS_DIR
+            try:
+                pdir = os.path.join(tmp, "plugins")
+                os.makedirs(os.path.join(pdir, runner.shared.MARKETPLACE + "-agentix"))
+                with open(os.path.join(pdir, runner.shared.MARKETPLACE + "-agentix", "mcp_config.json"), "w") as f:
+                    json.dump({"mcpServers": {"agentix": {"url": "https://hub.test/mcp/from-plugin"}}}, f)
+                runner.PLUGINS_DIR = pdir
+                with mock.patch.dict(os.environ, {}, clear=False):
+                    os.environ.pop("AGENTIX_MCP_URL", None)
+                    # Plugin already provides agentix MCP in Antigravity: do not duplicate.
+                    self.assertEqual(runner.agy_mcp_servers(), [])
+                with mock.patch.dict(os.environ, {"AGENTIX_MCP_URL": "http://127.0.0.1:41400/mcp/tok"}, clear=False):
+                    # Explicit board override (e.g. `./agentix up`) always passes the board MCP server.
+                    self.assertEqual(
+                        runner.agy_mcp_servers(),
+                        [{"type": "http", "name": "agentix", "url": "http://127.0.0.1:41400/mcp/tok", "headers": []}],
+                    )
+                # Without plugin and without env override, falls back to runner.key/hub derived URL.
+                runner.PLUGINS_DIR = os.path.join(tmp, "empty")
+                with mock.patch.dict(os.environ, {}, clear=False):
+                    os.environ.pop("AGENTIX_MCP_URL", None)
+                    with mock.patch.object(runner.shared, "board_mcp_url", return_value="http://127.0.0.1:41100/mcp/k"):
+                        self.assertEqual(
+                            runner.agy_mcp_servers(),
+                            [{"type": "http", "name": "agentix", "url": "http://127.0.0.1:41100/mcp/k", "headers": []}],
+                        )
+            finally:
+                runner.PLUGINS_DIR = old_dir
 
 
 class DualClaudeAccountsTest(unittest.TestCase):
@@ -752,6 +871,11 @@ class DualClaudeAccountsTest(unittest.TestCase):
                 self.assertEqual(runner.claude_socket("claude-code"), runner.CLAUDE_SOCKET)
                 self.assertEqual(runner.claude_keychain_service(None), "Claude Code-credentials")
                 self.assertNotIn("CLAUDE_SECURESTORAGE_CONFIG_DIR", runner.claude_env("claude-code"))
+                # TodoWrite (the whole checklist each call) is the conversation's progress, whatever ~/.env says.
+                with mock.patch.object(runner, "_load_dotenv", return_value={"CLAUDE_CODE_ENABLE_TASKS": "1", "CLAUDE_CODE_DISABLE_CRON": "0"}):
+                    env = runner.claude_env("claude-code")
+                self.assertEqual((env["CLAUDE_CODE_ENABLE_TODO_TOOLS"], env["CLAUDE_CODE_ENABLE_TASKS"]), ("1", "0"))
+                self.assertEqual(env["CLAUDE_CODE_DISABLE_CRON"], "1")
             finally:
                 runner.CLAUDE_ACCOUNTS_FILE = old
 
@@ -805,6 +929,11 @@ class DualClaudeAccountsTest(unittest.TestCase):
             finally:
                 runner.CLAUDE_ACCOUNTS_FILE = old
 
+    def test_claude_env_disables_claudeai_mcp_servers(self):
+        with mock.patch.object(runner, "_load_dotenv", return_value={"ENABLE_CLAUDEAI_MCP_SERVERS": "true"}):
+            env = runner.claude_env("claude-code")
+        self.assertEqual(env.get("ENABLE_CLAUDEAI_MCP_SERVERS"), "false")
+
     def test_session_kind_limit_maps_to_five_hours_without_duplicating_week(self):
         data = {"five_hour": {"utilization": 2.0, "resets_at": "2026-12-03T06:00:00Z"}, "limits": [
             {"kind": "weekly_all", "group": "weekly", "percent_precise": 25.0, "resets_at": "2026-12-07T00:00:00Z"},
@@ -814,86 +943,8 @@ class DualClaudeAccountsTest(unittest.TestCase):
         self.assertEqual([(l["title"], l["key"]) for l in limits], [("Week", True), ("5 Hours", False)])
 
 
-class ClaudeWorkerSubagentSwarmTest(unittest.TestCase):
-    """A Claude Code worker that spawns subagents stays inside its coordinator's swarm
-    instead of generating a synthetic self-keyed swarm (app-bugs#14)."""
-
-    def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.old_projects = runner.CLAUDE_PROJECTS
-        self.old_store = runner.STORE
-        runner.CLAUDE_PROJECTS = self.tmp.name
-        self.cwd = os.path.realpath(self.tmp.name)
-        self.store = runner.Store()
-        runner.STORE = self.store
-        os.makedirs(runner.claude_project_dir(self.cwd), exist_ok=True)
-
-    def tearDown(self):
-        runner.STORE = self.old_store
-        runner.CLAUDE_PROJECTS = self.old_projects
-        self.tmp.cleanup()
-
-    def _make_claude_with_subagent(self, sid):
-        s = runner.ClaudeSession(sid, self.cwd)
-        path = os.path.join(runner.claude_project_dir(self.cwd), "%s.jsonl" % sid)
-        with open(path, "w") as f:
-            f.write(user("investigate"))
-            f.write(assistant([{"type": "tool_use", "id": "toolu_sub", "name": "Agent",
-                                "input": {"description": "Research topic", "subagent_type": "Explore", "prompt": "go"}}]))
-        folder = os.path.join(runner.claude_project_dir(self.cwd), sid, "subagents")
-        os.makedirs(folder, exist_ok=True)
-        with open(os.path.join(folder, "agent-sub1.meta.json"), "w") as f:
-            json.dump({"description": "Research topic", "agentType": "Explore"}, f)
-        with open(os.path.join(folder, "agent-sub1.jsonl"), "w") as f:
-            f.write(user("go"))
-        s.read_db()
-        self.store.sessions[sid] = s
-        return s
-
-    def test_worker_with_subagents_uses_coordinator_swarm_not_self(self):
-        coord_id = "coord-1111"
-        worker_id = "worker-2222"
-        coord = runner.ClaudeSession(coord_id, self.cwd)
-        self.store.sessions[coord_id] = coord
-        worker = self._make_claude_with_subagent(worker_id)
-        self.store.swarms[coord_id] = {
-            "title": "Lead",
-            "members": {"file-home": {"conversation_id": worker_id, "archived": False}},
-            "board": [],
-            "board_ver": 0,
-        }
-        self.store.swarm_of[worker_id] = coord_id
-
-        detail, _, _ = worker.page(limit=20, include_swarm=True)
-        self.assertEqual(detail["swarm"], coord_id)
-        self.assertEqual(detail["swarm_detail"]["id"], coord_id)
-        sub_members = [m for m in detail["swarm_detail"]["members"] if m.get("kind") == "subagent"]
-        self.assertEqual(len(sub_members), 1)
-        self.assertEqual(sub_members[0]["parent"], "file-home")
-
-        emitted = []
-        old_emit = runner.EVENTS.emit
-        runner.EVENTS.emit = lambda kind, **kw: emitted.append((kind, kw))
-        try:
-            self.store.emit_swarms(quiet=False)
-        finally:
-            runner.EVENTS.emit = old_emit
-        swarm_ids = {kw.get("id") or (kw.get("swarm") or {}).get("id") for _, kw in emitted}
-        self.assertIn(coord_id, swarm_ids)
-        self.assertNotIn(worker_id, swarm_ids)
-
-    def test_standalone_chat_with_subagents_still_gets_own_swarm(self):
-        chat_id = "chat-3333"
-        chat = self._make_claude_with_subagent(chat_id)
-        detail, _, _ = chat.page(limit=20, include_swarm=True)
-        self.assertIsNone(detail["swarm"])
-        self.assertEqual(detail["swarm_detail"]["id"], chat_id)
-        self.assertEqual(len(detail["swarm_detail"]["members"]), 1)
-
-
-class SpawnedWorkerNoRecentFlashTest(unittest.TestCase):
-    """Newly spawned workers carry swarm/worker/title/pinned from frame 1 so they never flash
-    in the sidebar's top-level Recent list before swarmd's members.json arrives."""
+class _ClaudeStoreTestBase(unittest.TestCase):
+    """Shared temp store setup for Claude session movement tests."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -902,13 +953,11 @@ class SpawnedWorkerNoRecentFlashTest(unittest.TestCase):
         self.old_org = runner.ORGANIZE
         self.old_claude_sessions = runner.CLAUDE_SESSIONS
         self.old_board_sessions = runner.BOARD_SESSIONS
-        self.old_groups = runner.GROUPS
         self.old_claude_get = runner.CLAUDE.get
         runner.CLAUDE_PROJECTS = os.path.join(self.tmp.name, "projects")
         runner.ORGANIZE = os.path.join(self.tmp.name, "organize.json")
         runner.CLAUDE_SESSIONS = os.path.join(self.tmp.name, "claude.json")
         runner.BOARD_SESSIONS = os.path.join(self.tmp.name, "board.json")
-        runner.GROUPS = os.path.join(self.tmp.name, "groups.json")
         self.cwd = os.path.realpath(os.path.join(self.tmp.name, "work"))
         os.makedirs(self.cwd, exist_ok=True)
         os.makedirs(runner.claude_project_dir(self.cwd), exist_ok=True)
@@ -930,7 +979,6 @@ class SpawnedWorkerNoRecentFlashTest(unittest.TestCase):
 
     def tearDown(self):
         runner.CLAUDE.get = self.old_claude_get
-        runner.GROUPS = self.old_groups
         runner.BOARD_SESSIONS = self.old_board_sessions
         runner.CLAUDE_SESSIONS = self.old_claude_sessions
         runner.ORGANIZE = self.old_org
@@ -938,74 +986,8 @@ class SpawnedWorkerNoRecentFlashTest(unittest.TestCase):
         runner.CLAUDE_PROJECTS = self.old_projects
         self.tmp.cleanup()
 
-    def test_unpinned_and_pinned_workers_never_enter_top_level_recent(self):
-        coord = self.store.new_claude_session("hi", self.cwd)
-        coord_id = coord.id
-        self.assertEqual([r["id"] for r in self.store.listed()], [coord_id])
 
-        # Unpinned worker spawned under coord: immediately role=worker, never in listed()
-        w1 = self.store.new_claude_session(
-            "brief", self.cwd, agent="bg-worker", by="brief",
-            swarm=coord_id, worker=True, title="后台任务", pinned=False,
-        )
-        self.assertEqual(w1.role, "worker")
-        self.assertEqual(w1.summary()["swarm"], coord_id)
-        self.assertEqual([r["id"] for r in self.store.listed()], [coord_id])
-        self.assertEqual(coord.summary()["pinned_workers"], [])
-
-        # Pinned worker spawned under coord: never in listed(), immediately in coord's pinned_workers
-        w2 = self.store.new_claude_session(
-            "brief", self.cwd, agent="pin-worker", by="brief",
-            swarm=coord_id, worker=True, title="置顶任务", pinned=True,
-        )
-        self.assertEqual(w2.role, "worker")
-        self.assertEqual(w2.summary()["swarm"], coord_id)
-        self.assertEqual([r["id"] for r in self.store.listed()], [coord_id])
-        pins = coord.summary()["pinned_workers"]
-        self.assertEqual([(p["id"], p["name"]) for p in pins], [(w2.id, "置顶任务")])
-
-        # Worker without known lead session yet (worker=True, swarm=None): still hidden from Recent
-        w3 = self.store.new_claude_session(
-            "brief", self.cwd, agent="early-worker", by="brief",
-            swarm=None, worker=True, title="早产任务", pinned=False,
-        )
-        self.assertEqual(w3.role, "worker")
-        self.assertEqual([r["id"] for r in self.store.listed()], [coord_id])
-
-        # Once swarmd's show_group + scan lands, graduation keeps exact same single pinned entry
-        self.store.show_group({
-            "session": coord_id,
-            "name": "lead",
-            "members": [
-                {"name": "bg-worker", "session": w1.id, "display_name": "后台任务"},
-                {"name": "pin-worker", "session": w2.id, "display_name": "置顶任务"},
-            ],
-            "posts": [],
-        })
-        self.store.scan()
-        self.assertNotIn(w1.id, self.store.spawned_workers)
-        self.assertNotIn(w2.id, self.store.spawned_workers)
-        self.assertEqual([r["id"] for r in self.store.listed()], [coord_id])
-        pins_after = coord.summary()["pinned_workers"]
-        self.assertEqual([(p["id"], p["name"]) for p in pins_after], [(w2.id, "置顶任务")])
-
-
-    def test_worker_on_another_machine_is_pinned_from_swarmd(self):
-        # The worker's own machine keeps its pin; this one (the lead's) only hears of it through swarmd's members.
-        coord = self.store.new_claude_session("hi", self.cwd)
-        remote = "16e83b00-59d5-4eb6-ae6c-968c4f2f483f"
-        show = lambda pinned: self.store.show_group({  # noqa: E731
-            "session": coord.id, "name": "lead", "posts": [],
-            "members": [{"name": "far", "session": remote, "display_name": "Far", **({"pinned": pinned} if pinned else {})}],
-        })
-        show(1796284099.89)
-        self.store.scan()
-        self.assertEqual([(p["id"], p["name"]) for p in coord.summary()["pinned_workers"]], [(remote, "Far")])
-        show(None)
-        self.store.scan()
-        self.assertEqual(coord.summary()["pinned_workers"], [])
-
-class ClaudeMoveTest(SpawnedWorkerNoRecentFlashTest):
+class ClaudeMoveTest(_ClaudeStoreTestBase):
     """A conversation carried to another folder (or machine): export, import, then the old copy is set aside."""
 
     def test_export_import_with_tilde_paths(self):
@@ -1066,7 +1048,6 @@ class ClaudeAccountSwitchTest(unittest.TestCase):
         self.old_org = runner.ORGANIZE
         self.old_claude_sessions = runner.CLAUDE_SESSIONS
         self.old_board_sessions = runner.BOARD_SESSIONS
-        self.old_groups = runner.GROUPS
         self.old_accounts_file = runner.CLAUDE_ACCOUNTS_FILE
         self.old_claude_get = runner.CLAUDE.get
         self.old_claude_by_account = dict(runner.CLAUDE.by_account)
@@ -1075,7 +1056,6 @@ class ClaudeAccountSwitchTest(unittest.TestCase):
         runner.ORGANIZE = os.path.join(self.tmp.name, "organize.json")
         runner.CLAUDE_SESSIONS = os.path.join(self.tmp.name, "claude.json")
         runner.BOARD_SESSIONS = os.path.join(self.tmp.name, "board.json")
-        runner.GROUPS = os.path.join(self.tmp.name, "groups.json")
         runner.CLAUDE_ACCOUNTS_FILE = os.path.join(self.tmp.name, "claude-accounts.json")
         with open(runner.CLAUDE_ACCOUNTS_FILE, "w") as f:
             json.dump([
@@ -1137,7 +1117,6 @@ class ClaudeAccountSwitchTest(unittest.TestCase):
         runner.CLAUDE.by_account.clear()
         runner.CLAUDE.by_account.update(self.old_claude_by_account)
         runner.CLAUDE_ACCOUNTS_FILE = self.old_accounts_file
-        runner.GROUPS = self.old_groups
         runner.BOARD_SESSIONS = self.old_board_sessions
         runner.CLAUDE_SESSIONS = self.old_claude_sessions
         runner.ORGANIZE = self.old_org
@@ -1208,7 +1187,6 @@ class ClaudeResumeModelTest(unittest.TestCase):
         self.old_org = runner.ORGANIZE
         self.old_claude_sessions = runner.CLAUDE_SESSIONS
         self.old_board_sessions = runner.BOARD_SESSIONS
-        self.old_groups = runner.GROUPS
         self.old_accounts_file = runner.CLAUDE_ACCOUNTS_FILE
         self.old_claude_get = runner.CLAUDE.get
         self.old_claude_by_account = dict(runner.CLAUDE.by_account)
@@ -1217,7 +1195,6 @@ class ClaudeResumeModelTest(unittest.TestCase):
         runner.ORGANIZE = os.path.join(self.tmp.name, "organize.json")
         runner.CLAUDE_SESSIONS = os.path.join(self.tmp.name, "claude.json")
         runner.BOARD_SESSIONS = os.path.join(self.tmp.name, "board.json")
-        runner.GROUPS = os.path.join(self.tmp.name, "groups.json")
         runner.CLAUDE_ACCOUNTS_FILE = os.path.join(self.tmp.name, "claude-accounts.json")
         with open(runner.CLAUDE_ACCOUNTS_FILE, "w") as f:
             json.dump([{"id": "claude-code", "name": "Claude Code", "dir": None}], f)
@@ -1310,7 +1287,6 @@ class ClaudeResumeModelTest(unittest.TestCase):
         runner.CLAUDE.by_account.clear()
         runner.CLAUDE.by_account.update(self.old_claude_by_account)
         runner.CLAUDE_ACCOUNTS_FILE = self.old_accounts_file
-        runner.GROUPS = self.old_groups
         runner.BOARD_SESSIONS = self.old_board_sessions
         runner.CLAUDE_SESSIONS = self.old_claude_sessions
         runner.ORGANIZE = self.old_org
@@ -1355,31 +1331,19 @@ class ClaudeResumeModelTest(unittest.TestCase):
             ("session/set_config_option", "model", "haiku"),
         ])
 
-    def test_resume_after_runner_restart_uses_persisted_model_and_legacy_member_model(self):
+    def test_resume_after_runner_restart_uses_persisted_model(self):
         s = self.store.new_claude_session("", self.cwd, model="haiku", engine="claude-code")
-        legacy_sid = "44444444-4444-4444-4444-000000000001"
         with open(runner.CLAUDE_SESSIONS) as f:
             saved = json.load(f)
         self.assertEqual(saved[s.id]["model"], "haiku")
-        # Legacy entry from before model persistence, whose model lives in swarm members.json.
-        saved[legacy_sid] = {"cwd": self.cwd, "created": runner.now()}
-        with open(runner.CLAUDE_SESSIONS, "w") as f:
-            json.dump(saved, f)
 
         restarted = runner.Store()
         runner.STORE = restarted
-        restarted.swarm_of[legacy_sid] = "coord-1"
-        restarted.swarms["coord-1"] = {"members": {"release": {"conversation_id": legacy_sid, "model": "sonnet@high"}}}
 
         s1 = restarted.get(s.id, "claude")
-        s2 = restarted.get(legacy_sid, "claude")
         self.calls.clear()
         restarted.ensure_loaded(s1)
-        restarted.ensure_loaded(s2)
         self.assertEqual(s1.model, "haiku")
-        self.assertEqual(s2.model, "sonnet@high")
-        with open(runner.CLAUDE_SESSIONS) as f:
-            self.assertEqual(json.load(f)[legacy_sid]["model"], "sonnet@high")
 
     def test_resume_set_model_failure_does_not_overwrite_model_to_opus(self):
         s = self.store.new_claude_session("", self.cwd, model="haiku", engine="claude-code")
@@ -1423,6 +1387,226 @@ class ClaudeResumeModelTest(unittest.TestCase):
         self.assertIn({"configId": "model", "value": "claude-opus-5"}, resume["configOptions"])
         self.assertFalse(any(o.get("configId") == "effort" for o in resume["configOptions"]))
 
+    def test_claude_compact_at_extra_args_and_reload_on_change(self):
+        # Default (unset) passes unified 500k default via extraArgs.
+        s0 = self.store.new_claude_session("", self.cwd, model="sonnet@high", engine="claude-code")
+        new0 = next(p for m, p in self.calls if m == "session/new")
+        self.assertEqual(new0["_meta"]["claudeCode"]["options"]["extraArgs"], {"autocompact": "500000"})
+        self.assertEqual(self.store.compact_at_of(s0.id), 500000)
+
+        # Explicit compact_at within [350k, 800k] passes native --autocompact <tokens> via extraArgs.
+        self.calls.clear()
+        s1 = self.store.new_claude_session("", self.cwd, model="sonnet@medium", engine="claude-code", compact_at=400000)
+        new1 = next(p for m, p in self.calls if m == "session/new")
+        self.assertEqual(new1["_meta"]["claudeCode"]["options"]["extraArgs"], {"autocompact": "400000"})
+        self.assertEqual(self.store.compact_at_of(s1.id), 400000)
+
+        # Out-of-range values clamp into [350k, 800k]; 0 resets to default 500k.
+        self.assertEqual(
+            runner.claude_session_meta(50000)["claudeCode"]["options"]["extraArgs"],
+            {"autocompact": "350000"},
+        )
+        self.assertEqual(
+            runner.claude_session_meta(150000)["claudeCode"]["options"]["extraArgs"],
+            {"autocompact": "350000"},
+        )
+        self.assertEqual(
+            runner.claude_session_meta(1200000)["claudeCode"]["options"]["extraArgs"],
+            {"autocompact": "800000"},
+        )
+        self.assertEqual(
+            runner.claude_session_meta(0)["claudeCode"]["options"]["extraArgs"],
+            {"autocompact": "500000"},
+        )
+
+        # Smaller-window model (haiku, 200k window) safely caps threshold to int(window * 0.8) = 160000.
+        self.calls.clear()
+        s_haiku = self.store.new_claude_session("", self.cwd, model="haiku", engine="claude-code", compact_at=500000)
+        new_h = next(p for m, p in self.calls if m == "session/new")
+        self.assertEqual(new_h["_meta"]["claudeCode"]["options"]["extraArgs"], {"autocompact": "160000"})
+        self.assertEqual(self.store.compact_at_of(s_haiku.id), 500000)
+
+        # Updating compact_at via board_directory while idle closes the session so next ensure_loaded resumes with new value.
+        self.calls.clear()
+        self.store.board_directory({"agents": {"w1": {"session": s1.id, "compact_at": 650000}}})
+        self.assertFalse(s1.loaded)
+        self.assertTrue(any(m == "session/close" and p.get("sessionId") == s1.id for m, p in self.calls))
+        self.calls.clear()
+        self.store.ensure_loaded(s1)
+        resume1 = next(p for m, p in self.calls if m == "session/resume")
+        self.assertEqual(resume1["_meta"]["claudeCode"]["options"]["extraArgs"], {"autocompact": "650000"})
+
+        # Updating compact_at to 0 while in a turn does not interrupt; marks stale and re-resumes at default 500k when idle.
+        self.calls.clear()
+        s1.turn = True
+        self.store.set_compact_at(s1.id, 0)
+        self.assertTrue(s1.loaded)
+        self.assertTrue(s1._compact_at_stale)
+        self.assertEqual(self.calls, [])
+        s1.turn = False
+        self.store.ensure_loaded(s1)
+        self.assertTrue(any(m == "session/close" and p.get("sessionId") == s1.id for m, p in self.calls))
+        resume2 = next(p for m, p in self.calls if m == "session/resume")
+        self.assertEqual(resume2["_meta"]["claudeCode"]["options"]["extraArgs"], {"autocompact": "500000"})
+        self.assertFalse(s1._compact_at_stale)
 
 
 
+
+
+
+
+class GatewayAccountTest(unittest.TestCase):
+    """Claude Code on another provider's model through the LLM gateway (Kimi, GLM)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        home = self.tmp.name
+        self.home = home
+        os.makedirs(os.path.join(home, ".claude", "rules"))
+        os.makedirs(os.path.join(home, ".claude", "projects"))
+        os.makedirs(os.path.join(home, ".claude", "skills", "mine"))
+        os.makedirs(os.path.join(home, "personal-wiki"))
+        os.makedirs(os.path.join(home, ".local", "share", "agentix", "wiki-claude"))
+        with open(os.path.join(home, ".claude", ".credentials.json"), "w") as f:
+            f.write("{}")
+        for i, name in enumerate(runner.wiki.RESIDENT):
+            open(os.path.join(home, "personal-wiki", name), "w").close()
+            filtered = os.path.join(home, ".local", "share", "agentix", "wiki-claude", name)
+            open(filtered, "w").close()
+            os.symlink(filtered, os.path.join(home, ".claude", "rules", "wiki-%d-%s" % (i, name)))
+        os.symlink("/somewhere/PRINCIPLES.md", os.path.join(home, ".claude", "rules", "principles.md"))
+        plugin = os.path.join(home, ".claude", "plugins", "cache", runner.shared.MARKETPLACE, "acme-work", "1.0.0")
+        os.makedirs(os.path.join(plugin, "skills", "work-docs"))
+        with open(os.path.join(plugin, ".mcp.json"), "w") as f:
+            json.dump({"mcpServers": {"work": {"type": "http", "url": "https://example.test/mcp/k"}}}, f)
+        with open(os.path.join(home, ".claude", "plugins", "installed_plugins.json"), "w") as f:
+            json.dump({"plugins": {"acme-work@" + runner.shared.MARKETPLACE: [{"scope": "user", "installPath": plugin}]}}, f)
+        cfg = os.path.join(home, "claude-accounts.json")
+        with open(cfg, "w") as f:
+            json.dump([
+                {"id": "claude-code", "name": "Claude Code 1", "dir": os.path.join(home, "slot1")},
+                {"id": "claude-kimi", "name": "Kimi K3.1 Pro", "gateway": {
+                    "base_url": "https://gw.test/litellm/p/agentix", "key_env": "TEST_GATEWAY_KEY",
+                    "model": "gateway/kimi-k3.1-pro", "context": 1000000}},
+            ], f)
+        self.patches = [
+            mock.patch.object(runner, "CLAUDE_ACCOUNTS_FILE", cfg),
+            mock.patch.object(runner, "HOME", home),
+            mock.patch.object(runner, "GATEWAY_HOME", os.path.join(home, ".claude-gateway")),
+            mock.patch.object(runner, "GATEWAY_PLUGINS", ("acme-work",)),
+            mock.patch.object(runner, "_load_dotenv", return_value={"TEST_GATEWAY_KEY": "sk-gw",
+                                                                   "ANTHROPIC_BASE_URL": "https://leak.test"}),
+        ]
+        for p in self.patches:
+            p.start()
+
+    def tearDown(self):
+        for p in reversed(self.patches):
+            p.stop()
+        self.tmp.cleanup()
+
+    def test_gateway_env_routes_every_alias_and_carries_no_claude_login(self):
+        env = runner.claude_env("claude-kimi")
+        self.assertEqual(env["ANTHROPIC_BASE_URL"], "https://gw.test/litellm/p/agentix")
+        self.assertEqual(env["ANTHROPIC_AUTH_TOKEN"], "sk-gw")
+        self.assertEqual(env["ANTHROPIC_API_KEY"], "")
+        for family in ("OPUS", "SONNET", "HAIKU", "FABLE"):
+            self.assertEqual(env["ANTHROPIC_DEFAULT_%s_MODEL" % family], "gateway/kimi-k3.1-pro")
+        self.assertEqual(env["CLAUDE_CODE_SUBAGENT_MODEL"], "gateway/kimi-k3.1-pro")
+        self.assertEqual(env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"], "1000000")
+        self.assertEqual(env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"], "1")
+        self.assertEqual(env["CLAUDE_CONFIG_DIR"], os.path.join(self.home, ".claude-gateway"))
+        self.assertNotIn("CLAUDE_SECURESTORAGE_CONFIG_DIR", env)
+        self.assertNotIn("CLAUDE_CODE_OAUTH_TOKEN", env)
+
+    def test_claude_accounts_never_get_gateway_routing(self):
+        env = runner.claude_env("claude-code")
+        for name in ("ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CONFIG_DIR", "ANTHROPIC_DEFAULT_OPUS_MODEL"):
+            self.assertNotIn(name, env)
+
+    def test_missing_gateway_key_refuses_to_start(self):
+        with mock.patch.object(runner, "_load_dotenv", return_value={}):
+            with self.assertRaises(runner.AcpError):
+                runner.claude_env("claude-kimi")
+
+    def test_gateway_home_has_unfiltered_wiki_shared_transcripts_and_no_credentials(self):
+        root = runner.gateway_home()
+        self.assertEqual(os.readlink(os.path.join(root, "projects")), os.path.join(self.home, ".claude", "projects"))
+        self.assertFalse(os.path.lexists(os.path.join(root, ".credentials.json")))
+        for i, name in enumerate(runner.wiki.RESIDENT):
+            link = os.path.join(root, "rules", "wiki-%d-%s" % (i, name))
+            self.assertEqual(os.readlink(link), os.path.join(self.home, "personal-wiki", name))
+            # Claude accounts keep the filtered copy.
+            self.assertIn("wiki-claude", os.readlink(os.path.join(self.home, ".claude", "rules", "wiki-%d-%s" % (i, name))))
+        self.assertEqual(os.readlink(os.path.join(root, "rules", "principles.md")), os.path.join(self.home, ".claude", "rules", "principles.md"))
+        self.assertTrue(os.path.islink(os.path.join(root, "skills", "mine")))
+        self.assertTrue(os.readlink(os.path.join(root, "skills", "work-docs")).endswith("skills/work-docs"))
+        self.assertEqual(runner.gateway_home(), root)  # idempotent
+
+    def test_gateway_home_shares_transcripts_before_claude_code_ever_ran(self):
+        # A fresh machine: no ~/.claude/projects yet. The gateway account must still write its transcripts where
+        # `claude_session_of` looks, or its board calls cannot be traced to the conversation.
+        shutil.rmtree(os.path.join(self.home, ".claude", "projects"), ignore_errors=True)
+        root = runner.gateway_home()
+        self.assertEqual(os.readlink(os.path.join(root, "projects")), os.path.join(self.home, ".claude", "projects"))
+        self.assertTrue(os.path.isdir(os.path.join(self.home, ".claude", "projects")))
+
+    def test_gateway_wiki_survives_native_claude_migration(self):
+        home = Path(self.home)
+        wiki = home / "personal-wiki"
+        subprocess.run(["git", "init", "-q", str(wiki)], check=True)
+        subprocess.run(["git", "-C", str(wiki), "remote", "add", "origin", runner.wiki.ORIGIN], check=True)
+        for name in runner.wiki.RESIDENT:
+            (wiki / name).write_text(f"- public-{name}\n- gpu-notes/private.md\n")
+        root = Path(runner.gateway_home())
+        subprocess.run([sys.executable, runner.wiki.__file__, "--cold"],
+                       env={**os.environ, "HOME": self.home}, check=True, timeout=10)
+        self.assertFalse(list((home / ".claude/rules").glob("wiki-*.md")))
+        runner.gateway_home()
+        for i, name in enumerate(runner.wiki.RESIDENT):
+            self.assertEqual((root / "rules" / f"wiki-{i}-{name}").resolve(), (wiki / name).resolve())
+        for account in ("claude-kimi", "claude-code"):
+            acp = runner.Acp(None, None, kind="claude", account=account)
+            for method in ("session/new", "session/resume"):
+                params = {"_meta": {"claudeCode": {"options": {"extraArgs": {}}}}}
+                sender, receiver = socket.socketpair()
+                with sender, receiver:
+                    acp.sock = sender
+                    receiver.settimeout(2)
+                    # Capture the outbound frame without a model or a response.
+                    with self.assertRaisesRegex(runner.AcpError, "timed out"):
+                        acp.call(method, params, ready=False, timeout=0)
+                    frame = json.loads(receiver.recv(65536))["params"]
+                if account == "claude-kimi":
+                    self.assertNotIn("systemPrompt", frame)
+                else:
+                    prompt = json.dumps(frame["systemPrompt"])
+                    self.assertEqual(prompt.count("public-"), 4)
+                    if (runner.wiki.INFRA / "plugins/memory/skills/memory/scripts/claude_filter.py").exists():
+                        self.assertNotIn("gpu-notes", prompt)
+
+    def test_gateway_sessions_get_the_gateway_plugins_mcp_and_claude_ones_do_not(self):
+        names = [m["name"] for m in runner.account_mcp_servers("claude-kimi")]
+        self.assertIn("work", names)
+        self.assertNotIn("work", [m["name"] for m in runner.account_mcp_servers("claude-code")])
+
+    def test_engines_meta_gives_gateway_its_own_family_and_models(self):
+        meta = {e["id"]: e for e in runner.claude_engines_meta()}
+        self.assertEqual(meta["claude-code"]["family"], "claude-code")
+        self.assertEqual(meta["claude-kimi"]["family"], "claude-kimi")
+        self.assertEqual(meta["claude-kimi"]["model"], "opus@high")
+        self.assertIn({"id": "opus@xhigh", "name": "Kimi K3.1 Pro (Xhigh)"}, meta["claude-kimi"]["models"])
+        self.assertEqual(runner.gateway_model("claude-opus-5"), "opus@high")
+        self.assertEqual(runner.gateway_model("opus@low"), "opus@low")
+
+    def test_no_in_place_switch_between_claude_and_gateway(self):
+        store = runner.Store.__new__(runner.Store)
+        store.lock = threading.Lock()
+        store.claude = {}
+        s = runner.ClaudeSession("sid-1", self.home)
+        s.account = "claude-code"
+        with mock.patch.object(store, "_in_turn", return_value=False, create=True):
+            with self.assertRaises(ValueError):
+                store.switch_claude_account(s, "claude-kimi")
+        self.assertEqual(s.account, "claude-code")

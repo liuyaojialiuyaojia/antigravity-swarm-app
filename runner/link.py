@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
-"""The runner's link to swarmd, the cloud side of Agentix (https://agentix.example.com).
+"""The runner's link to swarmd, the hub of Agentix.
 
 runner.py starts it as a thread when this machine has a key (~/.config/agentix/runner.key) and a name
-(~/.config/agentix/machine, written by install.sh). It dials out (wss://agentix.example.com/exec/<machine>) and does
+(~/.config/agentix/machine, written by install.sh). It dials out (<hub>/exec/<machine>) and does
 what swarmd says, through the runner's own /v1 API on localhost:
 
 - `send` gives an agent's conversation its next input (creating the conversation on the first turn) and
   reports what the transcript gains as steps, until the conversation rests; `cancel` stops it.
-- `swarm` is a group led by a conversation here, which the runner shows as that conversation's swarm.
 - `http` is one of the app's /v1 requests, answered as it streams.
 
 Every ten minutes it copies what changed in this machine's conversations to swarmd (uplink.py).
@@ -37,35 +36,42 @@ import services
 import state
 
 HOME = os.path.expanduser("~")
-
-
-def _ws_url(raw):
-    raw = (raw or "").strip().rstrip("/")
-    if raw.startswith("https://"):
-        return "wss://" + raw[8:]
-    if raw.startswith("http://"):
-        return "ws://" + raw[7:]
-    return raw
-
-
-SWARMD = _ws_url(shared.swarmd_url())
+SWARMD = os.environ.get("AGENTIX_SWARMD") or shared.SWARMD.replace("https://", "wss://", 1).replace("http://", "ws://", 1)
 UPLINK = os.path.join(os.path.dirname(os.path.abspath(__file__)), "uplink.py")
 BOOTSTRAP = "/opt/agentix/bootstrap.py"
 # One instance of an environment (a container) says which: the everyday one is the default machine new conversations
-# start on; an on-demand fallback hands off when it comes back.
+# start on; the one swarmd starts in Cloudflare when that is gone is on demand and hands off when it comes back.
 INSTANCE = os.environ.get("AGENTIX_INSTANCE", "")  # "default", "on_demand" or empty for an ordinary machine
 LOCAL = ("127.0.0.1", int(os.environ.get("RUNNER_PORT") or 41120))  # the runner's own /v1 API
-RUNNER_TOKEN = os.environ.get("RUNNER_TOKEN") or ""
 # What an engine offers until its first conversation on this machine reports the real list.
 FALLBACK = {
-    "antigravity": {"models": ["gemini-4-neon-high", "gemini-4-neon-low"], "default": "gemini-4-neon-high"},
-    "claude-code": {"models": ["default", "opus", "sonnet", "haiku"], "default": "default"},
+    "antigravity": {"models": ["gemini-4-neon-high", "gemini-4-neon-low"], "default": "gemini-4-neon-high", "family": "antigravity"},
+    "claude-code": {"models": ["default", "opus", "sonnet", "haiku"], "default": "default", "family": "claude-code"},
+    "codex": {"models": ["gpt-6.3-astra@high", "gpt-6.2-sol@high", "gpt-6.1-terra@high", "gpt-6-luna@high"], "default": "gpt-6.3-astra@high", "family": "codex"},
 }
 STEP_LIMIT = 200_000  # characters of one step sent to swarmd
 BATCH = 0.5  # seconds of an event stream sent to swarmd as one message
 # An event stream's keepalives and its opening padding: events of comment (": ...") and retry lines only. Data lines
 # are JSON on one line, so a blank line never appears inside one.
 KEEPALIVE = re.compile(rb"(?m)^(?:(?::|retry:)[^\n]*\n)+\n")
+
+
+# Set when the runner starts shutting down (SIGUSR1 in-place restart or SIGTERM stop): the link stops speaking to
+# swarmd and stops following conversations immediately so in-flight turns are handed off to the next runner cleanly.
+HALTED = threading.Event()
+_ACTIVE = None
+
+
+class _Halted(Exception):
+    """Raised inside local polling/RPC loops once the runner starts shutting down."""
+
+
+def halt():
+    """Immediately silence the swarmd link and close its WebSocket before runner exit."""
+    HALTED.set()
+    active = _ACTIVE
+    if active is not None:
+        active.halt()
 
 
 def log(*parts):
@@ -193,27 +199,32 @@ def ask(method, path, body=None):
     connection drops after it was sent; a POST then raises, since it may have been carried out."""
     deadline = time.monotonic() + REACH
     while True:
+        if HALTED.is_set():
+            raise _Halted()
         conn = http.client.HTTPConnection(*LOCAL, timeout=300)
         try:
             conn.connect()
         except OSError as e:
             conn.close()
+            if HALTED.is_set():
+                raise _Halted()
             if time.monotonic() > deadline:
                 raise Unreached(*e.args) from e
-            time.sleep(0.5)
+            if HALTED.wait(0.5):
+                raise _Halted()
             continue
         try:
-            hdrs = {"Content-Type": "application/json"}
-            if RUNNER_TOKEN:
-                hdrs["Authorization"] = "Bearer " + RUNNER_TOKEN
-            conn.request(method, path, body=json.dumps(body) if body is not None else None, headers=hdrs)
+            conn.request(method, path, body=json.dumps(body) if body is not None else None, headers={"Content-Type": "application/json"})
             response = conn.getresponse()
             data = json.loads(response.read() or b"{}")
             break
         except (ConnectionError, http.client.RemoteDisconnected):
+            if HALTED.is_set():
+                raise _Halted()
             if method != "GET" or time.monotonic() > deadline:
                 raise
-            time.sleep(0.5)
+            if HALTED.wait(0.5):
+                raise _Halted()
         finally:
             conn.close()
     if response.status == 503:
@@ -245,6 +256,10 @@ def _bootstrap_script():
 
 def step_text(item):
     """A transcript item as the text of a step."""
+    # A pending block may become the final reply with the same id and text.
+    # Do not mark that reply as already reported while it is still folded.
+    if item["kind"] == "commentary":
+        return ""
     if item["kind"] != "tool":
         return item.get("text") or ""
     tool = item.get("tool") or {}
@@ -272,8 +287,55 @@ class Link:
         self._reconcile_running = False
         self._reconcile_pending = False
         self._reconcile_version = None
+        self.halted = threading.Event()
+        self.loop = None
+        self._tasks = []
+
+    def _halted(self):
+        return self.halted.is_set() or HALTED.is_set()
+
+    def halt(self):
+        """Stop talking to swarmd and drop the WebSocket immediately so nothing goes out while the runner exits."""
+        self.halted.set()
+        loop = self.loop
+        if loop is not None and not loop.is_closed():
+            done = threading.Event()
+
+            def _stop():
+                try:
+                    self.backlog.clear()
+                    self.aborted |= self.carrying
+                    sock, self.socket = self.socket, None
+                    if sock is not None:
+                        sock.close()
+                    for task in list(self._tasks):
+                        task.cancel()
+                    if hasattr(self, "wake"):
+                        self.wake.set()
+                finally:
+                    done.set()
+
+            try:
+                on_loop = asyncio.get_running_loop() is loop
+            except RuntimeError:
+                on_loop = False
+            if on_loop:
+                _stop()
+            else:
+                try:
+                    loop.call_soon_threadsafe(_stop)
+                    done.wait(0.5)
+                except RuntimeError:
+                    pass
+        else:
+            self.backlog.clear()
+            sock, self.socket = self.socket, None
+            if sock is not None:
+                sock.close()
 
     def out(self, message):
+        if self._halted():
+            return
         self.backlog.append(json.dumps(message, ensure_ascii=False))
         self.wake.set()
 
@@ -281,8 +343,41 @@ class Link:
         """The engines this machine has and their models: the runner's lists, or FALLBACK until it has them."""
         meta = ask("GET", "/v1/meta")
         found = {}
-        listed = [m["id"] for m in meta.get("models") or []]
+
+        def _extra(eng):
+            ex = {}
+            for k in ("family", "account_id", "email", "name"):
+                if eng.get(k):
+                    ex["label" if k == "name" else k] = eng[k]
+            return ex
+
+        unified = meta.get("engines")
         has_agy = os.path.exists(os.path.join(HOME, ".local", "bin", "agy"))
+        has_claude = os.path.exists(os.path.join(HOME, ".local", "bin", "claude"))
+        has_codex = (
+            os.path.exists(os.path.join(HOME, ".local", "share", "agentix", "codex-acp", "node_modules", ".bin", "codex-acp"))
+            or os.path.exists(os.path.join(HOME, ".local", "bin", "codex"))
+        )
+        if isinstance(unified, list) and unified:
+            for eng in unified:
+                eid = eng.get("id")
+                if not eid:
+                    continue
+                fam = (eng.get("family") or "").strip().lower()
+                if not fam:
+                    fam = "claude-code" if eid.startswith("claude") else ("codex" if eid.startswith("codex") else "antigravity")
+                e_listed = [m["id"] for m in eng.get("models") or []]
+                if e_listed:
+                    found[eid] = {"models": e_listed, "default": eng.get("model") or e_listed[0], **_extra(eng)}
+                elif fam == "antigravity" and has_agy:
+                    found[eid] = {**FALLBACK["antigravity"], **_extra(eng)}
+                elif fam == "claude-code" and has_claude:
+                    found[eid] = {**FALLBACK["claude-code"], **_extra(eng)}
+                elif fam == "codex" and has_codex:
+                    found[eid] = {**FALLBACK["codex"], **_extra(eng)}
+            return found
+
+        listed = [m["id"] for m in meta.get("models") or []]
         agy_engines = meta.get("agyEngines")
         if isinstance(agy_engines, list) and agy_engines:
             for eng in agy_engines:
@@ -291,30 +386,29 @@ class Link:
                     continue
                 a_listed = [m["id"] for m in eng.get("models") or []]
                 if a_listed:
-                    found[eid] = {"models": a_listed, "default": eng.get("model") or a_listed[0]}
+                    found[eid] = {"models": a_listed, "default": eng.get("model") or a_listed[0], **_extra(eng)}
                 elif has_agy:
-                    found[eid] = FALLBACK["antigravity"]
+                    found[eid] = {**FALLBACK["antigravity"], **_extra(eng)}
         elif listed:
-            found["antigravity"] = {"models": listed, "default": meta.get("model") or listed[0]}
+            found["antigravity"] = {"models": listed, "default": meta.get("model") or listed[0], "family": "antigravity"}
         elif has_agy:
             found["antigravity"] = FALLBACK["antigravity"]
         claude_engines = meta.get("claudeEngines")
         if isinstance(claude_engines, list) and claude_engines:
-            has_claude = os.path.exists(os.path.join(HOME, ".local", "bin", "claude"))
             for eng in claude_engines:
                 eid = eng.get("id")
                 if not eid:
                     continue
                 c_listed = [m["id"] for m in eng.get("models") or []]
                 if c_listed:
-                    found[eid] = {"models": c_listed, "default": eng.get("model") or c_listed[0]}
+                    found[eid] = {"models": c_listed, "default": eng.get("model") or c_listed[0], **_extra(eng)}
                 elif has_claude:
-                    found[eid] = FALLBACK["claude-code"]
+                    found[eid] = {**FALLBACK["claude-code"], **_extra(eng)}
         else:
             c_listed = [m["id"] for m in meta.get("claudeModels") or []]
             if c_listed:
                 found["claude-code"] = {"models": c_listed, "default": meta.get("claudeModel") or c_listed[0]}
-            elif os.path.exists(os.path.join(HOME, ".local", "bin", "claude")):
+            elif has_claude:
                 found["claude-code"] = FALLBACK["claude-code"]
         return found
 
@@ -324,12 +418,13 @@ class Link:
         try:
             board = ask("GET", "/v1/board")
         except Exception:
-            return
+            return []
         ours = {turn.session_id for turn in list(self.turns.values())}
         for sid in board.get("working") or []:
             if sid not in ours and sid not in self.own:
                 self.own[sid] = Turn(sid)
                 threading.Thread(target=self.own_turn, args=(sid, loop), daemon=True).start()
+        return []
 
     def hello(self, loop=None):
         self.offered = self.engines()
@@ -353,54 +448,94 @@ class Link:
                 log("uplink:", (out.decode(errors="replace").strip().splitlines() or ["no output"])[-1])
 
     async def run(self):
+        self.loop = asyncio.get_running_loop()
         self.wake = asyncio.Event()
         with open(os.path.join(HOME, ".config", "agentix", "runner.key")) as f:
             key = f.read().strip()
-        # An instance that replaces another first takes what it left in R2, so that hello lists those conversations.
-        await asyncio.to_thread(state.restore)
+        # Same-machine SIGUSR1 restarts keep local disk and agyhosts intact: skip blocking R2 restore.
+        # Cold starts / container rebuilds / fallback takeovers still restore from R2 before connecting.
+        in_place, pending_saves = await asyncio.to_thread(state.consume_in_place_restart)
+        if in_place:
+            state.skip_restore_in_place(pending_saves)
+        else:
+            await asyncio.to_thread(state.restore)
         services.start()
         asyncio.create_task(self.mirror())
         threading.Thread(target=self.watch, args=(asyncio.get_running_loop(),), daemon=True).start()
-        while True:
+        need_catch_up = False
+        while not self._halted():
             try:
-                base = SWARMD or _ws_url(shared.swarmd_url())
-                url = "%s/exec/%s%s" % (base, self.machine, "?on_demand=1" if INSTANCE == "on_demand" else "")
+                # Build `hello` BEFORE opening the WebSocket so the moment WS upgrades (101) we send
+                # `hello` and enter `_receive()` immediately with zero half-open dead zone.
+                hello_msg = await asyncio.to_thread(self.hello, self.loop)
+                if self._halted():
+                    break
+                url = "%s/exec/%s%s" % (SWARMD, self.machine, "?on_demand=1" if INSTANCE == "on_demand" else "")
                 self.socket = await Socket.connect(url, key)
-                # The instance this one replaced may have kept more in R2 until it let go of the machine just now.
-                await asyncio.to_thread(state.catch_up)
-                await self.socket.send(json.dumps(self.hello(asyncio.get_running_loop())))
-                log("connected to", base)
-                services.connected()
+                if self._halted():
+                    break
+                await self.socket.send(json.dumps(hello_msg))
                 tasks = [asyncio.create_task(self._receive()), asyncio.create_task(self._send())]
+                self._tasks = tasks
+                log("connected to", SWARMD)
+                services.connected()
+                if need_catch_up:
+                    # Only catch up from R2 asynchronously after a 409 fallback handoff or reconnect,
+                    # never synchronously on a half-open socket before hello/_receive.
+                    need_catch_up = False
+                    threading.Thread(target=state.catch_up, daemon=True).start()
                 done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+                self._tasks = []
                 for task in tasks:
                     task.cancel()
+                if self._halted():
+                    break
                 log("connection to swarmd lost:", repr(next(iter(done)).exception()))
                 services.disconnected()
+                need_catch_up = True
             except Exception as e:
+                if self._halted():
+                    break
+                # If swarmd refused with 409 (another/on-demand instance handing off and flushing R2),
+                # catch up asynchronously once we take over.
+                if "409" in str(e):
+                    need_catch_up = True
                 # repr: a timeout's str() is empty, which hid why the link was down (2026-12-01).
                 log("swarmd unreachable:", repr(e))
                 services.disconnected()
+            finally:
+                self._tasks = []
             if self.socket:
                 self.socket.close()
             self.socket = None
             # swarmd has given up on every request this connection carried.
             self.aborted |= self.carrying
             self.backlog = [text for text in self.backlog if not text.startswith('{"type": "http_')]
+            if self._halted():
+                break
             await asyncio.sleep(3)
+        if self.socket:
+            self.socket.close()
+            self.socket = None
 
     async def _send(self):
         socket = self.socket
         pinged = time.monotonic()
-        while True:
+        while not self._halted():
             while self.backlog:
+                if self._halted():
+                    return
                 await socket.send(self.backlog[0])
                 self.backlog.pop(0)
+            if self._halted():
+                return
             # swarmd answers every ping, which is what tells _receive the connection is alive; so one goes out
             # every 20 seconds however busy the stream to swarmd is.
             if time.monotonic() - pinged >= 20:
                 await socket.send("ping")
                 engines = await asyncio.to_thread(self.engines)
+                if self._halted():
+                    return
                 if engines != self.offered:
                     self.offered = engines
                     await socket.send(json.dumps({"type": "engines", "engines": engines}))
@@ -410,8 +545,10 @@ class Link:
                 await asyncio.wait_for(self.wake.wait(), 20 - (time.monotonic() - pinged))
 
     async def _receive(self):
-        while True:
+        while not self._halted():
             text = await asyncio.wait_for(self.socket.receive(), 60)  # a pong at least every 20 seconds
+            if self._halted():
+                return
             if text == "pong":
                 continue
             m = json.loads(text)
@@ -426,18 +563,15 @@ class Link:
                 shared.NUDGE.set()
             elif m["type"] == "config" and m.get("name") == "environment":
                 self.reconcile_environment(m.get("version"))
-            elif m["type"] == "swarm":
-                threading.Thread(target=self.show, args=(m,), daemon=True).start()
             elif m["type"] == "names":
                 threading.Thread(target=self.show, args=(m, "/v1/board/names"), daemon=True).start()
             elif m["type"] == "progress":
                 threading.Thread(target=self.show, args=(m, "/v1/progress"), daemon=True).start()
-            elif m["type"] == "archived":
-                threading.Thread(target=_fire_ask, args=("POST", "/v1/archived", {"sessions": m.get("sessions") or []}), daemon=True).start()
             elif m["type"] == "organize":
-                # Only what swarmd names changes: a rename must not unarchive, an archive must not drop the name.
-                body = {k: m[k] for k in ("archived", "title", "pinned", "section", "shape", "face", "color") if k in m}
-                threading.Thread(target=_fire_ask, args=("POST", "/v1/sessions/%s/organize" % m["session"], body), daemon=True).start()
+                # Only visual/title fields live on runner; pin state lives authoritatively in swarmd.
+                body = {k: m[k] for k in ("title", "shape", "face", "color") if k in m}
+                if body:
+                    threading.Thread(target=_fire_ask, args=("POST", "/v1/sessions/%s/organize" % m["session"], body), daemon=True).start()
             elif m["type"] == "error" and m.get("session") and m.get("text"):
                 threading.Thread(target=_fire_ask, args=("POST", "/v1/sessions/%s/error" % quote(m["session"]), {"text": m["text"]}), daemon=True).start()
             elif m["type"] == "set_engine" and m.get("session_id"):
@@ -464,17 +598,20 @@ class Link:
 
     def carry(self, m, body, loop):
         """One of the app's requests, made to the runner; the answer goes back as it arrives (events are a stream)."""
-        out = lambda message: loop.call_soon_threadsafe(self.out, dict(message, id=m["id"]))  # noqa: E731
+        if self._halted():
+            return
+        out = lambda message: (not self._halted()) and loop.call_soon_threadsafe(self.out, dict(message, id=m["id"]))  # noqa: E731
         self.carrying.add(m["id"])
         try:
             conn = http.client.HTTPConnection(*LOCAL, timeout=900)
             headers = {"Content-Type": m.get("content_type") or "application/json"} if body else {}
-            if RUNNER_TOKEN:
-                headers["Authorization"] = "Bearer " + RUNNER_TOKEN
             if m.get("range"):
                 headers["Range"] = str(m["range"])
             conn.request(m["method"], m["path"], body=body or None, headers=headers)
             response = conn.getresponse()
+            if self._halted():
+                conn.close()
+                return
             keep = ("content-type", "cache-control", "content-disposition", "etag", "last-modified",
                     "accept-ranges", "content-range", "content-length", "location")
             # A swarmd that can inflate says so (`z`): the answer then goes deflated, a third of the bytes for JSON and a
@@ -482,29 +619,29 @@ class Link:
             deflate = zlib.compressobj(6, zlib.DEFLATED, -15) if m.get("z") else None
 
             def send(data):
-                if data:
+                if data and not self._halted():
                     out(dict({"type": "http_body", "data": base64.b64encode(data).decode()}, **({"z": 1} if deflate else {})))
             out(dict({"type": "http_head", "status": response.status, "headers": {k: v for k, v in response.getheaders() if k.lower() in keep}},
                      **({"z": 1} if deflate else {})))
             if (response.getheader("content-type") or "").startswith("text/event-stream"):
                 # Each batch flushed whole, so the app gets its events as they come.
                 self.pour(m["id"], response, lambda data: send(deflate.compress(data) + deflate.flush(zlib.Z_SYNC_FLUSH) if deflate else data))
-            while m["id"] not in self.aborted:
+            while m["id"] not in self.aborted and not self._halted():
                 chunk = response.read1(256 * 1024)
                 if not chunk:
                     break
-                if m["id"] in self.aborted:
+                if m["id"] in self.aborted or self._halted():
                     break
                 send(deflate.compress(chunk) if deflate else chunk)
-            if deflate and m["id"] not in self.aborted:
+            if deflate and m["id"] not in self.aborted and not self._halted():
                 send(deflate.flush())
             conn.close()
             # A request swarmd gave up on (the connection it came on is gone) gets nothing more: its number may by
             # now be another request's.
-            if m["id"] not in self.aborted:
+            if m["id"] not in self.aborted and not self._halted():
                 out({"type": "http_end"})
         except Exception as e:
-            if m["id"] not in self.aborted:
+            if m["id"] not in self.aborted and not self._halted():
                 out({"type": "http_end", "error": "runner: %s" % (e or type(e).__name__)})
         self.carrying.discard(m["id"])
         self.aborted.discard(m["id"])
@@ -529,7 +666,7 @@ class Link:
         threading.Thread(target=read, daemon=True).start()
         ended = False
         while not ended:
-            if rid in self.aborted:
+            if rid in self.aborted or self._halted():
                 stop.set()
                 return
             try:
@@ -549,9 +686,11 @@ class Link:
 
     def whose(self, m, loop):
         """swarmd asks whose call reached the agentix plugin; a conversation here answers with what the board needs."""
+        if self._halted():
+            return
         answer = {}
         try:
-            q = "&".join("%s=%s" % (k, quote(str(m[k]))) for k in ("conversation_id", "tool_use_id") if m.get(k))
+            q = "&".join("%s=%s" % (k, quote(str(m[k]))) for k in ("conversation_id", "tool_use_id", "nonce") if m.get(k))
             answer = ask("GET", "/v1/board/whose?" + q)
             # A conversation this link is making for an agent, before swarmd has heard its id.
             sid = answer.get("session_id")
@@ -559,18 +698,35 @@ class Link:
             # A transcript the runner has not scanned yet counts only when it is one this link is running for an agent.
             if not answer.get("cwd") and not answer["agent"]:
                 answer = {}
+        except _Halted:
+            return
         except Exception as e:
+            if self._halted():
+                return
             log("whose failed", e)
+        if self._halted():
+            return
         loop.call_soon_threadsafe(self.out, {"type": "whose_answer", "id": m["id"], **{k: v for k, v in answer.items() if v}})
 
-    def show(self, m, path="/v1/board"):
+    def show(self, m, path="/v1/board/names"):
+        error = None
         for attempt in range(6):  # the runner may still be starting
+            if self._halted():
+                return
             try:
                 return ask("POST", path, m)
+            except _Halted:
+                return
+            except Busy as e:
+                error = e
+            except RuntimeError as e:
+                log("board update was not taken:", path, m.get("session"), e)
+                return
             except Exception as e:
                 error = e
-                time.sleep(5)
-        log("the group was not taken:", m.get("session"), error)
+            if self.halted.wait(5):
+                return
+        log("board update was not taken:", path, m.get("session"), error)
 
     def set_engine(self, sid, body):
         try:
@@ -586,8 +742,11 @@ class Link:
         errors = {}  # id -> text of the error items reported
         started, rested, said = time.monotonic(), 0, None
         while rested < 3:
-            time.sleep(1)
+            if self.halted.wait(1) or HALTED.is_set():
+                raise _Halted()
             page = ask("GET", "/v1/sessions/%s?limit=40" % sid)["session"]
+            if self._halted():
+                raise _Halted()
             for item in page["items"]:
                 text = step_text(item)
                 # An item can show under a second id while agy writes it down: the text just reported is not new.
@@ -626,12 +785,17 @@ class Link:
         """Turns the user starts from the app in a board agent's conversation: swarmd is told of them like its own, so
         the agent shows as working, its steps are kept, and board posts wait for the turn's end."""
         titles, models = {}, {}
-        while not loop.is_closed():
-            time.sleep(2)
+        while not loop.is_closed() and not self._halted():
+            if self.halted.wait(2) or HALTED.is_set():
+                return
             try:
                 board = ask("GET", "/v1/board")
+            except _Halted:
+                return
             except Exception:
                 continue
+            if self._halted():
+                return
             working = board["working"]
             for sid, title in board.get("titles", {}).items():
                 if titles.get(sid) != title:
@@ -706,8 +870,10 @@ class Link:
             raise
 
     def own_turn(self, sid, loop):
+        if self._halted():
+            return
         turn = self.own.get(sid)
-        out = lambda message: loop.call_soon_threadsafe(self.out, dict(message, session_id=sid))  # noqa: E731
+        out = lambda message: (not self._halted()) and loop.call_soon_threadsafe(self.out, dict(message, session_id=sid))  # noqa: E731
         stop, error = "end_turn", None
         try:
             out({"type": "own_turn"})
@@ -721,12 +887,20 @@ class Link:
             stop, error = self.follow(sid, {item["id"]: step_text(item) for item in items[:start]}, out, users=True)
             if turn and turn.cancelled:
                 stop, error = "cancelled", None
+        except _Halted:
+            return
         except Exception:
+            if self._halted():
+                return
             log("own turn failed", sid, traceback.format_exc())
+        if self._halted():
+            return
 
         state.save(sid)
 
         def end():
+            if self._halted():
+                return
             if self.own.get(sid) is turn or turn is None:
                 self.own.pop(sid, None)
             self.out({"type": "own_end", "session_id": sid, "stop": stop, "error": error})
@@ -734,7 +908,9 @@ class Link:
 
     def turn(self, m, turn, loop):
         """One turn of an agent: hand its conversation the input, then report what the transcript gains until it rests."""
-        out = lambda message: loop.call_soon_threadsafe(self.out, dict(message, agent=m["agent"]))  # noqa: E731
+        if self._halted():
+            return
+        out = lambda message: (not self._halted()) and loop.call_soon_threadsafe(self.out, dict(message, agent=m["agent"]))  # noqa: E731
         stop, error, given = "end_turn", None, False  # given: the input reached the conversation, or may have
         undelivered = False  # nothing reached the conversation and trying again later can work
         handed = False  # the runner took the input: from here a failure must not resend it
@@ -746,16 +922,20 @@ class Link:
                 eng = m.get("engine") or ""
                 # Both engines have accounts: the turn has to run on the one swarmd says the agent is on.
                 is_claude = eng == "claude-code" or eng.startswith("claude-code-")
+                is_codex = eng == "codex" or eng.startswith("codex-")
                 is_agy = eng == "antigravity" or eng.startswith("antigravity-")
-                default = "claude-code" if is_claude else "antigravity"
-                acct_changed = (is_claude or is_agy) and (page.get("account") or default) != eng
+                default = "claude-code" if is_claude else ("codex" if is_codex else "antigravity")
+                acct_changed = (is_claude or is_codex or is_agy) and (page.get("account") or default) != eng
                 if (m.get("model") and page.get("model") != m["model"]) or acct_changed:
                     body = {"model": m["model"]}
-                    if is_claude or is_agy:
+                    if is_claude or is_codex or is_agy:
                         body["engine"] = eng
                     ask("POST", "/v1/sessions/%s/model" % sid, body)
                 given = True
-                ask("POST", "/v1/sessions/%s/messages" % sid, {"text": m["text"], "agent": m["agent"], "by": m.get("by")})
+                msg_payload = {"text": m["text"], "agent": m["agent"], "by": m.get("by")}
+                if "compact_at" in m:
+                    msg_payload["compact_at"] = m["compact_at"]
+                ask("POST", "/v1/sessions/%s/messages" % sid, msg_payload)
                 handed = True
             else:
                 raw_path = str(m["cwd"] or "")
@@ -776,13 +956,13 @@ class Link:
                     os.makedirs(cwd, exist_ok=True)
                 given = True
                 eng = m.get("engine") or ""
-                # A second account of either engine has to be named, or the conversation starts on the first one and only
-                # moves at its next turn (2026-12-05: agents moved to antigravity-2 ran their handoff on account 1).
+                # Non-default engines (Claude Code, Codex) and secondary accounts must be named explicitly,
+                # or runner.new_session creates an Antigravity session on account 1 (app-bugs#378).
                 post_eng = "claude" if eng == "claude-code" else (
-                    eng if (eng == "claude" or eng.startswith("claude-") or eng.startswith("antigravity-")) else None)
+                    eng if (eng in ("claude", "codex") or eng.startswith(("claude-", "codex-", "antigravity-"))) else None)
                 payload = {"text": m["text"], "cwd": cwd, "model": m["model"], "agent": m["agent"],
                            "engine": post_eng, "by": m.get("by")}
-                for k in ("swarm", "worker", "title", "pinned", "repo"):
+                for k in ("title", "repo", "compact_at"):
                     if m.get(k):
                         payload[k] = m[k]
                 made = ask("POST", "/v1/sessions", payload)
@@ -795,7 +975,11 @@ class Link:
             stop, error = self.follow(sid, seen, out, users=True, skip_user=skip_user)
             if turn.cancelled:
                 stop, error = "cancelled", None
+        except _Halted:
+            return
         except Exception as e:
+            if self._halted():
+                return
             stop, error = "error", str(e) or type(e).__name__
             # Only a call that never connected, or one the runner refused for now, left nothing behind: swarmd gives the
             # input again after a backoff. Anything else (an unknown conversation, an unconfigured account) would fail the
@@ -803,10 +987,14 @@ class Link:
             undelivered = isinstance(e, (Unreached, Busy)) and not handed
             given = given and not undelivered
             log("turn failed", m["agent"], traceback.format_exc())
+        if self._halted():
+            return
         log("turn", m["turn"], "of", m["agent"], stop, error or "", "" if given or stop != "error" else "(not given)")
         state.save(turn.session_id)
 
         def end():
+            if self._halted():
+                return
             if self.turns.get(m["agent"]) is turn:
                 del self.turns[m["agent"]]
             self.out({"type": "turn_end", "agent": m["agent"], "turn": m["turn"], "stop": stop, "error": error,
@@ -815,10 +1003,8 @@ class Link:
 
 
 def start():
-    """Runs the link in its own thread, when swarmd URL, key, and machine name are configured."""
-    url = SWARMD or _ws_url(shared.swarmd_url())
-    if not url:
-        return log("no swarmd URL configured (AGENTIX_SWARMD or ~/.config/agentix/swarmd): running in direct mode")
+    """Runs the link in its own thread, when this machine has a key and a name for swarmd."""
+    global _ACTIVE
     try:
         with open(os.path.join(HOME, ".config", "agentix", "machine")) as f:
             machine = f.read().strip()
@@ -826,4 +1012,6 @@ def start():
             raise FileNotFoundError
     except OSError:
         return log("no key or machine name in ~/.config/agentix: not linked to swarmd")
-    threading.Thread(target=lambda: asyncio.run(Link(machine).run()), daemon=True).start()
+    active = Link(machine)
+    _ACTIVE = active
+    threading.Thread(target=lambda: asyncio.run(active.run()), daemon=True).start()

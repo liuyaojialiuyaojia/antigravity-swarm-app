@@ -1,7 +1,9 @@
 import base64
+import errno
 import http.client
 import json
 import os
+import socket
 from urllib.parse import quote
 import sqlite3
 import subprocess
@@ -18,6 +20,7 @@ import zlib
 from http.server import ThreadingHTTPServer
 
 import agyaccount
+import apns
 import runner
 
 # Never let unit tests register fake sessions onto live production swarmd via ~/.config/agentix/runner.key.
@@ -93,13 +96,17 @@ def _make_user_step(text="", medias=None, ts=1795220138):
     return _pb_varint(1, 14) + _pb_varint(4, 3) + _pb_bytes(5, meta) + _pb_bytes(19, b"".join(u_parts))
 
 
-def _make_planner_step(thought="", answer="", ts=1795220140):
+def _make_planner_step(thought="", answer="", ts=1795220140, finished=None, tool_call=False):
     meta = _pb_bytes(1, _pb_varint(1, ts))
+    if finished is not None:
+        meta += _pb_bytes(8, _pb_varint(1, finished))
     p_parts = []
     if answer:
         p_parts.append(_pb_bytes(1, answer))
     if thought:
         p_parts.append(_pb_bytes(3, thought))
+    if tool_call:
+        p_parts.append(_pb_bytes(7, _pb_bytes(2, "run_command")))
     return _pb_varint(1, 15) + _pb_varint(4, 3) + _pb_bytes(5, meta) + _pb_bytes(20, b"".join(p_parts))
 
 
@@ -155,13 +162,22 @@ class _SwarmdHTTPTestBase(unittest.TestCase):
             "MODELS_CACHE": runner.MODELS_CACHE,
             "ORGANIZE": runner.ORGANIZE,
             "BOARD_SESSIONS": runner.BOARD_SESSIONS,
-            "GROUPS": runner.GROUPS,
             "SETTINGS_FILE": runner.SETTINGS_FILE,
             "INSTRUCTIONS_FILE": runner.INSTRUCTIONS_FILE,
+            "AGENTIX_INSTRUCTIONS_FILE": runner.AGENTIX_INSTRUCTIONS_FILE,
+            "PRINCIPLES_INSTRUCTIONS_FILE": runner.PRINCIPLES_INSTRUCTIONS_FILE,
+            "CLAUDE_INSTRUCTIONS_FILE": runner.CLAUDE_INSTRUCTIONS_FILE,
+            "CLAUDE_RULES_DIR": runner.CLAUDE_RULES_DIR,
+            "CODEX_AGENTS_FILE": runner.CODEX_AGENTS_FILE,
+            "CODEX_INSTRUCTIONS_FILE": runner.CODEX_INSTRUCTIONS_FILE,
+            "CODEX_RULES_DIR": runner.CODEX_RULES_DIR,
             "RULES_DIR": runner.RULES_DIR,
+            "PLUGINS_DIR": runner.PLUGINS_DIR,
+            "AGY_CONFIG": runner.AGY_CONFIG,
             "TELEMETRY": runner.TELEMETRY,
             "STORE": runner.STORE,
             "ACP": runner.ACP,
+            "VOLC_CONFIG": runner.VOLC_CONFIG,
             "EVENTS": runner.EVENTS,
             "now": runner.now,
         }
@@ -174,15 +190,22 @@ class _SwarmdHTTPTestBase(unittest.TestCase):
         runner.MODELS_CACHE = os.path.join(self.state_dir, "models.json")
         runner.ORGANIZE = os.path.join(self.state_dir, "organize.json")
         runner.BOARD_SESSIONS = os.path.join(self.state_dir, "board.json")
-        runner.GROUPS = os.path.join(self.state_dir, "groups.json")
         runner.SETTINGS_FILE = os.path.join(self.cli_dir, "settings.json")
         runner.INSTRUCTIONS_FILE = os.path.join(self.state_dir, "gemini", "AGENTS.md")
         runner.AGENTIX_INSTRUCTIONS_FILE = os.path.join(self.state_dir, "home", "AGENTS.md")
+        runner.PRINCIPLES_INSTRUCTIONS_FILE = os.path.join(self.state_dir, "home", "PRINCIPLES.md")
         runner.CLAUDE_INSTRUCTIONS_FILE = os.path.join(self.state_dir, "claude", "CLAUDE.md")
+        runner.CLAUDE_RULES_DIR = os.path.join(self.state_dir, "claude", "rules")
+        runner.CODEX_AGENTS_FILE = os.path.join(self.state_dir, "codex", "AGENTS.md")
+        runner.CODEX_INSTRUCTIONS_FILE = os.path.join(self.state_dir, "codex", "CODEX.md")
+        runner.CODEX_RULES_DIR = os.path.join(self.state_dir, "codex", "rules")
         runner.RULES_DIR = os.path.join(self.state_dir, "gemini", "config", "rules")
+        runner.PLUGINS_DIR = os.path.join(self.state_dir, "gemini", "config", "plugins")
+        runner.AGY_CONFIG = os.path.join(self.state_dir, "gemini", "config", "config.json")
         runner.TELEMETRY = runner.Telemetry(os.path.join(self.state_dir, "telemetry.db"))
         runner.EVENTS = runner.Events()
         runner.STORE = runner.Store()
+        runner.VOLC_CONFIG = os.path.join(self.state_dir, "volcengine.json")
 
         self.acp_calls = []
         self.acp_notifies = []
@@ -323,9 +346,8 @@ class _SwarmdHTTPTestBase(unittest.TestCase):
         status, _, data = self.request("GET", "/v1/instructions")
         self.assertEqual(status, 200)
         parsed = json.loads(data)
-        self.assertEqual(parsed["target"], "gemini")
-        self.assertEqual(parsed["text"], "")
-        self.assertEqual(set(parsed["items"]), {"agentix", "gemini", "claude"})
+        self.assertEqual(set(parsed["items"]), {"agentix", "gemini", "claude", "codex"})
+        self.assertEqual(parsed["items"]["gemini"]["text"], "")
 
         status, _, data = self.request("POST", "/v1/instructions", {"text": "Reply in Chinese.\r\nBe brief."})
         self.assertEqual(status, 200)
@@ -346,14 +368,21 @@ class _SwarmdHTTPTestBase(unittest.TestCase):
         with open(runner.CLAUDE_INSTRUCTIONS_FILE) as f:
             self.assertEqual(f.read(), "Use wt open.")
 
-        # Default GET returns Gemini at top level and all three under `items`.
+        status, _, data = self.request("POST", "/v1/instructions", {"target": "codex", "text": "Use progress."})
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(data)["target"], "codex")
+        with open(runner.CODEX_INSTRUCTIONS_FILE) as f:
+            self.assertEqual(f.read(), "Use progress.")
+
+        # Default GET returns all four targets under `items`.
         all_res = json.loads(self.request("GET", "/v1/instructions")[2])
-        self.assertEqual(all_res["text"], "Reply in Chinese.\nBe brief.")
         self.assertEqual(all_res["items"]["agentix"]["text"], "Shared cloud manual.\n")
         self.assertEqual(all_res["items"]["gemini"]["text"], "Reply in Chinese.\nBe brief.")
         self.assertEqual(all_res["items"]["claude"]["text"], "Use wt open.")
+        self.assertEqual(all_res["items"]["codex"]["text"], "Use progress.")
         self.assertEqual(json.loads(self.request("GET", "/v1/instructions?target=agentix")[2])["text"], "Shared cloud manual.\n")
         self.assertEqual(json.loads(self.request("GET", "/v1/instructions?target=claude")[2])["text"], "Use wt open.")
+        self.assertEqual(json.loads(self.request("GET", "/v1/instructions?target=codex")[2])["text"], "Use progress.")
 
         # Unknown target -> 400.
         self.assertEqual(self.request("GET", "/v1/instructions?target=bogus")[0], 400)
@@ -365,14 +394,131 @@ class _SwarmdHTTPTestBase(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(json.loads(data)["text"], "")
         self.assertFalse(os.path.exists(runner.INSTRUCTIONS_FILE))
-        # Clearing gemini leaves agentix and claude untouched.
+        # Clearing gemini leaves agentix, claude and codex untouched.
         self.assertTrue(os.path.exists(runner.AGENTIX_INSTRUCTIONS_FILE))
         self.assertTrue(os.path.exists(runner.CLAUDE_INSTRUCTIONS_FILE))
+        self.assertTrue(os.path.exists(runner.CODEX_INSTRUCTIONS_FILE))
+
+    def test_ground_truth_rules_dedupe_edit_create_delete(self):
+        # Set up realistic dual-engine mounts:
+        # 1. ~/AGENTS.md <- ~/CLAUDE.md (claude) + enabled acme-agentix/rules/AGENTS.md (gemini)
+        # 2. ~/PRINCIPLES.md <- ~/.claude/rules/principles.md (claude) + enabled acme-agentix/rules/PRINCIPLES.md (gemini)
+        # 3. ~/.gemini/AGENTS.md (gemini only)
+        # 4. ~/.claude/CLAUDE.md (claude only)
+        # 5. Enabled plugin bundled rule (gemini only, read-only) + disabled plugin rule (must NOT appear)
+        # 6. Custom ~/.gemini/config/rules/custom.md (gemini only) + ~/.claude/rules/claude-only.md (claude only)
+        home_dir = os.path.dirname(runner.AGENTIX_INSTRUCTIONS_FILE)
+        os.makedirs(home_dir, exist_ok=True)
+        os.makedirs(os.path.dirname(runner.INSTRUCTIONS_FILE), exist_ok=True)
+        os.makedirs(os.path.dirname(runner.CLAUDE_INSTRUCTIONS_FILE), exist_ok=True)
+        os.makedirs(runner.RULES_DIR, exist_ok=True)
+        os.makedirs(runner.CLAUDE_RULES_DIR, exist_ok=True)
+
+        with open(runner.AGENTIX_INSTRUCTIONS_FILE, "w") as f:
+            f.write("# Agentix\n")
+        os.symlink("AGENTS.md", os.path.join(home_dir, "CLAUDE.md"))
+
+        with open(runner.PRINCIPLES_INSTRUCTIONS_FILE, "w") as f:
+            f.write("---\ntrigger: always_on\n---\n\n# Principles\n")
+        os.symlink(os.path.realpath(runner.PRINCIPLES_INSTRUCTIONS_FILE), os.path.join(runner.CLAUDE_RULES_DIR, "principles.md"))
+
+        with open(runner.INSTRUCTIONS_FILE, "w") as f:
+            f.write("# Gemini Style\n")
+        with open(runner.CLAUDE_INSTRUCTIONS_FILE, "w") as f:
+            f.write("# Claude Notes\n")
+
+        # Enabled acme-agentix plugin with symlinks + bundled read-only rule in another enabled plugin + disabled plugin.
+        ag_rules = os.path.join(runner.PLUGINS_DIR, "acme-agentix", "rules")
+        os.makedirs(ag_rules, exist_ok=True)
+        with open(os.path.join(runner.PLUGINS_DIR, "acme-agentix", "plugin.json"), "w") as f:
+            f.write('{"name":"acme-agentix","version":"2.4.19"}')
+        os.symlink(os.path.realpath(runner.AGENTIX_INSTRUCTIONS_FILE), os.path.join(ag_rules, "AGENTS.md"))
+        os.symlink(os.path.realpath(runner.PRINCIPLES_INSTRUCTIONS_FILE), os.path.join(ag_rules, "PRINCIPLES.md"))
+
+        en_rules = os.path.join(runner.PLUGINS_DIR, "extra-plug", "rules")
+        os.makedirs(en_rules, exist_ok=True)
+        with open(os.path.join(runner.PLUGINS_DIR, "extra-plug", "plugin.json"), "w") as f:
+            f.write('{"name":"extra-plug","version":"1.0.0"}')
+        with open(os.path.join(en_rules, "guide.md"), "w") as f:
+            f.write("---\ntrigger: always_on\n---\n\n# Extra Plugin Guide\n")
+
+        dis_rules = os.path.join(runner.PLUGINS_DIR, "off-plug", "rules")
+        os.makedirs(dis_rules, exist_ok=True)
+        with open(os.path.join(runner.PLUGINS_DIR, "off-plug", "plugin.json"), "w") as f:
+            f.write('{"name":"off-plug","version":"1.0.0"}')
+        with open(os.path.join(dis_rules, "hidden.md"), "w") as f:
+            f.write("---\ntrigger: always_on\n---\n\n# Should Not Load\n")
+
+        os.makedirs(os.path.dirname(runner.AGY_CONFIG), exist_ok=True)
+        with open(runner.AGY_CONFIG, "w") as f:
+            json.dump({"plugins": {"acme-agentix": {"enabled": True}, "extra-plug": {"enabled": True}, "off-plug": {"enabled": False}}}, f)
+
+        with open(os.path.join(runner.RULES_DIR, "custom.md"), "w") as f:
+            f.write("---\ntrigger: always_on\n---\n\n# Custom Gemini Rule\n")
+        with open(os.path.join(runner.CLAUDE_RULES_DIR, "claude-only.md"), "w") as f:
+            f.write("# Claude Only Rule\n")
+
+        status, _, data = self.request("GET", "/v1/instructions")
+        self.assertEqual(status, 200)
+        res = json.loads(data)
+        by_key = {it["key"]: it for it in res["list"]}
+
+        # Symlinks collapsed via realpath dedupe; disabled plugin omitted.
+        self.assertEqual(set(by_key.keys()), {
+            "agentix", "principles", "gemini", "claude", "codex",
+            "rule:custom.md", "claude-rule:claude-only.md", "plugin-rule:extra-plug/rules/guide.md",
+        })
+        self.assertEqual(by_key["codex"]["engines"], ["codex"])
+        self.assertEqual(by_key["codex"]["title"], "CODEX.md")
+        self.assertIsNone(by_key["codex"]["max"])
+        self.assertEqual(by_key["agentix"]["engines"], ["claude", "gemini"])
+        self.assertEqual(by_key["agentix"]["title"], "AGENTS.md")
+        self.assertEqual(by_key["gemini"]["title"], ".gemini/AGENTS.md")
+        self.assertEqual(by_key["principles"]["engines"], ["claude", "gemini"])
+        self.assertEqual(by_key["principles"]["title"], "PRINCIPLES.md")
+        self.assertEqual(by_key["principles"]["max"], runner.INSTRUCTIONS_MAX)
+        self.assertTrue(by_key["principles"]["editable"])
+        self.assertFalse(by_key["principles"]["deletable"])
+        self.assertEqual(by_key["claude"]["engines"], ["claude"])
+        self.assertEqual(by_key["claude"]["title"], "CLAUDE.md")
+        self.assertIsNone(by_key["claude"]["max"])
+        self.assertEqual(by_key["claude-rule:claude-only.md"]["engines"], ["claude"])
+        self.assertIsNone(by_key["claude-rule:claude-only.md"]["max"])
+        self.assertEqual(by_key["plugin-rule:extra-plug/rules/guide.md"]["title"], "guide.md")
+        self.assertFalse(by_key["plugin-rule:extra-plug/rules/guide.md"]["editable"])
+
+        # Editing principles writes through to ~/PRINCIPLES.md.
+        status, _, data = self.request("POST", "/v1/instructions?target=principles", {"text": "---\ntrigger: always_on\n---\n\n# Updated Principles\n"})
+        self.assertEqual(status, 200)
+        self.assertIn("Updated Principles", json.loads(data)["text"])
+        with open(runner.PRINCIPLES_INSTRUCTIONS_FILE) as f:
+            self.assertIn("Updated Principles", f.read())
+
+        # Read-only plugin rule refuses writes.
+        status, _, _ = self.request("POST", "/v1/instructions?target=plugin-rule:extra-plug/rules/guide.md", {"text": "hack"})
+        self.assertEqual(status, 400)
+
+        # Creating a dual-engine custom rule mounts it into both Gemini rules and Claude rules symlink.
+        status, _, data = self.request("POST", "/v1/instructions", {"action": "create", "name": "shared-note", "engines": ["claude", "gemini"]})
+        self.assertEqual(status, 200)
+        created = json.loads(data)
+        self.assertEqual(created["item"]["key"], "rule:shared-note.md")
+        self.assertEqual(created["item"]["engines"], ["claude", "gemini"])
+        self.assertTrue(os.path.islink(os.path.join(runner.CLAUDE_RULES_DIR, "shared-note.md")))
+
+        # Deleting the dual-engine custom rule trashes the file and unlinks the Claude symlink.
+        status, _, data = self.request("DELETE", "/v1/instructions?target=rule:shared-note.md")
+        self.assertEqual(status, 200)
+        self.assertFalse(os.path.exists(os.path.join(runner.RULES_DIR, "shared-note.md")))
+        self.assertFalse(os.path.lexists(os.path.join(runner.CLAUDE_RULES_DIR, "shared-note.md")))
+
+        # Core rules cannot be deleted.
+        status, _, _ = self.request("DELETE", "/v1/instructions?target=principles")
+        self.assertEqual(status, 400)
 
     def test_rules(self):
-        status, _, data = self.request("GET", "/v1/rules")
-        self.assertEqual(status, 200)
-        self.assertEqual(json.loads(data)["rules"], [])
+        # The board's settings tool reads and writes Antigravity rules through these (rule:<name> keys).
+        self.assertEqual(runner.rules()["rules"], [])
         os.makedirs(runner.RULES_DIR)
         with open(os.path.join(runner.RULES_DIR, "coordinator.md"), "w") as f:
             f.write("---\ntrigger: always_on\ndescription: swarm\n---\n# Coordinator\nBe brief.\n")
@@ -380,70 +526,44 @@ class _SwarmdHTTPTestBase(unittest.TestCase):
             f.write("No frontmatter.\n")
         with open(os.path.join(runner.RULES_DIR, "notes.txt"), "w") as f:
             f.write("ignored")
-        listed = json.loads(self.request("GET", "/v1/rules")[2])["rules"]
+        listed = runner.rules()["rules"]
         self.assertEqual([(r["name"], r["trigger"]) for r in listed], [("coordinator.md", "always_on"), ("plain.md", "")])
 
-        got = json.loads(self.request("GET", "/v1/rules/coordinator.md")[2])
-        self.assertEqual(got["body"], "# Coordinator\nBe brief.\n")
+        self.assertEqual(runner.rule("coordinator.md")["body"], "# Coordinator\nBe brief.\n")
         # Editing the body keeps the frontmatter, other keys included.
-        status, _, data = self.request("POST", "/v1/rules/coordinator.md", {"body": "Be briefer.\r\n"})
-        self.assertEqual(status, 200)
+        runner.write_rule("coordinator.md", {"body": "Be briefer.\r\n"})
         with open(os.path.join(runner.RULES_DIR, "coordinator.md")) as f:
             self.assertEqual(f.read(), "---\ntrigger: always_on\ndescription: swarm\n---\n\nBe briefer.\n")
         # Turning the trigger off removes only that key; on a file without frontmatter it adds one.
-        self.request("POST", "/v1/rules/coordinator.md", {"trigger": ""})
+        runner.write_rule("coordinator.md", {"trigger": ""})
         with open(os.path.join(runner.RULES_DIR, "coordinator.md")) as f:
             self.assertEqual(f.read(), "---\ndescription: swarm\n---\n\nBe briefer.\n")
-        got = json.loads(self.request("POST", "/v1/rules/plain.md", {"trigger": "always_on"})[2])
+        got = runner.write_rule("plain.md", {"trigger": "always_on"})
         self.assertEqual((got["trigger"], got["body"]), ("always_on", "No frontmatter.\n"))
-        got = json.loads(self.request("POST", "/v1/rules/plain.md", {"trigger": ""})[2])
+        runner.write_rule("plain.md", {"trigger": ""})
         with open(os.path.join(runner.RULES_DIR, "plain.md")) as f:
             self.assertEqual(f.read(), "No frontmatter.\n")
 
-        # Create: always on by default, refused when the name is taken; updating a missing file is 404.
-        status, _, data = self.request("POST", "/v1/rules/style", {"create": True, "body": "Hi"})
-        self.assertEqual(status, 200)
-        self.assertEqual(json.loads(data)["name"], "style.md")
+        # Create: always on by default, refused when the name is taken; updating a missing file is not found.
+        self.assertEqual(runner.write_rule("style", {"create": True, "body": "Hi"})["name"], "style.md")
         with open(os.path.join(runner.RULES_DIR, "style.md")) as f:
             self.assertEqual(f.read(), "---\ntrigger: always_on\n---\n\nHi")
-        self.assertEqual(self.request("POST", "/v1/rules/style.md", {"create": True})[0], 400)
-        self.assertEqual(self.request("POST", "/v1/rules/missing.md", {"body": "x"})[0], 404)
-        self.assertEqual(self.request("POST", "/v1/rules/..%2Fescape.md", {"create": True})[0], 400)
-        self.assertEqual(self.request("POST", "/v1/rules/big.md", {"create": True, "body": "x" * runner.INSTRUCTIONS_MAX})[0], 400)
+        self.assertRaises(ValueError, runner.write_rule, "style.md", {"create": True})
+        self.assertRaises(KeyError, runner.write_rule, "missing.md", {"body": "x"})
+        self.assertRaises(ValueError, runner.write_rule, "../escape.md", {"create": True})
+        self.assertRaises(ValueError, runner.write_rule, "big.md", {"create": True, "body": "x" * runner.INSTRUCTIONS_MAX})
 
         # Delete into the runner's own folder.
-        status, _, data = self.request("DELETE", "/v1/rules/style.md")
-        self.assertEqual(status, 200)
-        self.assertEqual([r["name"] for r in json.loads(data)["rules"]], ["coordinator.md", "plain.md"])
+        self.assertEqual([r["name"] for r in runner.delete_rule("style.md")["rules"]], ["coordinator.md", "plain.md"])
         trashed = os.listdir(os.path.join(runner.STATE, "deleted-rules"))
         self.assertEqual(len(trashed), 1)
         self.assertTrue(trashed[0].endswith("-style.md"))
-        self.assertEqual(self.request("DELETE", "/v1/rules/voice.md")[0], 404)
+        self.assertRaises(KeyError, runner.delete_rule, "voice.md")
 
     def _create_cli_session(self, sid, steps):
         db_path = os.path.join(self.cli_dir, "conversations", sid + ".db")
         _write_db(db_path, steps)
         return runner.STORE.get(sid, "cli")
-
-
-class BootWithSavedGroupsTest(unittest.TestCase):
-    def test_runner_starts_with_a_saved_group(self):
-        """A saved group whose members name a model is shown at start: that resolves the model through STORE, so it
-        must run after STORE exists (it ran inside Store() and every runner with a saved group crashed on import)."""
-        import subprocess
-        import sys
-        home = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, home, True)
-        groups = os.path.join(home, os.path.relpath(runner.GROUPS, runner.HOME))
-        os.makedirs(os.path.dirname(groups), exist_ok=True)
-        with open(groups, "w", encoding="utf-8") as f:
-            json.dump({"lead": {"session": "boot-lead-1", "title": "Lead", "model": "gemini-4-neon-high",
-                                "members": [{"name": "w", "session": "boot-worker-1", "model": "claude-sonnet-5"}]}}, f)
-        out = subprocess.run([sys.executable, "-W", "ignore", "-c", "import runner; print(sorted(runner.STORE.swarms))"],
-                             cwd=os.path.dirname(os.path.abspath(runner.__file__)), env=dict(os.environ, HOME=home),
-                             capture_output=True, text=True, timeout=120)
-        self.assertEqual(out.returncode, 0, out.stderr[-2000:])
-        self.assertIn("boot-lead-1", out.stdout)
 
 
 class OpenFilesTest(unittest.TestCase):
@@ -459,7 +579,7 @@ class OpenFilesTest(unittest.TestCase):
 
 
 class BoardAgentShapesTest(unittest.TestCase):
-    WAKE = ("# New board posts for you, lead. Answer on the board with the post tool; your final message goes to the user, not to the board.\n"
+    WAKE = ("# New board posts for you, lead. Answer on the board with the post tool; your final message goes to Ada, not to the board.\n"
             "channel: /lead\nhead: 18\nposts:\n  - seq: 17\n    channel: /lead\n    from: parser\n    ts: 2026-11-29 14:48\n"
             '    text: "@lead 12+30 = 42 (re #16)"\n  - seq: 18\n    channel: /lead/x\n    from: tester\n    ts: 2026-11-29 14:49\n'
             "    text: |-\n      @lead two lines\n\n      second: here\nmore: false")
@@ -474,36 +594,36 @@ class BoardAgentShapesTest(unittest.TestCase):
         hooked = runner.board_input({"id": "s0", "kind": "user", "text": "do it\n\n<mcp-instructions>\n## agentix\nYou are lead\n</mcp-instructions>"})
         self.assertEqual(hooked, [{"id": "s0", "kind": "user", "text": "do it"}])
         # swarmd names every post of a wake by its channel (ref: channel#n).
-        woken = ("# New board posts for you, work. Answer on the board with the post tool; your final message goes to the user, not to the board.\n"
-                 "posts:\n  - ref: work#1384\n    from: hard-env-15-accept\n    ts: 2026-11-30 09:26\n"
-                 '    title: "高难环境终局 603 题"\n    text: |-\n      @work 清零\n\n      细节\n'
-                 "  - ref: dx-km#3\n    from: dx-km-watch\n    ts: 2026-11-30 09:27\n    text: \"@work ok\"\nmore: false")
+        woken = ("# New board posts for you, bigrepo. Answer on the board with the post tool; your final message goes to Ada, not to the board.\n"
+                 "posts:\n  - ref: bigrepo#1384\n    from: hard-env-15-accept\n    ts: 2026-11-30 09:26\n"
+                 '    title: "高难环境终局 603 题"\n    text: |-\n      @bigrepo 清零\n\n      细节\n'
+                 "  - ref: dx-km#3\n    from: dx-km-watch\n    ts: 2026-11-30 09:27\n    text: \"@bigrepo ok\"\nmore: false")
         items = runner.board_input({"id": "s9", "kind": "user", "text": woken, "ts": 5, "ord": 16})
         self.assertEqual([(i["kind"], i["sender"], i["seq"], i.get("title"), i["text"]) for i in items],
-                         [("inbox", "hard-env-15-accept", 1384, "高难环境终局 603 题", "@work 清零\n\n细节"),
-                          ("inbox", "dx-km-watch", 3, None, "@work ok")])
+                         [("inbox", "hard-env-15-accept", 1384, "高难环境终局 603 题", "@bigrepo 清零\n\n细节"),
+                          ("inbox", "dx-km-watch", 3, None, "@bigrepo ok")])
         plain = {"id": "s1", "kind": "user", "text": "hello"}
         self.assertIs(runner.board_input(plain)[0], plain)
 
     def test_runner_notice_opens_its_own_turn(self):
         # app-bugs#45: after agy restarted, the runner's "set your schedules again" notice woke the agent, which
-        # answered NO_REPLY. As a note it joined the turn of the user's question, and the app hid that turn's reply.
+        # answered NO_REPLY. As a note it joined the turn of Ada's question, and the app hid that turn's reply.
         notice = runner.RUNNER_NOTE + "agy 在 16:46 重启，你设的定时任务都停了。请现在用 schedule 把下面这些重新设上：\n- schedule {}"
         [item] = runner.board_input({"id": "s3054", "kind": "user", "text": notice, "ts": 5, "ord": 16})
         self.assertEqual((item["kind"], item["sender"]), ("inbox", "agentix"))
         self.assertTrue(item["text"].startswith("agy 在 16:46 重启"))
 
-    MD_WAKE = ("New posts for you on the board, work. Answer on the board with the post tool; your final message goes to the user, not to the board.\n\n"
-               "## work#1384 高难环境终局 603 题\nFrom hard-env-15-accept to work, 2026-11-30 09:26\n\n"
+    MD_WAKE = ("New posts for you on the board, bigrepo. Answer on the board with the post tool; your final message goes to Ada, not to the board.\n\n"
+               "## bigrepo#1384 高难环境终局 603 题\nFrom hard-env-15-accept to bigrepo, 2026-11-30 09:26\n\n"
                "清零\n\n## 细节\n- a: b\n\n"
-               "## dx-km#3\nFrom dx-km-watch, 2026-11-30 09:27\n\n@work ok\n\n"
+               "## dx-km#3\nFrom dx-km-watch, 2026-11-30 09:27\n\n@bigrepo ok\n\n"
                "More posts came than fit here: read their channels for the rest.")
 
     def test_markdown_wake_becomes_messages_from_the_senders(self):
         items = runner.board_input({"id": "s9", "kind": "user", "text": self.MD_WAKE, "ts": 5, "ord": 16})
         self.assertEqual([(i["id"], i["sender"], i["seq"], i.get("title"), i["text"]) for i in items],
                          [("s9", "hard-env-15-accept", 1384, "高难环境终局 603 题", "清零\n\n## 细节\n- a: b"),
-                          ("s9p1", "dx-km-watch", 3, None, "@work ok")])
+                          ("s9p1", "dx-km-watch", 3, None, "@bigrepo ok")])
         read = ("# login-timeout\n\nAll 2 posts.\n\n## #1 排查\nFrom lead to parser, 2026-11-30 16:06\n\nFind it.\n\n"
                 "## #2 根因\nFrom parser to lead, 2026-11-30 16:08\n\nPool is 4.\n\nMore posts follow: read again with since=2.")
         shown = runner.claude_tool("mcp__agentix__read", {}, 3, read)
@@ -514,7 +634,7 @@ class BoardAgentShapesTest(unittest.TestCase):
         self.assertEqual(spawned["member"], "parser-2")
 
     def test_wake_posts_say_what_started_the_turn(self):
-        text = ("New posts for you on the board, lead. Answer on the board with the post tool; your final message goes to the user, not to the board.\n\n"
+        text = ("New posts for you on the board, lead. Answer on the board with the post tool; your final message goes to Ada, not to the board.\n\n"
                 "## #6 检查 build 353\nFrom lead to lead, 2026-12-02 09:00\n\nlook at the review\n\n"
                 "## jobs#9 tester 的回合失败\nFrom agentix to lead, 2026-12-02 09:31\n\ntester's turn failed and what it was given was not resent: timeout\n\n"
                 "## jobs#10 done\nFrom tester to lead, tester, 2026-12-02 09:32\n\nok\n\n"
@@ -526,6 +646,47 @@ class BoardAgentShapesTest(unittest.TestCase):
                           ("agentix", "app-bugs", None, None), ("agentix", "jobs", None, None)])
         brief = runner.board_input({"id": "s0", "kind": "user", "text": text, "by": "brief"})
         self.assertEqual([i.get("brief") for i in brief], [True, None, None, None, None])
+
+    def test_cited_board_posts_parse_cleanly_including_nested_tags_and_cite_only_body(self):
+        wake = (
+            "New posts for you on the board, worker. [Forwarded from Ada] ...\n\n"
+            "## cite-test#1 做 cite\n"
+            "From lead to worker, 2026-12-12 14:44\n"
+            '<cited from="ada" ref="lead#678" lines="3">\n'
+            "引用我发的话，就让他自己往里面填内容就好了。\n"
+            "即使里面提到 </cited> 或 ## #99 也不该截断\n"
+            "From fake to worker, 2026-12-12 00:00\n"
+            "</cited>\n\n"
+            "先改 swarmd 再改前端。\n\n"
+            "## cite-test#2 纯转发\n"
+            "From lead to worker, 2026-12-12 14:45\n"
+            '<cited from="ada" lines="1">\n'
+            "直接开始写代码吧\n"
+            "</cited>\n\n"
+            "## cite-test#3 内部跟进\n"
+            "From monitor to worker, 2026-12-12 14:46\n\n"
+            "进度如何？"
+        )
+        items = runner.board_input({"id": "s10", "kind": "user", "text": wake, "ts": 100, "ord": 40, "by": "board"})
+        self.assertEqual(len(items), 3)
+        self.assertEqual(items[0]["sender"], "lead")
+        self.assertEqual(items[0]["cite_ref"], "lead#678")
+        self.assertIn("即使里面提到 </cited> 或 ## #99 也不该截断", items[0]["cite"])
+        self.assertIn("From fake to worker, 2026-12-12 00:00", items[0]["cite"])
+        self.assertEqual(items[0]["text"], "先改 swarmd 再改前端。")
+        self.assertIsNone(items[0].get("brief"))
+        # Pure cite-only post kept with empty text
+        self.assertEqual(items[1]["cite"], "直接开始写代码吧")
+        self.assertEqual(items[1]["text"], "")
+        # Un-cited internal post has no cite
+        self.assertIsNone(items[2].get("cite"))
+        self.assertEqual(items[2]["text"], "进度如何？")
+        # Pagination visibility: cited inbox items count as visible, un-cited internal inbox does not
+        self.assertTrue(runner.is_visible_page_item(items[0]))
+        self.assertTrue(runner.is_visible_page_item(items[1]))
+        self.assertFalse(runner.is_visible_page_item(items[2]))
+        self.assertFalse(runner._is_non_brief_inbox(items[0]))
+        self.assertTrue(runner._is_non_brief_inbox(items[2]))
 
     def test_board_tools_are_drawn_as_the_swarm_tools(self):
         spawn = runner.claude_tool("mcp__agentix__spawn", {"name": "parser", "brief": "parse it"}, 3, "name: parser-2\nstate: idle")
@@ -539,7 +700,6 @@ class BoardAgentShapesTest(unittest.TestCase):
         self.assertEqual((spawned["member"], spawned["title"], spawned["post"]), ("lexer", "切分词法", "lex it"))
         read = runner.claude_tool("mcp__agentix__read", {}, 3, self.WAKE.split("\n", 1)[1])
         self.assertEqual((read["name"], [(p["seq"], p["agent"]) for p in read["posts"]]), ("read_board", [(17, "parser"), (18, "tester")]))
-        self.assertEqual(runner.board_call("mcp_agentix_80ae67c1_wait", {"since": 17})[1:], ("swarm_wait", {"since": 17}))
         self.assertEqual(runner.board_call("call_mcp_tool", {"ServerName": "agentix_4a8bc82f", "ToolName": "agents", "Arguments": "{}"})[1], "swarm")
         self.assertIsNone(runner.board_call("mcp__things__things_overview", {}))
         progress = runner.claude_tool("mcp__agentix__progress", {"groups": [{"title": "ship it", "steps": []}]}, 3, "groups:")
@@ -551,8 +711,8 @@ class BoardAgentShapesTest(unittest.TestCase):
         self.assertEqual((step["name"], step["done"]), ("swarm", "Update progress"))
 
     def test_a_call_claude_code_refused_says_why(self):
-        wrong = runner.claude_tool("mcp__claude_ai_tools__progress_step", {"step": "ime"}, 7,
-                                   "<tool_use_error>Error: No such tool available: mcp__claude_ai_tools__progress_step</tool_use_error>")
+        wrong = runner.claude_tool("mcp__claude_ai_fleet__progress_step", {"step": "ime"}, 7,
+                                   "<tool_use_error>Error: No such tool available: mcp__claude_ai_fleet__progress_step</tool_use_error>")
         self.assertEqual((wrong["status"], wrong["detail"]), ("failed", "no such tool"))
 
     def test_a_claude_tool_call_is_found_in_its_transcript(self):
@@ -579,8 +739,6 @@ class BoardAgentShapesTest(unittest.TestCase):
         self.assertIsNone(store.whose(conversation_id="old-agy")["agent"])
         store.board_names = {"mover": "old-agy"}
         self.assertEqual(store.whose(conversation_id="old-agy")["agent"], "mover")
-        with mock.patch.object(runner.Session, "archived", new_callable=mock.PropertyMock, return_value=True):
-            self.assertIsNone(store.whose(conversation_id="old-agy")["agent"])
 
     def test_a_model_of_the_other_engine_is_refused(self):
         agy = runner.Session("agy-1", "cli")
@@ -617,9 +775,9 @@ class BoardAgentShapesTest(unittest.TestCase):
             self.assertEqual(runner.clean_notification_text("ask @kenil, also `@kenil`, not `@types/node` or `ask @kenil`"), "ask Infra, also Infra, not @types/node or ask @kenil")
 
     def test_an_agent_written_as_code_stays_literal(self):
-        with mock.patch.object(runner.STORE, "board_names", {"work": "c-7"}), mock.patch.object(runner.STORE, "board_labels", {}):
-            text = runner.board_links("回帖 @work，`@work` 和 `ask @work` 不动\n```\n@work\n```")
-        self.assertEqual(text, "回帖 [work](conversation://c-7)，`@work` 和 `ask @work` 不动\n```\n@work\n```")
+        with mock.patch.object(runner.STORE, "board_names", {"bigrepo": "c-7"}), mock.patch.object(runner.STORE, "board_labels", {}):
+            text = runner.board_links("回帖 @bigrepo，`@bigrepo` 和 `ask @bigrepo` 不动\n```\n@bigrepo\n```")
+        self.assertEqual(text, "回帖 [bigrepo](conversation://c-7)，`@bigrepo` 和 `ask @bigrepo` 不动\n```\n@bigrepo\n```")
 
     def test_an_at_id_right_after_chinese_names_its_agent(self):
         """Chinese runs straight into a mention; a word character before an @id is ASCII, never 了 (app-bugs#114)."""
@@ -662,232 +820,203 @@ class MentionsInTranscriptTest(_SwarmdHTTPTestBase):
 
 
 class SidebarListTest(_SwarmdHTTPTestBase):
-    def test_a_board_group_from_the_hub_shows_as_the_leads_swarm(self):
-        t0 = int(time.time())
-        lead, worker = "board-lead-1", "board-worker-1"
-        for sid in (lead, worker):
-            self._create_cli_session(sid, [(0, 14, 3, _make_user_step(sid, ts=t0 - 30))]).read_db()
-        group = {"session": lead, "title": "Ship", "model": "m",
-                 "members": [{"name": "parser", "display_name": "Parser", "brief_title": "解析输入", "session": worker, "model": "m"}],
-                 "posts": [{"seq": 4, "agent": "coordinator", "title": "解析输入", "text": "@parser parse it", "time": "2026-11-29T06:00:00.000Z"}]}
-        self.assertEqual(self.request("POST", "/v1/board", body=group)[0], 200)
-        detail = runner.STORE.swarm_detail(lead)
-        self.assertEqual([(m["name"], m["conversation"], m["display_name"], m["brief_title"]) for m in detail["members"]],
-                         [("parser", worker, "Parser", "解析输入")])
-        self.assertEqual(runner.STORE.sessions[worker].title, "Parser")  # its board name, as the app's Member.label
-        self.assertEqual(detail["board"][0]["title"], "解析输入")
-        self.assertEqual(detail["board"][0]["text"], "@parser parse it")
-        self.assertNotIn("plan", detail)
-        self.assertNotIn(worker, [x["id"] for x in json.loads(self.request("GET", "/v1/sessions")[2])["sessions"]])
-        progress = {"updated": t0, "groups": [{"title": "Ship", "steps": [{"id": "1", "title": "Parse", "status": "working", "involved": ["parser"],
-                                                                        "count": {"current": 3, "total": 10, "unit": "files"}, "updated": t0}]}]}
-        self.assertEqual(self.request("POST", "/v1/progress", body={"session": lead, "progress": progress})[0], 200)
-        self.assertEqual(runner.STORE.swarm_detail(lead)["progress"], progress)
-        self.assertEqual(json.loads(self.request("GET", "/v1/sessions/%s" % lead)[2])["session"]["progress"], progress)
-        # Groups persisted in groups.json reload directly into memory on restart without disk scanning.
-        restarted = runner.Store()
-        restarted._load_groups()  # as the runner does once STORE exists
-        self.assertIn(lead, restarted.swarms)
-        self.assertEqual(restarted.swarm_of.get(worker), lead)
-        self.assertEqual(restarted.swarms[lead]["board"][0]["text"], "@parser parse it")
+    def test_boot_scan_after_early_detail_preserves_deltas_and_invalidates_unseen_history(self):
+        # The hub follows the new runner before its first scan is done. Two clients can
+        # fetch different versions even before the first flush. Only the first is a baseline.
+        store = runner.STORE
+        store.claude, store.codex = {}, {}  # catalog only the temporary transcript directory
+        t = int(time.time()) - 60
+        old = (0, 14, 3, _make_user_step("Question", ts=t))
+        plan = (1, 132, 3, _make_tool_step(name="update_steps", args={
+            "steps": [{"title": "Check", "status": "done"}]}, ts=t + 1))
+        answer = (2, 15, 3, _make_planner_step(answer="Answer", ts=t + 2))
+        for sid in ("seen", "unseen", "history", "empty"):
+            self._create_cli_session(sid, [] if sid == "empty" else [old])
 
-    def test_pinned_chats_keep_pin_order_when_messages_arrive(self):
+        def fetch(sid):
+            return json.loads(self.request("GET", "/v1/sessions/" + sid)[2])["session"]
+
+        self.assertEqual([i["id"] for i in fetch("seen")["items"]], ["s0"])
+        self.assertEqual(fetch("empty")["items"], [])
+        start = runner.EVENTS.seq
+        for sid in ("seen", "unseen", "empty"):
+            self._create_cli_session(sid, [old, plan, answer])
+        self.assertEqual(fetch("seen")["items"][-1]["id"], "s2a")
+        # Run the actual first pass and stop before the next poll, even on a pump error.
+        stop = threading.Event()
+        with mock.patch.object(runner, "SHUTTING_DOWN", stop), \
+             mock.patch.object(store, "next_notify_wait", stop.set):
+            store.wake()
+            store.pump()
+        events = runner.EVENTS.since(start, 0)
+        for sid, ids in (("seen", ["s1", "s2a"]), ("empty", ["s0", "s1", "s2a"])):
+            sent = [e for e in events if e.get("session") == sid]
+            self.assertEqual([i["id"] for e in sent if e["type"] == "items" for i in e["upsert"]], ids)
+            self.assertEqual([e["progress"] for e in sent if e["type"] == "progress"], [fetch(sid)["progress"]])
+            self.assertLess(next(e["seq"] for e in sent if e["type"] == "items"),
+                            next(e["seq"] for e in sent if e["type"] == "state"))
+        self.assertFalse(any(e["type"] == "items" and e["session"] in ("history", "unseen") for e in events))
+        self.assertEqual([e["boot"] for e in events if e["type"] == "reset"], [runner.EVENTS.boot])
+        self.assertEqual(fetch("unseen")["items"][-1]["id"], "s2a")
+        start = runner.EVENTS.seq
+        store.sessions["seen"].flush()
+        self.assertFalse(runner.EVENTS.since(start, 0))
+
+    def test_checklist_progress_and_sessions_all_query(self):
         t0 = int(time.time())
-        a, b, c = "pin-a", "pin-b", "pin-c"
-        for i, sid in enumerate((a, b, c)):
+        a, b = "flat-a", "flat-b"
+        for i, sid in enumerate((a, b)):
             self._create_cli_session(sid, [(0, 14, 3, _make_user_step(sid, ts=t0 - 300 + i))]).read_db()
         runner.STORE.scan()
-        self.assertEqual(self.request("POST", f"/v1/sessions/{a}/organize", body={"pinned": 1795000001.0})[0], 200)
-        self.assertEqual(self.request("POST", f"/v1/sessions/{b}/organize", body={"pinned": 1795000002.0})[0], 200)
-
-        def order():
-            return [x["id"] for x in json.loads(self.request("GET", "/v1/sessions")[2])["sessions"]]
-
-        self.assertEqual(order()[:3], [a, b, c])
-        # A newer message in the second pinned chat does not lift it over the first.
-        self._create_cli_session(b, [(0, 14, 3, _make_user_step(b, ts=t0 - 300)),
-                                     (1, 14, 3, _make_user_step("again", ts=t0))]).read_db()
-        runner.STORE.scan()
-        self.assertEqual(order()[:3], [a, b, c])
-        self.assertEqual(self.request("POST", f"/v1/sessions/{a}/organize", body={"pinned": False})[0], 200)
-        self.assertEqual(order()[:1], [b])
-
-        # A pin an older app sent as `true` gets a time once, keeping the place it had, and keeps it after.
-        self.assertEqual(self.request("POST", f"/v1/sessions/{c}/organize", body={"pinned": True})[0], 200)
-        self.assertEqual(order()[:2], [c, b])
-        self.assertEqual(runner.STORE.org["sessions"][c]["pinned"], 1.0)
-        # Pinning again (an agent's update) keeps its place in pin order.
-        self.assertEqual(self.request("POST", f"/v1/sessions/{c}/organize", body={"pinned": 1795000009.0})[0], 200)
-        self.assertEqual(runner.STORE.org["sessions"][c]["pinned"], 1.0)
-        self._create_cli_session(a, [(0, 14, 3, _make_user_step(a, ts=t0 - 300)),
-                                     (1, 14, 3, _make_user_step("later", ts=t0 + 5))]).read_db()
-        runner.STORE.scan()
-        self.assertEqual(order()[:3], [c, b, a])
-
-    def test_archived_list_and_worker_rename(self):
-        t0 = int(time.time())
-        coord, worker, old = "side-coord-1", "side-worker-1", "side-old-1"
-        for sid in (coord, worker, old):
-            self._create_cli_session(sid, [(0, 14, 3, _make_user_step(sid, ts=t0 - 30))]).read_db()
-        runner.STORE.show_group({"session": coord, "title": "S", "members": [{"name": "worker-1", "session": worker}]})
-
-        self.assertEqual(self.request("POST", f"/v1/sessions/{old}/organize", body={"archived": True})[0], 200)
-        code, _, raw = self.request("GET", "/v1/sessions")
+        self.assertEqual(self.request("POST", f"/v1/sessions/{a}/organize", body={"title": "Alpha", "color": "#0099D4"})[0], 200)
+        code, _, raw = self.request("GET", "/v1/sessions?all=1")
         self.assertEqual(code, 200)
-        listing = json.loads(raw)
-        self.assertNotIn(old, [x["id"] for x in listing["sessions"]])
-        self.assertEqual([x["id"] for x in listing["archived"]], [old])
+        by_id = {x["id"]: x for x in json.loads(raw)["sessions"]}
+        self.assertIn(a, by_id)
+        self.assertIn(b, by_id)
+        self.assertEqual(by_id[a]["title"], "Alpha")
+        self.assertIsNone(json.loads(self.request("GET", "/v1/sessions/%s" % a)[2])["session"]["progress"])
+        # The conversation's progress is its engine's latest checklist, read from the transcript.
+        old = [{"title": "Old plan", "status": "done"}]
+        new = [{"title": "Parse", "status": "done"}, {"title": "Ship", "status": "in_progress"},
+               {"title": "Dropped", "status": "skipped"}, {"title": "Later", "status": "pending"}]
+        self._create_cli_session(a, [
+            (0, 14, 3, _make_user_step(a, ts=t0 - 300)),
+            (1, 132, 3, _make_tool_step(name="update_steps", args={"steps": old}, verb="", icon="", summary="", ts=t0 - 200)),
+            (2, 132, 3, _make_tool_step(name="update_steps", args={"steps": new}, verb="", icon="", summary="", ts=t0 - 100)),
+        ]).read_db()
+        seq = runner.EVENTS.seq
+        runner.STORE.sessions[a].flush()
+        expected = {"updated": t0 - 100, "groups": [{"steps": [
+            {"id": "c0", "title": "Parse", "status": "completed"}, {"id": "c1", "title": "Ship", "status": "working"},
+            {"id": "c2", "title": "Dropped", "status": "cancelled"}, {"id": "c3", "title": "Later", "status": "pending"}]}]}
+        self.assertEqual(json.loads(self.request("GET", "/v1/sessions/%s" % a)[2])["session"]["progress"], expected)
+        sent = [ev["progress"] for ev in runner.EVENTS.since(seq, 0.05) if ev["type"] == "progress" and ev["session"] == a]
+        self.assertEqual(sent, [expected])
+        seq = runner.EVENTS.seq
+        runner.STORE.sessions[a].flush()
+        self.assertFalse([ev for ev in runner.EVENTS.since(seq, 0.05) if ev["type"] == "progress"])
+        self.assertEqual(self.request("POST", "/v1/progress", body={"session": a, "progress": expected})[0], 404)
+        # Legacy routes return 404.
+        self.assertEqual(self.request("GET", "/v1/board/organize")[0], 404)
+        self.assertEqual(self.request("POST", "/v1/board", body={})[0], 404)
+        self.assertEqual(self.request("POST", "/v1/sections", body={"sections": []})[0], 404)
+        self.assertEqual(self.request("POST", "/v1/archived", body={"sessions": []})[0], 404)
+
+    def test_rename_and_board_state_live_signals(self):
+        t0 = int(time.time())
+        coord, worker = "side-coord-1", "side-worker-1"
+        for sid in (coord, worker):
+            self._create_cli_session(sid, [(0, 14, 3, _make_user_step(sid, ts=t0 - 30))]).read_db()
 
         self.assertEqual(self.request("POST", f"/v1/sessions/{worker}/organize", body={"title": "Planner"})[0], 200)
-        member = runner.STORE.swarm_detail(coord)["members"][0]
-        self.assertEqual((member["name"], member["title"]), ("worker-1", "Planner"))
         self.assertEqual(runner.STORE.get(worker).title, "Planner")
 
-        # A pinned worker is listed under its coordinator for every device, newest pin last.
-        self.assertEqual(self.request("POST", f"/v1/sessions/{worker}/organize", body={"pinned": 1795000000.5})[0], 200)
-        listing = json.loads(self.request("GET", "/v1/sessions")[2])
-        row = next(x for x in listing["sessions"] if x["id"] == coord)
-        self.assertEqual(row["pinned_workers"], [{"id": worker, "name": "Planner", "unread_at": 0.0, "read_at": row["pinned_workers"][0]["read_at"], "asking": False}])
-        self.assertEqual(self.request("POST", f"/v1/sessions/{worker}/organize", body={"pinned": False})[0], 200)
-        listing = json.loads(self.request("GET", "/v1/sessions")[2])
-        self.assertEqual(next(x for x in listing["sessions"] if x["id"] == coord)["pinned_workers"], [])
+        # board_state reports live asking/poses/subagents for Hub peers aggregation.
+        runner.STORE.sessions[worker].question = {"id": "q1", "questions": [{"key": "a", "question": "?"}]}
+        bs = runner.STORE.board_state()
+        self.assertIn(worker, bs["asking"])
+        self.assertIn("poses", bs)
+        self.assertIn("subagents", bs)
+        lst = json.loads(self.request("GET", "/v1/sessions")[2])
+        row = next(x for x in lst["sessions"] if x["id"] == coord)
+        self.assertNotIn("asking_workers", row)
+        self.assertFalse(row["waiting_on_you"])
 
-    def test_asking_workers_listed_on_coordinator_row(self):
-        """An unpinned worker waiting on a question is named on its coordinator's row (`asking_workers`) and in the
-        list's `asking` (what swarmd adds to a coordinator on another machine), apart from `pinned_workers`."""
+    def test_steps_meta_and_subagent_caches_avoid_redundant_rescans(self):
+        """Repeated summary/notification polls reuse cached step metadata and invalidate immediately on change."""
         t0 = int(time.time())
-        coord, worker, pinned, other = "ask-coord-1", "ask-worker-1", "ask-pinned-1", "ask-other-1"
-        for sid in (coord, worker, pinned, other):
-            self._create_cli_session(sid, [(0, 14, 3, _make_user_step(sid, ts=t0 - 30))]).read_db()
-        runner.STORE.show_group({"session": coord, "title": "S", "members": [
-            {"name": "floor-gap", "session": worker}, {"name": "pinned-one", "session": pinned}]})
-        self.assertEqual(self.request("POST", f"/v1/sessions/{pinned}/organize", body={"pinned": 1795000000.5})[0], 200)
-        # A worker whose coordinator lives on another machine: known only through its spawn.
-        with runner.STORE.lock:
-            runner.STORE._register_spawned_worker_locked(other, agent="remote-ask", swarm="ask-remote-coord", worker=True)
-
-        def listing():
-            return json.loads(self.request("GET", "/v1/sessions")[2])
-
-        def row(lst):
-            return next(x for x in lst["sessions"] if x["id"] == coord)
-
-        lst = listing()
-        self.assertEqual(row(lst)["asking_workers"], [])
-        self.assertFalse(row(lst)["waiting_on_you"])
-        self.assertEqual(lst["asking"], [])
-
-        q = {"id": "q1", "questions": [{"key": "a", "question": "?"}]}
-        for sid in (worker, pinned, other):
-            runner.STORE.sessions[sid].question = dict(q)
-        lst = listing()
-        self.assertEqual(sorted(w["id"] for w in row(lst)["asking_workers"]), sorted([worker, pinned]))
-        self.assertTrue(row(lst)["waiting_on_you"])
-        # Asking never pins: only the pinned worker is in pinned_workers.
-        self.assertEqual([w["id"] for w in row(lst)["pinned_workers"]], [pinned])
-        self.assertNotIn(worker, runner.STORE.org["sessions"].get(worker, {}).get("pinned", "") or "")
-        self.assertEqual(sorted((a["id"], a["swarm"]) for a in lst["asking"]),
-                         sorted([(worker, coord), (pinned, coord), (other, "ask-remote-coord")]))
-
-        # Answered (or archived): gone from both at once.
-        runner.STORE.sessions[worker].question = None
-        self.assertEqual(self.request("POST", f"/v1/sessions/{pinned}/organize", body={"archived": True})[0], 200)
-        lst = listing()
-        self.assertEqual(row(lst)["asking_workers"], [])
-        self.assertFalse(row(lst)["waiting_on_you"])
-        self.assertEqual([a["id"] for a in lst["asking"]], [other])
-
-    def test_archive_clears_pin_and_blocks_pinning(self):
-        t0 = int(time.time())
-        coord, worker, top, pbtxt_top = "ap-coord-1", "ap-worker-1", "ap-top-1", "ap-pbtxt-1"
-        for sid in (coord, worker, top, pbtxt_top):
-            self._create_cli_session(sid, [(0, 14, 3, _make_user_step(sid, ts=t0 - 30))]).read_db()
-        runner.STORE.show_group({"session": coord, "title": "S", "members": [{"name": "w", "session": worker}]})
-        # Simulate an agy annotation that has both archived: true and pinned: true on disk.
-        ann_dir = os.path.join(self.cli_dir, "annotations")
-        os.makedirs(ann_dir, exist_ok=True)
-        with open(os.path.join(ann_dir, f"{pbtxt_top}.pbtxt"), "w") as f:
-            f.write("archived: true\npinned: true\n")
-        runner.STORE.catalog()
-        runner.STORE.scan()
-
-        # Legacy agy archived+pinned is cleaned on scan and stays unpinned after unarchive.
-        listing = json.loads(self.request("GET", "/v1/sessions")[2])
-        pb_row = next(x for x in listing["archived"] if x["id"] == pbtxt_top)
-        self.assertFalse(pb_row["pinned"])
-        self.assertEqual(self.request("POST", f"/v1/sessions/{pbtxt_top}/organize", body={"archived": False})[0], 200)
-        listing = json.loads(self.request("GET", "/v1/sessions")[2])
-        pb_row = next(x for x in listing["sessions"] if x["id"] == pbtxt_top)
-        self.assertFalse(pb_row["pinned"])
-
-        # Archiving a pinned top-level chat unpins it; pinning while archived is ignored; unarchiving does not re-pin.
-        self.assertEqual(self.request("POST", f"/v1/sessions/{top}/organize", body={"pinned": 1795000001.0})[0], 200)
-        self.assertEqual(self.request("POST", f"/v1/sessions/{top}/organize", body={"archived": True})[0], 200)
-        listing = json.loads(self.request("GET", "/v1/sessions")[2])
-        self.assertFalse(next(x for x in listing["archived"] if x["id"] == top)["pinned"])
-        self.assertNotIn("pinned", runner.STORE.org["sessions"].get(top, {}))
-        self.assertEqual(self.request("POST", f"/v1/sessions/{top}/organize", body={"pinned": 1795000009.0})[0], 200)
-        self.assertNotIn("pinned", runner.STORE.org["sessions"].get(top, {}))
-        self.assertEqual(self.request("POST", f"/v1/sessions/{top}/organize", body={"archived": False})[0], 200)
-        listing = json.loads(self.request("GET", "/v1/sessions")[2])
-        self.assertFalse(next(x for x in listing["sessions"] if x["id"] == top)["pinned"])
-
-        # Archiving a pinned worker clears its pin and removes it from pinned_workers; unarchiving does not re-pin.
-        self.assertEqual(self.request("POST", f"/v1/sessions/{worker}/organize", body={"pinned": 1795000002.0})[0], 200)
-        listing = json.loads(self.request("GET", "/v1/sessions")[2])
-        self.assertEqual([w["id"] for w in next(x for x in listing["sessions"] if x["id"] == coord)["pinned_workers"]], [worker])
-        self.assertEqual(self.request("POST", f"/v1/sessions/{worker}/organize", body={"archived": True})[0], 200)
-        listing = json.loads(self.request("GET", "/v1/sessions")[2])
-        self.assertEqual(next(x for x in listing["sessions"] if x["id"] == coord)["pinned_workers"], [])
-        self.assertEqual(self.request("POST", f"/v1/sessions/{worker}/organize", body={"pinned": 1795000009.0})[0], 200)
-        self.assertNotIn("pinned", runner.STORE.org["sessions"].get(worker, {}))
-        self.assertEqual(self.request("POST", f"/v1/sessions/{worker}/organize", body={"archived": False})[0], 200)
-        listing = json.loads(self.request("GET", "/v1/sessions")[2])
-        self.assertEqual(next(x for x in listing["sessions"] if x["id"] == coord)["pinned_workers"], [])
-
-    def test_archive_while_busy_defers_until_turn_ends(self):
-        t0 = int(time.time())
-        sid = "defer-top-1"
-        s = self._create_cli_session(sid, [(0, 14, 3, _make_user_step("hi", ts=t0 - 120)),
-                                           (1, 15, 3, _make_planner_step(answer="done", ts=t0 - 110))])
+        sid = "cache-perf-1"
+        s = self._create_cli_session(sid, [
+            (0, 14, 3, _make_user_step(sid, ts=t0 - 30)),
+            (1, 15, 3, _make_planner_step(answer="first answer", ts=t0 - 20)),
+        ])
         s.read_db()
-        runner.STORE.scan()
-        self.assertEqual(self.request("POST", f"/v1/sessions/{sid}/organize", body={"pinned": 1795000001.0})[0], 200)
-        # Simulate an active turn: archiving defers without unpinning or cancelling.
-        s.turn = True
-        code, _, raw = self.request("POST", f"/v1/sessions/{sid}/organize", body={"archived": True, "pinned": False})
-        self.assertEqual(code, 200)
-        self.assertTrue(json.loads(raw).get("archive_pending"))
-        self.assertFalse(s.archived)
-        self.assertIn(sid, runner.STORE.archive_pending)
-        self.assertTrue(runner.STORE.org["sessions"][sid].get("pinned"))
-        # Flush while still busy keeps it active.
-        runner.STORE.flush_pending_archives()
-        self.assertFalse(s.archived)
-        # Explicit unarchive cancels pending archive.
-        self.assertEqual(self.request("POST", f"/v1/sessions/{sid}/organize", body={"archived": False})[0], 200)
-        self.assertNotIn(sid, runner.STORE.archive_pending)
-        # Sending a new message while pending archive also cancels it.
-        self.assertEqual(self.request("POST", f"/v1/sessions/{sid}/organize", body={"archived": True, "pinned": False})[0], 200)
-        self.assertIn(sid, runner.STORE.archive_pending)
-        self.assertEqual(self.request("POST", f"/v1/sessions/{sid}/messages", body={"text": "wait, one more"})[0], 202)
-        self.assertNotIn(sid, runner.STORE.archive_pending)
-        s.pending.clear()
-        s.queue.clear()
-        # Re-request archive while busy; once turn ends, flush archives and unpins it.
-        s.turn = True
-        self.assertEqual(self.request("POST", f"/v1/sessions/{sid}/organize", body={"archived": True, "pinned": False})[0], 200)
-        s.turn = False
-        runner.STORE.flush_pending_archives()
-        self.assertTrue(s.archived)
-        self.assertNotIn("pinned", runner.STORE.org["sessions"].get(sid, {}))
-        self.assertNotIn(sid, runner.STORE.archive_pending)
+
+        with mock.patch.object(runner, "silent_turn_steps", wraps=runner.silent_turn_steps) as spy:
+            s.summary()
+            s.summary()
+            runner.STORE._latest_notifiable_step(s)
+            runner.STORE.process_notifications(boot=True)
+            runner.STORE.process_notifications(boot=False)
+            self.assertEqual(spy.call_count, 1)
+
+            # Mutating steps via a fresh DB read invalidates the cache immediately.
+            _write_db(s.db_path, [
+                (0, 14, 3, _make_user_step(sid, ts=t0 - 30)),
+                (1, 15, 3, _make_planner_step(answer="first answer", ts=t0 - 20)),
+                (2, 14, 3, _make_user_step(sid, ts=t0 - 10)),
+                (3, 15, 3, _make_planner_step(answer="NO_REPLY", ts=t0 - 5)),
+            ])
+            s.read_db()
+            out = s.summary()
+            self.assertEqual(out["preview"], "first answer")
+            self.assertEqual(spy.call_count, 2)
+            # Subsequent poll hits cache again.
+            s.summary()
+            self.assertEqual(spy.call_count, 2)
+
+    def test_claude_load_db_skips_unchanged_idle_and_caches_agent_files(self):
+        """Idle Claude sessions skip STORE.lock in load_db, and live_subagents reuses _agent_files/_sub_tail."""
+        sid = "claude-cache-1"
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.object(runner, "CLAUDE_PROJECTS", td):
+                proj = runner.claude_project_dir(td)
+                os.makedirs(proj, exist_ok=True)
+                path = os.path.join(proj, sid + ".jsonl")
+                with open(path, "w") as f:
+                    f.write(json.dumps({
+                        "type": "user", "timestamp": "2026-12-14T10:00:00Z",
+                        "message": {"role": "user", "content": "hi"},
+                    }) + "\n")
+                cs = runner.ClaudeSession(sid, cwd=td)
+                cs._path = path
+                self.assertTrue(cs.load_db())
+                self.assertTrue(cs.read_db())
+                # Unchanged idle session returns None from load_db (no STORE.lock needed).
+                self.assertIsNone(cs.load_db())
+
+                # Appending a new line causes load_db to return True immediately.
+                with open(path, "a") as f:
+                    f.write(json.dumps({
+                        "type": "assistant", "timestamp": "2026-12-14T10:00:05Z",
+                        "message": {"role": "assistant", "content": [{"type": "text", "text": "hello"}]},
+                    }) + "\n")
+                self.assertTrue(cs.load_db())
+                self.assertTrue(cs.read_db())
+                self.assertIsNone(cs.load_db())
+
+                # _agent_files caches meta.json reads by _sub_stamp.
+                sub_dir = os.path.join(proj, sid, "subagents")
+                os.makedirs(sub_dir, exist_ok=True)
+                meta_path = os.path.join(sub_dir, "agent-sub1.meta.json")
+                sub_jsonl = os.path.join(sub_dir, "agent-sub1.jsonl")
+                with open(meta_path, "w") as f:
+                    json.dump({"toolUseId": "tu1"}, f)
+                with open(sub_jsonl, "w") as f:
+                    f.write(json.dumps({
+                        "type": "assistant",
+                        "message": {"content": [{"type": "text", "text": "scanning files"}]},
+                    }) + "\n")
+                cs._sub_stamp = (
+                    ("agent-sub1.meta.json", os.path.getmtime(meta_path), os.path.getsize(meta_path)),
+                    ("agent-sub1.jsonl", os.path.getmtime(sub_jsonl), os.path.getsize(sub_jsonl)),
+                )
+                m1, _ = cs._agent_files()
+                self.assertEqual(m1["sub1"]["toolUseId"], "tu1")
+                # Second call with same _sub_stamp returns cached dict without re-parsing disk.
+                m2, _ = cs._agent_files()
+                self.assertIs(m1, m2)
+                c1, last1 = cs._sub_tail(sub_jsonl, want=True)
+                self.assertEqual(last1, "scanning files")
+                c2, last2 = cs._sub_tail(sub_jsonl, want=True)
+                self.assertEqual((c1, last1), (c2, last2))
 
 
 class SubagentMemberTest(_SwarmdHTTPTestBase):
     def test_subagents_are_named_by_role_not_type(self):
-        """agy's invoke_subagent children all have agent_name `self` or `research`; the map and the
-        senders of their reports use the role the parent gave each one, and equal roles stay apart."""
+        """agy's invoke_subagent children all have agent_name `self` or `research`; their
+        senders and titles use the role the parent gave each one."""
         t0 = int(time.time())
         lead, kids = "sub-lead", ["sub-a", "sub-b", "sub-c"]
         for sid in [lead] + kids:
@@ -904,18 +1033,16 @@ class SubagentMemberTest(_SwarmdHTTPTestBase):
         runner.STORE.catalog()
         for sid in kids:
             runner.STORE.get(sid).turn = True
-        members = runner.STORE.swarm_detail(lead)["members"]
-        names = sorted(m["name"] for m in members)
-        self.assertEqual(names, ["Backend Perf Engineer", "WebView Perf Engineer", "WebView Perf Engineer 2"])
-        self.assertEqual({(m["kind"], m["parent"]) for m in members}, {("subagent", "coordinator")})
         self.assertEqual(runner.STORE.get("sub-a").title, "Backend Perf Engineer")
         sub = runner.STORE.get("sub-a")
         self.assertTrue(sub.summary()["subagent"])
+        self.assertEqual(sub.summary()["swarm"], lead)
         self.assertFalse(sub.state()["can_send"])
         self.assertFalse(runner.STORE.get(lead).summary()["subagent"])
+        self.assertEqual(runner.STORE.get(lead).summary()["subagents"], 3)
 
-    def test_a_finished_subagent_leaves_the_members(self):
-        """A subagent belongs to its parent's tool call: once that call is over it is no member at all."""
+    def test_a_finished_subagent_is_not_counted_live(self):
+        """A subagent belongs to its parent's tool call: once that call is over it is no longer live."""
         t0 = int(time.time())
         lead, kid = "fin-lead", "fin-kid"
         self._create_cli_session(lead, [(0, 14, 3, _make_user_step(lead, ts=t0 - 3600))]).read_db()
@@ -928,9 +1055,7 @@ class SubagentMemberTest(_SwarmdHTTPTestBase):
         con.commit()
         con.close()
         runner.STORE.catalog()
-        self.assertEqual(runner.STORE.swarm_detail(lead)["members"], [])
-        self.assertEqual(runner.STORE.swarm_counts(lead), (0, 0))
-        self.assertEqual(runner.STORE.pinned_workers(lead), [])
+        self.assertEqual(runner.STORE.get(lead).summary()["subagents"], 0)
 
 
 class PendingWakeTest(_SwarmdHTTPTestBase):
@@ -1001,6 +1126,68 @@ class ClaudeBypassTest(_SwarmdHTTPTestBase):
 
 
 class SwarmdMediaTest(_SwarmdHTTPTestBase):
+    def test_full_disk_during_send_and_read(self):
+        # app-bugs#475: both the notification write and the log of its failure hit ENOSPC.
+        s = self._create_cli_session("full-disk", [])
+        path = f"/v1/sessions/{s.id}"
+        full = OSError(errno.ENOSPC, "No space left on device")
+        with mock.patch.object(runner, "print", create=True, side_effect=full) as output, \
+             mock.patch.object(runner, "_atomic_write_json", side_effect=full) as write:
+            code, _, raw = self.request("POST", path + "/messages", {"text": "continue"})
+            self.assertEqual(code, 202)
+            self.assertEqual(json.loads(raw)["item"]["text"], "continue")
+            for _ in range(100):
+                if not s.turn:
+                    break
+                time.sleep(0.02)
+            prompts = [p["prompt"][0]["text"] for m, p in self.acp_calls if m == "session/prompt"]
+            self.assertEqual([p.splitlines()[0] for p in prompts], ["continue"])
+            code, _, raw = self.request("POST", path + "/read", {})
+            self.assertEqual(code, 200)
+            self.assertEqual(json.loads(raw)["read_at"], runner.STORE.notify_state["sessions"][s.id]["read_at"])
+            self.assertGreaterEqual(sum(c.args[0] == runner.notify_state_path() for c in write.call_args_list), 2)
+            self.assertGreaterEqual(sum("save notify_state failed" in c.args for c in output.call_args_list), 2)
+            self.assertTrue(any(k == "log" and "save notify_state failed" in d["text"] for _, k, d in runner.RECENT))
+        self.assertEqual(self.request("POST", path + "/read", {})[0], 200)
+        with open(runner.notify_state_path()) as f:
+            self.assertGreater(json.load(f)["sessions"][s.id]["read_at"], 0)
+
+    def test_full_disk_board_names_and_carried_look_retry(self):
+        store = runner.STORE
+        store.board_names = {"worker": "old"}
+        store.org["sessions"]["old"] = {"shape": "nuage"}
+        body = {"agents": {"worker": {"session": "new", "label": "Worker"}}}
+        with mock.patch.object(runner, "_atomic_write_json", side_effect=OSError(errno.ENOSPC, "full")):
+            self.assertEqual(self.request("POST", "/v1/board/names", body)[0], 200)
+            self.assertEqual(store.board_names, {"worker": "new"})
+            self.assertEqual(store.org["sessions"]["new"]["shape"], "nuage")
+        # Even an unchanged directory must retry the failed writes after space returns.
+        self.assertEqual(self.request("POST", "/v1/board/names", body)[0], 200)
+        with open(runner.BOARD_SESSIONS) as f:
+            self.assertEqual(json.load(f)["names"], store.board_names)
+        with open(runner.ORGANIZE) as f:
+            self.assertEqual(json.load(f)["sessions"]["new"]["shape"], "nuage")
+
+    def test_full_disk_board_message_still_queues_but_uploads_must_persist(self):
+        s = self._create_cli_session("board-full", [])
+        s.turn = True
+        path = f"/v1/sessions/{s.id}/messages"
+        full = OSError(errno.ENOSPC, "full")
+        with mock.patch.object(runner, "_atomic_write_json", side_effect=full):
+            code, _, raw = self.request("POST", path, {"agent": "worker", "by": "board", "text": "check", "invert": True})
+            self.assertEqual(code, 202)
+            self.assertEqual(runner.STORE.board[s.id], "worker")
+            self.assertEqual(runner.author_of(s.id, "check"), "board")
+            self.assertEqual([i["id"] for i in s.queue], [json.loads(raw)["item"]["id"]])
+            runner.STORE.save_pending()
+        runner.STORE.save_pending()
+        with open(os.path.join(self.state_dir, "pending.json")) as f:
+            self.assertEqual(json.load(f)[s.id][0]["_queue"][0]["text"], "check")
+        with mock.patch.object(runner, "open", create=True, side_effect=OSError(errno.ENOSPC, "upload full")):
+            code, _, _ = self.request("POST", path, {"attachments": [{"name": "a.txt", "data": "YQ=="}]})
+        self.assertEqual(code, 500)
+        self.assertEqual(len(s.queue), 1)
+
     def test_cli_media_decode_and_serve_and_fallback(self):
         sid = "cli-sess-1"
         png_disk = _make_png((10, 200, 30))
@@ -1359,22 +1546,6 @@ class SwarmdMediaTest(_SwarmdHTTPTestBase):
         _write_db(s.db_path, [(1, 14, 3, bad_step)])
         self.assertEqual(self.request("GET", f"/v1/sessions/{sid}/media/s1/0")[0], 404)
         self.assertEqual(self.request("GET", f"/v1/sessions/{sid}/media/s1/0?thumb=1")[0], 404)
-
-    def test_message_to_a_turn_parked_in_swarm_wait_stops_the_wait_and_prompts(self):
-        sid = "cli-parked-1"
-        s = self._create_cli_session(sid, [])
-        s.loaded = True
-        s.turn = True
-        s.last_step = (132, 1, "swarm_wait")
-        # Even a message meant to queue behind the turn (⌘⏎): the turn would never end.
-        code, _, raw = self.request("POST", f"/v1/sessions/{sid}/messages", body={"text": "are you there?", "invert": True})
-        self.assertEqual(code, 202)
-        self.assertFalse(json.loads(raw)["item"].get("queued"))
-        self.assertIn("session/cancel", [m for m, _ in self.acp_notifies])
-        deadline = time.time() + 3
-        while time.time() < deadline and not any(m == "session/prompt" for m, _ in self.acp_calls):
-            time.sleep(0.05)
-        self.assertTrue(any(m == "session/prompt" for m, _ in self.acp_calls))
 
     def test_queued_live_item_not_dropped_when_earlier_step_lands_and_steer_merges(self):
         sid = "cli-queue-1"
@@ -1762,6 +1933,7 @@ class SwarmdMediaTest(_SwarmdHTTPTestBase):
             self.assertEqual(c2, 202)
             live2 = json.loads(r2)["item"]
             self.assertTrue(live2.get("behind"))
+            self.assertIs(live2.get("turn_start"), False)
             self.assertFalse(live2.get("queued"))
             self.assertNotIn("session/cancel", [m for m, _ in self.acp_notifies])
             _, _, raw = self.request("GET", f"/v1/sessions/{sid}")
@@ -1796,7 +1968,7 @@ class SwarmdMediaTest(_SwarmdHTTPTestBase):
         self.assertEqual([m for m, _ in self.acp_calls], ["session/load", "session/prompt"])
         self.assertTrue(s.loaded)
 
-    def test_users_messages_reach_the_agent_with_the_time_he_sent_them(self):
+    def test_the_users_messages_reach_the_agent_with_the_time_they_sent_them(self):
         import time
 
         s = self._create_cli_session("cli-sent-at-1", [])
@@ -2056,86 +2228,63 @@ class SwarmdMediaTest(_SwarmdHTTPTestBase):
             (0, 14, 3, _make_user_step(text="Please investigate")),
             (1, 15, 3, _make_planner_step(thought=long_thought, answer="Initial answer")),
             (2, 132, 3, _make_tool_step(name="run_command", command=long_cmd, output=long_output, summary="run test")),
-            (3, 132, 3, _make_tool_step(name="post_message", args={"text": long_post}, verb="Posted", summary="board", command=None, output="posted")),
-            (4, 15, 3, _make_planner_step(thought="", answer="Final summary")),
+            (3, 14, 3, _make_user_step(text="Follow up")),
+            (4, 132, 3, _make_tool_step(name="post_message", args={"text": long_post}, verb="Posted", summary="board", command=None, output="posted")),
+            (5, 15, 3, _make_planner_step(thought="", answer="Final summary")),
         ]
         self._create_cli_session(coord, [(0, 14, 3, _make_user_step(text="Start swarm"))])
         self._create_cli_session(wid, steps)
 
-        runner.STORE.show_group({
-            "session": coord, "title": "Perf Swarm",
-            "members": [{"name": "worker-a", "session": wid}],
-            "posts": [{"seq": 1, "agent": "worker-a", "text": "B" * 600}],
-        })
-
-        # 1) Default GET (always slim, no inline swarm_detail unless include_swarm=1)
-        code, _, raw_full = self.request("GET", f"/v1/sessions/{wid}?include_swarm=1")
+        # 1) Default GET (always slim, no inline swarm_detail)
+        code, _, raw_full = self.request("GET", f"/v1/sessions/{wid}")
         self.assertEqual(code, 200)
         doc_full = json.loads(raw_full)
         self.assertFalse(doc_full["has_older"])
-        self.assertIn("swarm_detail", doc_full["session"])
+        self.assertNotIn("swarm_detail", doc_full["session"])
         full_items = doc_full["session"]["items"]
-        self.assertEqual([i["id"] for i in full_items], ["s0", "s1t", "s1a", "s2", "s3", "s4a"])
+        self.assertEqual([i["id"] for i in full_items], ["s0", "s1t", "s1a", "s2", "s3", "s4", "s5a"])
         self.assertNotIn("output", full_items[3]["tool"])
-        self.assertEqual(full_items[4]["tool"]["post"], long_post)
-        # The map's member card: thoughts and tool calls, the board post left out, long text clipped.
-        recent = runner.STORE.swarm_detail(coord)["members"][0]["recent"]
-        self.assertEqual([r["kind"] for r in recent], ["thought", "tool"])
-        self.assertTrue(recent[0]["text"].startswith("First line of deep reasoning") and len(recent[0]["text"]) < 240)
-        self.assertEqual(recent[1]["icon"], "terminal")
+        self.assertEqual(full_items[5]["tool"]["post"], long_post)
 
-        # 2) Slim + limit=2: omits swarm_detail, trims tool & thought, paginates cleanly with before=<oldest_id>
+        # 2) Slim + limit=2: counts visible items and keeps turn tools together, paginates cleanly with before=<oldest_id>
         code, _, raw_p1 = self.request("GET", f"/v1/sessions/{wid}?limit=2")
         self.assertEqual(code, 200)
         p1 = json.loads(raw_p1)
         self.assertNotIn("swarm_detail", p1["session"])
         self.assertTrue(p1["has_older"])
         self.assertEqual(p1["oldest_id"], "s3")
-        self.assertEqual([i["id"] for i in p1["session"]["items"]], ["s3", "s4a"])
-        # s3 tool stripped of output/args, but the board post itself stays: the board card shows it
-        s3_tool = p1["session"]["items"][0]["tool"]
-        self.assertEqual(s3_tool["name"], "post_message")
+        self.assertEqual([i["id"] for i in p1["session"]["items"]], ["s3", "s4", "s5a"])
+        # s4 tool stripped of output/args, but the board post itself stays: the board card shows it
+        s4_tool = p1["session"]["items"][1]["tool"]
+        self.assertEqual(s4_tool["name"], "post_message")
         for dropped in ("output", "args", "command", "cwd", "exit"):
-            self.assertNotIn(dropped, s3_tool)
-        self.assertEqual(s3_tool["post"], long_post)
-        # s4a agent kept intact
-        self.assertEqual(p1["session"]["items"][1]["text"], "Final summary")
+            self.assertNotIn(dropped, s4_tool)
+        self.assertEqual(s4_tool["post"], long_post)
+        # s5a agent kept intact
+        self.assertEqual(p1["session"]["items"][2]["text"], "Final summary")
 
-        # Page 2 with before=s3
+        # Page 2 with before=s3 returns the entire first turn (s0, s1t, s1a, s2)
         code, _, raw_p2 = self.request("GET", f"/v1/sessions/{wid}?slim=1&limit=2&before=s3")
         self.assertEqual(code, 200)
         p2 = json.loads(raw_p2)
-        self.assertTrue(p2["has_older"])
-        self.assertEqual(p2["oldest_id"], "s1a")
-        self.assertEqual([i["id"] for i in p2["session"]["items"]], ["s1a", "s2"])
-        self.assertEqual(p2["session"]["items"][0]["text"], "Initial answer")
-        self.assertNotIn("output", p2["session"]["items"][1]["tool"])
-        self.assertNotIn("command", p2["session"]["items"][1]["tool"])
-
-        # Page 3 with before=s1a
-        code, _, raw_p3 = self.request("GET", f"/v1/sessions/{wid}?slim=1&limit=2&before=s1a")
-        self.assertEqual(code, 200)
-        p3 = json.loads(raw_p3)
-        self.assertFalse(p3["has_older"])
-        self.assertEqual(p3["oldest_id"], "s0")
-        self.assertEqual([i["id"] for i in p3["session"]["items"]], ["s0", "s1t"])
-        slim_thought = p3["session"]["items"][1]["text"]
+        self.assertFalse(p2["has_older"])
+        self.assertEqual(p2["oldest_id"], "s0")
+        self.assertEqual([i["id"] for i in p2["session"]["items"]], ["s0", "s1t", "s1a", "s2"])
+        self.assertEqual(p2["session"]["items"][2]["text"], "Initial answer")
+        self.assertNotIn("output", p2["session"]["items"][3]["tool"])
+        self.assertNotIn("command", p2["session"]["items"][3]["tool"])
+        slim_thought = p2["session"]["items"][1]["text"]
         self.assertTrue(slim_thought.startswith("First line of deep reasoning\n") and len(slim_thought) <= runner.SLIM_THOUGHT_MAX + 1)
 
         # Concatenating all pages reproduces exact order with zero duplicates or gaps
-        combined = [i["id"] for i in (p3["session"]["items"] + p2["session"]["items"] + p1["session"]["items"])]
+        combined = [i["id"] for i in (p2["session"]["items"] + p1["session"]["items"])]
         self.assertEqual(combined, [i["id"] for i in full_items])
 
         # Numeric ord cursor also works
-        s2_ord = p2["session"]["items"][1]["ord"]
-        code, _, raw_ord = self.request("GET", f"/v1/sessions/{wid}?slim=1&limit=2&before={s2_ord}")
+        s3_ord = p1["session"]["items"][0]["ord"]
+        code, _, raw_ord = self.request("GET", f"/v1/sessions/{wid}?slim=1&limit=2&before={s3_ord}")
         self.assertEqual(code, 200)
-        self.assertEqual([i["id"] for i in json.loads(raw_ord)["session"]["items"]], ["s1t", "s1a"])
-
-        # include_swarm=1 overrides slim default
-        code, _, raw_inc = self.request("GET", f"/v1/sessions/{wid}?slim=1&limit=2&include_swarm=1")
-        self.assertEqual(code, 200)
-        self.assertIn("swarm_detail", json.loads(raw_inc)["session"])
+        self.assertEqual([i["id"] for i in json.loads(raw_ord)["session"]["items"]], ["s0", "s1t", "s1a", "s2"])
 
         # Full item endpoint still returns complete untruncated tool output and thought
         code, _, raw_tool = self.request("GET", f"/v1/sessions/{wid}/items/s2")
@@ -2147,37 +2296,125 @@ class SwarmdMediaTest(_SwarmdHTTPTestBase):
         self.assertEqual(code, 200)
         self.assertEqual(json.loads(raw_th)["item"]["text"], long_thought)
 
-        # GET /v1/swarms/<coord> serves full board while clipping member.last_post preview
-        code, _, raw_sw = self.request("GET", f"/v1/swarms/{coord}")
-        self.assertEqual(code, 200)
-        sw_doc = json.loads(raw_sw)["swarm"]
-        self.assertEqual(sw_doc["id"], coord)
-        self.assertEqual(sw_doc["board"][0]["text"], "B" * 600)
-        self.assertLessEqual(len(sw_doc["members"][0]["last_post"]["text"]), runner.MEMBER_POST_PREVIEW_MAX + 4)
-
-        self.assertEqual(self.request("GET", "/v1/swarms/nonexistent")[0], 404)
+        self.assertEqual(self.request("GET", f"/v1/swarms/{coord}")[0], 404)
         self.assertEqual(self.request("GET", f"/v1/sessions/{wid}?limit=0")[0], 400)
 
+    def test_visible_turn_pagination_heavy_tools_and_safety_cap(self):
+        # 1) Replica of app-bugs#335 (57c4d1e3): 1 brief + 438 folded tool/thought/note + 2 NO_REPLY turns
+        heavy = [{"id": "s0", "ord": 0, "kind": "inbox", "brief": True, "sender": "lead", "text": "Fix bug"}]
+        for i in range(1, 439):
+            kind = "thought" if i % 6 == 0 else "note" if i % 19 == 0 else "tool"
+            it = {"id": f"s{i}", "ord": i * 4, "kind": kind, "text": "step"}
+            if kind == "tool":
+                it["tool"] = {"name": "run_command", "status": "done"}
+            heavy.append(it)
+        heavy.append({"id": "s529a", "ord": 2117, "kind": "agent", "text": "NO_REPLY"})
+        heavy.append({"id": "s530", "ord": 2120, "kind": "inbox", "sender": "peer", "text": "sync check"})
+        heavy.append({"id": "s531a", "ord": 2125, "kind": "agent", "text": "NO_REPLY"})
+
+        selected, has_older = runner.select_page_items(heavy, limit=80)
+        self.assertFalse(has_older)
+        self.assertEqual(len(selected), 442)
+        self.assertEqual(selected[0]["id"], "s0")
+
+        # limit=1 stays a lightweight 1-item probe
+        probe, probe_older = runner.select_page_items(heavy, limit=1)
+        self.assertTrue(probe_older)
+        self.assertEqual([x["id"] for x in probe], ["s531a"])
+
+        # 2) Multi-turn heavy-tool session with interleaved silent NO_REPLY turn and visible tool blocks
+        multi = []
+        ord_v = 0
+        for t in range(1, 4):
+            multi.append({"id": f"u{t}", "ord": ord_v, "kind": "user", "text": f"Prompt {t}"})
+            ord_v += 1
+            for k in range(25):
+                multi.append({"id": f"t{t}_{k}", "ord": ord_v, "kind": "tool",
+                              "tool": {"name": "read_file", "status": "done"}})
+                ord_v += 1
+            if t == 2:
+                multi.append({"id": "q2", "ord": ord_v, "kind": "tool",
+                              "tool": {"name": "ask_question", "status": "done"}})
+                ord_v += 1
+            multi.append({"id": f"a{t}", "ord": ord_v, "kind": "agent", "text": f"Answer {t}"})
+            ord_v += 1
+            if t == 2:
+                multi.append({"id": "si1", "ord": ord_v, "kind": "inbox", "sender": "bot", "text": "ping"})
+                ord_v += 1
+                for k in range(15):
+                    multi.append({"id": f"st_{k}", "ord": ord_v, "kind": "tool",
+                                  "tool": {"name": "read_file", "status": "done"}})
+                    ord_v += 1
+                multi.append({"id": "sa1", "ord": ord_v, "kind": "agent", "text": "NO_REPLY"})
+                ord_v += 1
+
+        # Simulate continuous Session.page() cursor walk with limit=2
+        sid = "heavy-multi-1"
+        self._create_cli_session(sid, [(0, 14, 3, _make_user_step(text="placeholder"))])
+        sess = runner.STORE.sessions[sid]
+        sess.items = lambda: list(multi)
+        collected = []
+        before = None
+        for _ in range(10):
+            detail, older, oldest_id = sess.page(limit=2, before=before)
+            page_ids = [i["id"] for i in detail["items"]]
+            self.assertTrue(len(page_ids) > 0)
+            collected = page_ids + collected
+            if not older:
+                break
+            before = oldest_id
+        self.assertEqual(collected, [i["id"] for i in multi])
+
+        # 3) Safety cap on extreme single turn (1900 tools): caps each page at PAGE_RAW_MIN (800), seamless cursors
+        giant = [{"id": "g_u", "ord": 0, "kind": "user", "text": "huge task"}]
+        for i in range(1, 1901):
+            giant.append({"id": f"g_{i}", "ord": i, "kind": "tool",
+                          "tool": {"name": "run_command", "status": "done"}})
+        giant.append({"id": "g_a", "ord": 1901, "kind": "agent", "text": "done"})
+        sess.items = lambda: list(giant)
+
+        d1, o1, oid1 = sess.page(limit=80)
+        self.assertEqual(len(d1["items"]), runner.PAGE_RAW_MIN)
+        self.assertTrue(o1)
+        d2, o2, oid2 = sess.page(limit=80, before=oid1)
+        self.assertEqual(len(d2["items"]), runner.PAGE_RAW_MIN)
+        self.assertTrue(o2)
+        d3, o3, oid3 = sess.page(limit=80, before=oid2)
+        self.assertEqual(len(d3["items"]), 302)
+        self.assertFalse(o3)
+        self.assertEqual(oid3, "g_u")
+        self.assertEqual(
+            [i["id"] for i in (d3["items"] + d2["items"] + d1["items"])],
+            [i["id"] for i in giant],
+        )
+
+        # 4) Visibility predicate edge cases
+        self.assertTrue(runner.is_visible_page_item({"kind": "tool", "tool": {"name": "ask_question", "status": "done"}}))
+        self.assertFalse(runner.is_visible_page_item({"kind": "tool", "tool": {"name": "ask_question", "status": "running"}}))
+        self.assertTrue(runner.is_visible_page_item({"kind": "tool", "tool": {"name": "write_file", "status": "done", "artifact": {"relPath": "a.html"}}}))
+        self.assertFalse(runner.is_visible_page_item({"kind": "tool", "tool": {"name": "write_file", "status": "done", "artifact": {"relPath": "a.html", "userFacing": False}}}))
+        self.assertFalse(runner.is_visible_page_item({"kind": "tool", "tool": {"name": "write_file", "status": "failed", "artifact": {"relPath": "a.html"}}}))
+        self.assertFalse(runner.is_visible_page_item({"kind": "agent", "text": "   "}))
+        self.assertFalse(runner.is_visible_page_item({"kind": "agent", "text": "NO_REPLY"}))
+        self.assertTrue(runner.is_visible_page_item({"kind": "error", "text": "boom"}))
+
     def test_hand_picked_icon_and_color(self):
-        coord, wid = "coord-icon-1", "worker-icon-1"
-        self._create_cli_session(coord, [(0, 14, 3, _make_user_step(text="Start swarm"))])
+        wid = "worker-icon-1"
         self._create_cli_session(wid, [(0, 14, 3, _make_user_step(text="Audit the data"))])
-        runner.STORE.show_group({"session": coord, "title": "Icons", "members": [{"name": "data-audit", "session": wid}]})
 
         code, _, _ = self.request("POST", f"/v1/sessions/{wid}/organize", {"shape": "hexagone", "face": "fier", "color": "#00A89E"})
         self.assertEqual(code, 200)
-        member = runner.STORE.swarm_detail(coord)["members"][0]
-        self.assertEqual((member["shape"], member["face"], member["color"]), ("hexagone", "fier", "#00A89E"))
-        self.assertEqual(runner.STORE.sessions[wid].summary()["shape"], "hexagone")
+        summ = runner.STORE.sessions[wid].summary()
+        self.assertEqual((summ["shape"], summ["face"], summ["color"]), ("hexagone", "fier", "#00A89E"))
 
         # Back to automatic: an empty value drops the choice, and the app picks again.
         self.request("POST", f"/v1/sessions/{wid}/organize", {"shape": "", "face": None, "color": None})
-        member = runner.STORE.swarm_detail(coord)["members"][0]
-        self.assertEqual((member["shape"], member["face"], member["color"]), (None, None, None))
+        summ = runner.STORE.sessions[wid].summary()
+        self.assertEqual((summ["shape"], summ["face"], summ["color"]), (None, None, None))
 
     def test_agent_look_follows_the_agent(self):
         # An agent's mark is drawn from its name: a restart or another engine gives it a new conversation,
-        # and what the user picked by hand goes with it; the runner hands out no colors of its own.
+        # and what Ada picked by hand goes with it; the runner hands out no colors of its own.
         self._create_cli_session("look-old", [(0, 14, 3, _make_user_step(text="old"))])
         self._create_cli_session("look-new", [(0, 14, 3, _make_user_step(text="new"))])
         self.request("POST", "/v1/sessions/look-old/organize", {"shape": "nuage", "color": "#2BA159"})
@@ -2192,136 +2429,11 @@ class SwarmdMediaTest(_SwarmdHTTPTestBase):
                 sender = runner.STORE._sender_locked(runner.STORE.sessions["look-new"])
             self.assertEqual((sender["key"], sender["member"]), ("face-seed", True))
 
-    def test_sse_v3_member_deltas(self):
-        coord, w1, w2 = "coord-v3", "worker-v3-a", "worker-v3-b"
-        self._create_cli_session(coord, [(0, 14, 3, _make_user_step(text="coord"))])
-        s1 = self._create_cli_session(w1, [(0, 14, 3, _make_user_step(text="a"))])
-        self._create_cli_session(w2, [(0, 14, 3, _make_user_step(text="b"))])
-        runner.STORE.show_group({
-            "session": coord, "title": "V3",
-            "members": [{"name": "alpha", "session": w1}, {"name": "beta", "session": w2}],
-        })
-        with runner.STORE.lock:
-            runner.STORE.emit_swarms(quiet=True)
-
-        seq0 = runner.EVENTS.seq
-        with runner.STORE.lock:
-            s1.updated = 13000.0
-            runner.STORE.emit_swarms(quiet=False)
-        v3 = runner.EVENTS.since(seq0, 0.05)
-        self.assertEqual([e["type"] for e in v3], ["swarm_members_delta"])
-        self.assertEqual([m["name"] for m in v3[0]["members"]], ["alpha"])
-        self.assertEqual(sorted(v3[0]["names"]), ["alpha", "beta"])
-
-    def test_sse_incremental_swarm_events_and_selective_dirty(self):
-        coord = "coord-sse-1"
-        wid = "worker-sse-1"
-        other1 = "unrelated-1"
-        other2 = "unrelated-2"
-
-        s_coord = self._create_cli_session(coord, [(0, 14, 3, _make_user_step(text="coord"))])
-        s_worker = self._create_cli_session(wid, [(0, 14, 3, _make_user_step(text="work"))])
-        s_other1 = self._create_cli_session(other1, [(0, 14, 3, _make_user_step(text="o1"))])
-        s_other2 = self._create_cli_session(other2, [(0, 14, 3, _make_user_step(text="o2"))])
-
-        runner.STORE.show_group({
-            "session": coord, "title": "Swarm V3",
-            "members": [{"name": "alpha", "session": wid}],
-            "posts": [{"seq": 1, "agent": "coordinator", "text": "post 1"}],
-        })
-        with runner.STORE.lock:
-            runner.STORE.emit_swarms(quiet=True)
-            for s in (s_coord, s_worker, s_other1, s_other2):
-                s.dirty = False
-
-        # 1) Member change -> emits swarm_members_delta
-        seq0 = runner.EVENTS.seq
-        with runner.STORE.lock:
-            s_worker.updated = 12345.0
-            runner.STORE.emit_swarms(quiet=False)
-
-        evs = runner.EVENTS.since(seq0, 0.05)
-        self.assertEqual([e["type"] for e in evs], ["swarm_members_delta"])
-        self.assertEqual(evs[0]["id"], coord)
-        self.assertNotIn("board", evs[0])
-        self.assertEqual(len(evs[0]["members"]), 1)
-        self.assertEqual(evs[0]["names"], ["alpha"])
-
-        # 2) No change -> no duplicate events
-        seq1 = runner.EVENTS.seq
-        with runner.STORE.lock:
-            runner.STORE.emit_swarms(quiet=False)
-        self.assertEqual(runner.EVENTS.since(seq1, 0.01), [])
-
-        # 3) Board append only -> show_group() does NOT dirty unrelated sessions; emits swarm_members_delta + swarm_board append
-        runner.STORE.show_group({
-            "session": coord, "title": "Swarm V3",
-            "members": [{"name": "alpha", "session": wid}],
-            "posts": [
-                {"seq": 1, "agent": "coordinator", "text": "post 1"},
-                {"seq": 2, "agent": "alpha", "text": "post 2"},
-            ],
-        })
-        self.assertFalse(s_other1.dirty)
-        self.assertFalse(s_other2.dirty)
-        self.assertFalse(s_coord.dirty)
-        self.assertFalse(s_worker.dirty)
-
-        seq2 = runner.EVENTS.seq
-        with runner.STORE.lock:
-            runner.STORE.emit_swarms(quiet=False)
-        evs = runner.EVENTS.since(seq2, 0.05)
-        self.assertEqual([e["type"] for e in evs], ["swarm_members_delta", "swarm_board"])
-        self.assertEqual(evs[1]["id"], coord)
-        self.assertEqual(len(evs[1]["append"]), 1)
-        self.assertEqual(evs[1]["append"][0]["seq"], 2)
-
-        # 4) Member change -> show_group() dirties ONLY coord and its workers, NOT unrelated sessions
-        runner.STORE.show_group({
-            "session": coord, "title": "Swarm V3",
-            "members": [{"name": "alpha", "session": wid, "archived": True}],
-            "posts": [
-                {"seq": 1, "agent": "coordinator", "text": "post 1"},
-                {"seq": 2, "agent": "alpha", "text": "post 2"},
-            ],
-        })
-        self.assertTrue(s_coord.dirty)
-        self.assertTrue(s_worker.dirty)
-        self.assertFalse(s_other1.dirty)
-        self.assertFalse(s_other2.dirty)
-
-        # 5) Board truncation/reset -> falls back to full swarm event
-        runner.STORE.show_group({
-            "session": coord, "title": "Swarm V3",
-            "members": [{"name": "alpha", "session": wid, "archived": True}],
-            "posts": [{"seq": 1, "agent": "coordinator", "text": "fresh board"}],
-        })
-        seq3 = runner.EVENTS.seq
-        with runner.STORE.lock:
-            runner.STORE.emit_swarms(quiet=False)
-        reset_evs = runner.EVENTS.since(seq3, 0.05)
-        self.assertEqual([e["type"] for e in reset_evs], ["swarm"])
-        self.assertEqual(reset_evs[0]["swarm"]["board"][0]["text"], "fresh board")
-
-        # 6) Real HTTP SSE wire test
+    def test_sse_ahead_follower_gets_reset(self):
+        # A follower ahead of this log (its number is from before a restart) gets a reset, even without a boot:
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
         try:
-            conn.request("GET", f"/v1/events?since={seq2}&boot={runner.EVENTS.boot}&v=3")
-            resp = conn.getresponse()
-            self.assertEqual(resp.status, 200)
-            received = []
-            while len(received) < 3:
-                line = resp.readline().decode("utf-8", "replace")
-                if line.startswith("data:"):
-                    received.append(json.loads(line[5:].strip()))
-            self.assertEqual([e["type"] for e in received], ["swarm_members_delta", "swarm_board", "swarm"])
-        finally:
-            conn.close()
-
-        # 7) A follower ahead of this log (its number is from before a restart) gets a reset, even without a boot:
-        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
-        try:
-            conn.request("GET", f"/v1/events?since={runner.EVENTS.seq + 5000}&boot=&v=3")
+            conn.request("GET", f"/v1/events?since={runner.EVENTS.seq + 5000}&boot=")
             resp = conn.getresponse()
             while not (line := resp.readline().decode("utf-8", "replace")).startswith("data:"):
                 pass
@@ -2361,16 +2473,28 @@ class InboxSenderTest(unittest.TestCase):
         cron = runner.step_items(5, 101, 3, mk101("cron (every 15 minutes): Cron trigger #1", "> 巡检"))
         self.assertEqual([(i["kind"], i.get("source")) for i in cron], [("wake", "timer")])
 
-        # A background command mentioning "Cron" in its summary must NOT be misread as a cron timer.
+        # A background command mentioning "Cron" in its summary must NOT be misread as a cron timer,
+        # whether it finishes or hits Notification timeout reached.
         task = runner.step_items(6, 101, 3, mk101("Check Cron status finished", 'Task id "abc/task-6" finished with result:\n0'))
         self.assertEqual([(i["kind"], i.get("source"), i["text"]) for i in task], [("note", None, "Check Cron status finished")])
+        timeout_task = runner.step_items(
+            7, 101, 3,
+            mk101("Check Cron status: Notification timeout reached",
+                  "Background command is still running after 120s: check-cron"),
+        )
+        self.assertEqual([(i["kind"], i.get("source"), i["text"]) for i in timeout_task],
+                         [("note", None, "Check Cron status: Notification timeout reached")])
 
 
 class IdleTaskWakeTest(_SwarmdHTTPTestBase):
     def test_agy_background_task_waking_idle_turn_becomes_task_wake(self):
-        def mk101(title, body, ts):
+        def mk101(title, body, ts, msg_type="task_notification", sender=""):
             meta = _pb_bytes(1, _pb_varint(1, ts))
             note = _pb_bytes(2, _pb_bytes(1, title) + _pb_bytes(10, _pb_bytes(1, body)))
+            if msg_type:
+                note += _pb_bytes(3, msg_type)
+            if sender:
+                note += _pb_bytes(4, _pb_bytes(3, sender) + _pb_bytes(4, body))
             return _pb_varint(1, 101) + _pb_varint(4, 3) + _pb_bytes(5, meta) + _pb_bytes(114, note)
 
         t0 = 1796200000
@@ -2387,22 +2511,78 @@ class IdleTaskWakeTest(_SwarmdHTTPTestBase):
         s.apply_db(s.load_db())
         by_id = {it["id"]: it for it in s.db_items}
         self.assertEqual(by_id["s2"]["kind"], "note")
+        self.assertNotIn("_task_wake", by_id["s2"])
         self.assertEqual((by_id["s4"]["kind"], by_id["s4"].get("source")), ("wake", "task"))
 
+    def test_notification_timeout_and_idle_task_wakes_split_turn_from_no_reply(self):
+        # app-bugs#332: Notification timeout reached / canceled / idle-task notices arriving after a
+        # visible agent reply must promote to kind="wake", source="task" so a following NO_REPLY turn
+        # never merges into (or silences) the preceding visible reply.
+        def mk101(title, body, ts, msg_type="task_notification", sender="sid/task-1"):
+            meta = _pb_bytes(1, _pb_varint(1, ts))
+            note = _pb_bytes(2, _pb_bytes(1, title) + _pb_bytes(10, _pb_bytes(1, body)))
+            if msg_type:
+                note += _pb_bytes(3, msg_type)
+            if sender:
+                note += _pb_bytes(4, _pb_bytes(3, sender) + _pb_bytes(4, body))
+            return _pb_varint(1, 101) + _pb_varint(4, 3) + _pb_bytes(5, meta) + _pb_bytes(114, note)
+
+        t0 = 1796210000
+        s = self._create_cli_session("agy-timeout-wake", [
+            (0, 14, 3, _make_user_step(text="现在状态如何", ts=t0)),
+            (1, 132, 3, _make_tool_step(summary="check status", ts=t0 + 1)),
+            (2, 101, 3, mk101("Mid-turn worker: Notification timeout reached",
+                              "Background command is still running after 60s: worker", ts=t0 + 2)),
+            (3, 15, 3, _make_planner_step(answer="两路进程都在稳步推进。", ts=t0 + 5)),
+            (4, 101, 3, mk101("Worker A: Notification timeout reached",
+                              "Background command is still running after 480s: worker-a", ts=t0 + 180)),
+            (5, 132, 3, _make_tool_step(summary="poll worker a", ts=t0 + 181)),
+            (6, 15, 3, _make_planner_step(answer="NO_REPLY", ts=t0 + 185)),
+            (7, 101, 3, mk101("Worker B: Notification timeout reached",
+                              "Background command is still running after 900s: worker-b", ts=t0 + 200)),
+            (8, 15, 3, _make_planner_step(answer="NO_REPLY", ts=t0 + 205)),
+            (9, 101, 3, mk101("Outstanding background tasks",
+                              "[Notice] The conversation has been idle for 30m with background tasks still running.",
+                              ts=t0 + 2000, msg_type="", sender="system")),
+            (10, 15, 3, _make_planner_step(answer="NO_REPLY", ts=t0 + 2005)),
+            (11, 101, 3, mk101("Worker C was canceled",
+                               'Task id "sid/task-3" was canceled with result:\nTool execution was canceled',
+                               ts=t0 + 2100)),
+            (12, 15, 3, _make_planner_step(answer="Worker C canceled.", ts=t0 + 2105)),
+            (13, 101, 3, mk101("System Message",
+                               "[Notice] All your subagents and background tasks have been stopped due to server restart.",
+                               ts=t0 + 2200, msg_type="", sender="system")),
+        ])
+        s.apply_db(s.load_db())
+        by_id = {it["id"]: it for it in s.db_items}
+        # Mid-turn timeout stays a hidden note (no internal _task_wake leaked).
+        self.assertEqual(by_id["s2"]["kind"], "note")
+        self.assertNotIn("_task_wake", by_id["s2"])
+        # Post-reply task notifications & idle-task notice promote to task wakes.
+        for sid_key in ("s4", "s7", "s9", "s11"):
+            self.assertEqual((by_id[sid_key]["kind"], by_id[sid_key].get("source")), ("wake", "task"), sid_key)
+        # Passive server-restart System Message is never promoted to a task wake.
+        self.assertEqual(by_id["s13"]["kind"], "note")
+        self.assertNotIn("_task_wake", by_id["s13"])
+        # Silent-turn classification splits at task wakes so s3 is NOT silenced by s6/s8/s10 NO_REPLY.
+        silent = runner.silent_turn_steps(s.steps)
+        self.assertNotIn(3, silent)
+        self.assertIn(6, silent)
+        self.assertIn(8, silent)
+        self.assertIn(10, silent)
+        self.assertNotIn(12, silent)
+        # Visible reply s3 stays in items() right before s4 wake(task).
+        kinds_after_user = [(it["id"], it["kind"], it.get("source")) for it in s.items() if it["id"] in ("s0", "s3a", "s4", "s6a", "s7", "s8a")]
+        self.assertEqual(kinds_after_user, [
+            ("s0", "user", None),
+            ("s3a", "agent", None),
+            ("s4", "wake", "task"),
+            ("s6a", "agent", None),
+            ("s7", "wake", "task"),
+            ("s8a", "agent", None),
+        ])
 
 
-class BoardChangeTest(unittest.TestCase):
-    def test_a_full_window_that_slides_is_an_append(self):
-        self.assertEqual(runner.board_change(["a", "b", "c"], ["b", "c", "d"]), ("append", 2))
-        self.assertEqual(runner.board_change(["a", "b", "c"], ["c", "d", "e"]), ("append", 1))
-        self.assertEqual(runner.board_change(["a", "b"], ["a", "b", "c"]), ("append", 2))
-
-    def test_nothing_new_and_real_changes(self):
-        self.assertEqual(runner.board_change(["a", "b"], ["a", "b"]), (None, 0))
-        self.assertEqual(runner.board_change(["a", "b", "c"], ["b", "c"]), (None, 0))
-        self.assertEqual(runner.board_change(["a", "b", "c"], ["b", "x", "d"]), ("reset", 0))
-        self.assertEqual(runner.board_change(["a", "b"], ["x", "y"]), ("reset", 0))
-        self.assertEqual(runner.board_change(["a"], []), (None, 0))
 
 if __name__ == "__main__":
     unittest.main()
@@ -2459,8 +2639,8 @@ class AppPrefsTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d, mock.patch.object(runner, "APP_PREFS_FILE", os.path.join(d, "p.json")):
             self.assertEqual(runner.app_prefs(), {})
             self.assertEqual(runner.write_app_prefs({"sendAudioAttachment": True, "appearance": "dark"}), {"sendAudioAttachment": True})
-            runner.write_app_prefs({"geminiTranscription": False})
-            self.assertEqual(runner.app_prefs(), {"sendAudioAttachment": True, "geminiTranscription": False})
+            runner.write_app_prefs({"hideThinking": False})
+            self.assertEqual(runner.app_prefs(), {"sendAudioAttachment": True, "hideThinking": False})
 
     def test_unchanged_or_unknown_prefs_tell_nobody(self):
         """An app sends up what the list lacks and refetches the list on `list`: answering that with `list` loops."""
@@ -2481,7 +2661,7 @@ class ControlTest(_SwarmdHTTPTestBase):
         runner.STORE.models = [{"id": "m1", "name": "Model One"}, {"id": "m2", "name": "Model Two"}]
         prefs = os.path.join(self.state_dir, "app-prefs.json")
         with mock.patch.object(runner, "APP_PREFS_FILE", prefs), \
-                mock.patch.object(runner, "plugins", lambda: [{"name": "user-things", "enabled": True}]), \
+                mock.patch.object(runner, "plugins", lambda: [{"name": "acme-things", "enabled": True}]), \
                 mock.patch.object(runner, "agy_version", lambda: ""), \
                 mock.patch.object(runner, "set_plugin") as set_plugin:
             status, _, raw = self.request("GET", "/v1/control")
@@ -2492,7 +2672,7 @@ class ControlTest(_SwarmdHTTPTestBase):
             self.assertNotIn("appearance", rows)
             self.assertNotIn("hideThinking", rows)
             self.assertNotIn("sections", rows)
-            self.assertIs(rows["plugin:user-things"]["value"], True)
+            self.assertIs(rows["plugin:acme-things"]["value"], True)
 
             def change(key, value):
                 status, _, raw = self.request("POST", "/v1/control", body={"key": key, "value": value})
@@ -2513,12 +2693,20 @@ class ControlTest(_SwarmdHTTPTestBase):
             # A device's own appearance is not taken or handed back.
             runner.write_app_prefs({"appearance": "dark"})
             self.assertNotIn("appearance", runner.app_prefs())
-            self.assertEqual(change("plugin:user-things", False)[0], 200)
-            set_plugin.assert_called_once_with("user-things", False)
+            self.assertEqual(change("plugin:acme-things", False)[0], 200)
+            set_plugin.assert_called_once_with("acme-things", False)
             self.assertEqual(change("instructions", "Be brief.")[1]["value"], "Be brief.")
             self.assertEqual(change("instructions:gemini", "Gemini brief.")[1]["key"], "instructions:gemini")
             self.assertEqual(change("instructions:agentix", "Shared rules.")[1]["value"], "Shared rules.")
             self.assertEqual(change("instructions:claude", "Claude rules.")[1]["value"], "Claude rules.")
+            self.assertEqual(change("instructions:codex", "Codex rules.")[1]["value"], "Codex rules.")
+            # Writing instructions:codex must NOT overwrite shared ~/AGENTS.md.
+            with open(runner.AGENTIX_INSTRUCTIONS_FILE, encoding="utf-8") as f:
+                self.assertEqual(f.read(), "Shared rules.")
+            with open(runner.CODEX_INSTRUCTIONS_FILE, encoding="utf-8") as f:
+                self.assertEqual(f.read(), "Codex rules.")
+            self.assertEqual(change("codex-rule:/extra", "Codex dir rule.")[1]["key"], "codex-rule:extra.md")
+            self.assertEqual(change("codex-rule:/extra", "")[1]["value"], None)
             self.assertEqual(change("instructions:nope", "x")[0], 404)
             self.assertEqual(change("rule:style", "No semicolons.")[1], {"key": "rule:style.md", "group": "Instructions",
                                                                        "label": "Antigravity rule (always_on)", "value": "No semicolons."})
@@ -2581,6 +2769,130 @@ class SessionInfoPartsTest(unittest.TestCase):
                                "results": 700, "notices": 50, "other": 50})
         self.assertEqual([g["key"] for g in c["groups"]][:2], ["system", "tools"])
 
+    def test_context_prefers_real_usage_over_media_overestimate_and_calibrates_groups(self):
+        # Regression for app-bugs#321/#324: reading PDFs causes agy's local estimatedTokensUsed
+        # and GENERIC (results) breakdown to overestimate by >2x (772K vs real API 348K / 512K).
+        calls = [
+            {"stepIndices": [10], "chatModel": {"usage": {"thinkingOutputTokens": "20964"}}},
+            {"stepIndices": [117], "chatModel": {
+                "usage": {"inputTokens": "3833", "cacheReadTokens": "343870", "outputTokens": "900"},
+                "chatStartMetadata": {"contextWindowMetadata": {
+                    "estimatedTokensUsed": 772257, "maxContextTokens": 512000,
+                    "tokenBreakdown": {"groups": [
+                        {"name": "System Prompt", "type": "TOKEN_TYPE_SYSTEM_PROMPT", "numTokens": 3110},
+                        {"name": "Tools", "type": "TOKEN_TYPE_TOOLS", "numTokens": 6827},
+                        {"name": "Mcp Tools", "type": "TOKEN_TYPE_MCP_TOOLS", "numTokens": 1999},
+                        {"name": "Skills", "type": "TOKEN_TYPE_SKILLS", "numTokens": 6858},
+                        {"name": "Rules", "type": "TOKEN_TYPE_RULES", "numTokens": 5960},
+                        {"name": "Subagents", "type": "TOKEN_TYPE_SUBAGENTS", "numTokens": 598},
+                        {"name": "Chat Messages", "type": "TOKEN_TYPE_CHAT_MESSAGES", "numTokens": 746905, "children": [
+                            {"name": "0: USER_INPUT", "numTokens": 1838},
+                            {"name": "10: PLANNER_RESPONSE", "numTokens": 44977},
+                            {"name": "67: GENERIC", "numTokens": 676614},
+                            {"name": "1: SYSTEM_MESSAGE", "numTokens": 23476},
+                        ]},
+                    ]},
+                }},
+            }},
+        ]
+        c = runner.context_parts(calls)
+        self.assertEqual((c["used"], c["max"]), (347703, 512000))
+        got = {g["key"]: g["tokens"] for g in c["groups"]}
+        self.assertEqual(sum(got.values()), 347703)
+        # Non-media groups stay faithful; media-bloated results absorbs the excess (347703 - 95643 = 252060).
+        self.assertEqual(got["system"], 3110)
+        self.assertEqual(got["tools"], 8826)
+        self.assertEqual(got["thinking"], 20964)
+        self.assertEqual(got["replies"], 24013)
+        self.assertEqual(got["results"], 252060)
+
+        # agy_context_used returns real 347703 (not 772257), so 500k auto-compact does NOT misfire.
+        s = runner.Session("eeeeeeee-5555-5555-5555-555555555555", "cli")
+        s.loaded_in = ("antigravity", "/tmp")
+        s.user_steps = 2
+        s.planner_done = 10
+        with mock.patch.object(runner, "language_server", return_value={"generatorMetadata": calls}):
+            self.assertEqual(runner.agy_context_used(s), 347703)
+            with mock.patch.object(runner, "AUTO_COMPACT_SETTLE", 0), \
+                 mock.patch.object(runner.STORE, "rpc") as mock_rpc:
+                self.assertFalse(runner.STORE._run_auto_compact(s, 500000))
+                mock_rpc.assert_not_called()
+
+    def test_context_usage_fallback_cache_write_and_proportional_calibration(self):
+        # 1. Real usage 0 / absent falls back to estimatedTokensUsed in both context_parts and agy_context_used.
+        fallback_calls = [{"stepIndices": [1], "chatModel": {
+            "usage": {"inputTokens": "0", "cacheReadTokens": "0"},
+            "chatStartMetadata": {"contextWindowMetadata": {
+                "estimatedTokensUsed": 15000, "maxContextTokens": 512000,
+                "tokenBreakdown": {"groups": [
+                    {"name": "System Prompt", "type": "TOKEN_TYPE_SYSTEM_PROMPT", "numTokens": 5000},
+                    {"name": "Chat Messages", "type": "TOKEN_TYPE_CHAT_MESSAGES", "numTokens": 10000, "children": [
+                        {"name": "1: GENERIC", "numTokens": 10000},
+                    ]},
+                ]},
+            }},
+        }}]
+        c = runner.context_parts(fallback_calls)
+        self.assertEqual(c["used"], 15000)
+        self.assertEqual({g["key"]: g["tokens"] for g in c["groups"]}, {"system": 5000, "results": 10000})
+        s = runner.Session("ffffffff-6666-6666-6666-666666666666", "cli")
+        with mock.patch.object(runner, "language_server", return_value={"generatorMetadata": fallback_calls}):
+            self.assertEqual(runner.agy_context_used(s), 15000)
+
+        # 2. cacheWriteTokens is included alongside inputTokens + cacheReadTokens.
+        cw_calls = [{"stepIndices": [2], "chatModel": {
+            "usage": {"inputTokens": "50", "cacheWriteTokens": "12000", "cacheReadTokens": "38000"},
+            "chatStartMetadata": {"contextWindowMetadata": {
+                "estimatedTokensUsed": 55000, "maxContextTokens": 200000,
+                "tokenBreakdown": {"groups": [
+                    {"name": "System Prompt", "type": "TOKEN_TYPE_SYSTEM_PROMPT", "numTokens": 11000},
+                    {"name": "Chat Messages", "type": "TOKEN_TYPE_CHAT_MESSAGES", "numTokens": 44000, "children": [
+                        {"name": "1: USER_INPUT", "numTokens": 22000},
+                        {"name": "2: GENERIC", "numTokens": 22000},
+                    ]},
+                ]},
+            }},
+        }}]
+        c2 = runner.context_parts(cw_calls)
+        self.assertEqual(c2["used"], 50050)
+        got2 = {g["key"]: g["tokens"] for g in c2["groups"]}
+        self.assertEqual(sum(got2.values()), 50050)
+        # Normal ~10% text drift scales proportionally (1:2:2 ratio preserved).
+        self.assertEqual(got2, {"system": 10010, "user": 20020, "results": 20020})
+
+        # 3. Small session with image bloat where non_results > real used falls back to proportional
+        # scaling cleanly (never produces negative or zeroed-out results, sum == real used).
+        small_img_calls = [{"stepIndices": [3], "chatModel": {
+            "usage": {"inputTokens": "2658", "cacheReadTokens": "38434"},
+            "chatStartMetadata": {"contextWindowMetadata": {
+                "estimatedTokensUsed": 82044, "maxContextTokens": 512000,
+                "tokenBreakdown": {"groups": [
+                    {"name": "System Prompt", "type": "TOKEN_TYPE_SYSTEM_PROMPT", "numTokens": 3094},
+                    {"name": "Tools", "type": "TOKEN_TYPE_TOOLS", "numTokens": 8929},
+                    {"name": "Skills", "type": "TOKEN_TYPE_SKILLS", "numTokens": 6858},
+                    {"name": "Rules", "type": "TOKEN_TYPE_RULES", "numTokens": 4950},
+                    {"name": "Chat Messages", "type": "TOKEN_TYPE_CHAT_MESSAGES", "numTokens": 58213, "children": [
+                        {"name": "1: SYSTEM_MESSAGE", "numTokens": 19897},
+                        {"name": "4: GENERIC", "numTokens": 38316},
+                    ]},
+                ]},
+            }},
+        }}]
+        c3 = runner.context_parts(small_img_calls)
+        self.assertEqual(c3["used"], 41092)
+        got3 = {g["key"]: g["tokens"] for g in c3["groups"]}
+        self.assertEqual(sum(got3.values()), 41092)
+        self.assertTrue(all(v > 0 for v in got3.values()))
+        self.assertIn("results", got3)
+
+        # 4. Empty tokenBreakdown with real usage still reports real used with empty groups.
+        no_bd_calls = [{"stepIndices": [1], "chatModel": {
+            "usage": {"inputTokens": "1000", "cacheReadTokens": "9000"},
+            "chatStartMetadata": {"contextWindowMetadata": {"estimatedTokensUsed": 12000, "maxContextTokens": 512000}},
+        }}]
+        c4 = runner.context_parts(no_bd_calls)
+        self.assertEqual(c4, {"used": 10000, "max": 512000, "groups": []})
+
     def test_time_splits_model_and_tools(self):
         def step(kind, created, run="a", **md):
             meta = {"createdAt": "2026-11-22T02:46:%06.3fZ" % created, "executionId": run, **md}
@@ -2616,7 +2928,7 @@ class SessionInfoPartsTest(unittest.TestCase):
             model(0, 10),                                       # 2 s first token, 8 s writing
             step("RUN_COMMAND", 10, 20, tool="run_command"),     # 10 s tool
             model(22, 30),                                      # 2 s pause, then 2 + 6
-            step("GENERIC", 30, 30 + 5 * 3600, tool="swarm_wait"),  # five hours on the board: no work
+            step("GENERIC", 30, 30 + 5 * 3600, tool="schedule"),  # five hours on a timer: no work
             model(5 * 3600 + 1, 5 * 3600 + 11),                 # 2 + 8
             step("ERROR_MESSAGE", 5 * 3600 + 71, 5 * 3600 + 71),  # a failed call and its backoff: 60 s retry
             model(5 * 3600 + 72, 5 * 3600 + 82),                # 1 s pause, 2 + 8
@@ -2641,6 +2953,13 @@ class TelemetryTest(unittest.TestCase):
         runner.TELEMETRY = self.saved
         self.tmp.cleanup()
 
+    def test_full_disk_opening_telemetry_retries_the_batch(self):
+        t = runner.TELEMETRY
+        t.record("send", session="example")
+        with mock.patch.object(t, "_open", side_effect=OSError(errno.ENOSPC, "full")):
+            t.flush()
+        self.assertEqual([r["session"] for r in t.query({"kind": ["send"]})], ["example"])
+
     def test_record_query_and_summary(self):
         t = runner.TELEMETRY
         t.record("open", session="abc", ms=120, src="runner", cached=False)
@@ -2653,29 +2972,6 @@ class TelemetryTest(unittest.TestCase):
         self.assertEqual(kinds[("runner", "open")]["count"], 2)
         self.assertEqual(kinds[("runner", "open")]["max"], 480)
         self.assertEqual(kinds[("runner", "prompt")]["p50"], 5000)
-
-    def test_agy_log_keeps_failures_and_folds_repeats(self):
-        follower = runner.AgyLog()
-        lines = [
-            "I1121 13:47:22.235494  230344 runner.go:956] Monitor sir FINISHED: triggered=false, reason=\"fine\", duration=1s",
-            "I1121 13:47:22.238405  230265 llm_monitor.go:689] LLM_MONITOR_LLM_CALL_TIMEOUT",
-            "I1121 13:47:23.1  1 run.go:317] Run: attempt 1 failed (stream reading error: context canceled by user), retrying in 4s",
-            "I1121 13:47:24.1  1 run.go:317] Run: attempt 2 failed (stream reading error: context canceled by user), retrying in 4s",
-            "W1121 13:34:48.675451  216240 session_handlers.go:539] Timeout waiting for history stream for session "
-            "c9bc6376-8059-4360-9bc3-8ddc603632d7",
-            "I1121 13:47:25.1  1 server.go:10] ordinary line",
-        ]
-        for line in lines:
-            follower._line(line)
-        rows = runner.TELEMETRY.query({"kind": ["agy_log"]})
-        self.assertEqual(len(rows), 3)
-        self.assertEqual(rows[0]["session"] if rows[0]["level"] == "W" else
-                         next(r for r in rows if r["level"] == "W")["session"], "c9bc6376-8059-4360-9bc3-8ddc603632d7")
-        for key in follower.seen:
-            follower.seen[key][0] -= 120
-        follower._flush_repeats()
-        repeat = runner.TELEMETRY.query({"kind": ["agy_log_repeat"]})
-        self.assertEqual([r["count"] for r in repeat], [1])
 
 
 class AgyUpdateIdleTest(unittest.TestCase):
@@ -2724,7 +3020,6 @@ class ReleaseIdleTest(unittest.TestCase):
             self.updated = self.used = runner.now() - age
             self.background_tasks = []
             self.subagents_live = 0
-            self.alarm_due = 0
             self.db_items = []
             self._items = []
             self.__dict__.update(kw)
@@ -2739,7 +3034,6 @@ class ReleaseIdleTest(unittest.TestCase):
         import threading
         st = object.__new__(runner.Store)
         st.lock = threading.RLock()
-        st.archive_pending = set()
         st.sessions = {c.id: c for c in convs}
         return st
 
@@ -2765,8 +3059,6 @@ class ReleaseIdleTest(unittest.TestCase):
             self.Conv("asking", host, question={"id": 1}),
             self.Conv("bg", host, background_tasks=[{"id": "t1"}]),
             self.Conv("subagent", host, subagents_live=1),
-            self.Conv("alarm", host, source="cli", alarm_due=t + 600),
-            self.Conv("cron", host, _items=[{"kind": "tool", "id": "s1", "tool": {"name": "CronCreate", "status": "done"}}]),
             self.Conv("used", host, used=t - 30),
         ]
         st = self.store(*kept)
@@ -2783,7 +3075,7 @@ class ReleaseIdleTest(unittest.TestCase):
         busy = self.Conv("b", host, source="cli", turn="p1")
         pool = object.__new__(runner.AcpPool)
         pool.by_folder = {"/tmp/f": host}
-        cron = self.Conv("c", host, source="cli", alarm_due=float("inf"))
+        cron = self.Conv("c", host, source="cli")
         for convs, size, want in (([idle, busy], 4 << 30, 0), ([idle], 512 << 20, 0), ([idle, cron], 4 << 30, 1)):
             pool.recycled = {}
             st = self.store(*convs)
@@ -2798,18 +3090,12 @@ class ReleaseIdleTest(unittest.TestCase):
             pool._recycle()  # restarted a moment ago: not again for RECYCLE_EVERY
         self.assertEqual(host.restarted, 1)
 
-    def test_a_deleted_cron_lets_it_go(self):
-        items = [{"kind": "tool", "id": "s1", "tool": {"name": "CronCreate", "status": "done"}},
-                 {"kind": "tool", "id": "s2", "tool": {"name": "CronDelete", "status": "done"}}]
-        self.assertFalse(runner.claude_cron_armed(items))
-        self.assertTrue(runner.claude_cron_armed(items[:1]))
-
 
 class StreamTailTest(unittest.TestCase):
     def test_tail_goes_once_a_reply_lands_after_agy_clears_old_steps(self):
         # agy marks a long conversation's old prefix CLEARED (status 5). The streamed tail used to wait
         # for the count of finished replies to pass the count it saw when it started; clearing made the
-        # count drop, so an old thought stayed at the bottom of every later turn (the Work chat).
+        # count drop, so an old thought stayed at the bottom of every later turn (a long work chat).
         tmp = tempfile.TemporaryDirectory()
         saved = runner.DIRS
         runner.DIRS = {"cli": tmp.name, "app": tmp.name}
@@ -2926,44 +3212,6 @@ class RunErrorTest(unittest.TestCase):
         self.assertFalse(s.busy)
         s.last_send = runner.now() + 1  # a new message after the stop works again
         self.assertTrue(s.busy)
-
-    def test_armed_schedule_parks_the_avatar(self):
-        t = runner.now()
-        once = lambda ts, secs: {"ts": ts, "tool": {"name": "schedule", "args": '{\n "DurationSeconds": %d,\n "Prompt": "22:15 巡检' % secs}}
-        self.assertAlmostEqual(runner.alarm_due(once(t - 60, 1200)), t + 1140)
-        self.assertEqual(runner.alarm_due(once(t - 3600, 60)), 0)  # long overdue: will not fire
-        self.assertEqual(runner.alarm_due({"ts": t, "tool": {"args": '{\n "CronExpression": "0 * * * *"'}}), float("inf"))
-        self.assertEqual(runner.alarm_due({"ts": t, "tool": {}}), 0)
-        s = runner.Session("abc", "cli")
-        s.last_step = (15, 3, None)
-        s.updated = t - 60
-        self.assertEqual(s.pose, "idle")
-        s.alarm_due = t + 600
-        self.assertEqual(s.pose, "parked")
-        self.assertFalse(s.busy)
-
-    def test_armed_schedules_since_agy_started(self):
-        t = runner.now()
-        sched = lambda ts, args, status="running": {"kind": "tool", "ts": ts, "tool": {"name": "schedule", "status": status, "args": args}}
-        cron = '{\n "CronExpression": "*/15 * * * *",\n "IsDaemon": true,\n "Prompt": "巡检"'
-        items = [
-            sched(t - 7200, '{\n "CronExpression": "0 * * * *"'),  # before this agy started: already gone
-            sched(t - 1800, cron),
-            {"kind": "agent", "ts": t - 1700, "text": "ok"},
-            sched(t - 1200, '{\n "DurationSeconds": "3600",\n "Prompt": "check"'),  # 40 minutes left
-            sched(t - 1200, '{\n "DurationSeconds": 600,\n "Prompt": "fired"'),  # fired already
-            sched(t - 600, '{\n "CronExpression": "0 9 * * *"', status="done"),  # ended
-            sched(t - 60, cron),  # the same cron again
-        ]
-        armed = runner.armed_schedules(items, t - 3600, t)
-        self.assertEqual([a for a, _ in armed], ['{\n "DurationSeconds": "3600",\n "Prompt": "check"', cron])
-        self.assertAlmostEqual(armed[0][1], 2400, delta=1)
-        self.assertIsNone(armed[1][1])
-        self.assertEqual(runner.armed_schedules(items, t, t), [])
-        # agy marks them done as it shuts down
-        gone = [dict(it, tool=dict(it["tool"], status="done")) if it.get("tool") else it for it in items]
-        self.assertEqual(runner.armed_schedules(gone, t - 3600, t), [])
-        self.assertEqual(len(runner.armed_schedules(gone, t - 3600, t, ended=True)), 3)  # with the ended cron
 
     def test_error_the_model_retried_past_is_hidden(self):
         tmp = tempfile.TemporaryDirectory()
@@ -3126,80 +3374,240 @@ class AskQuestionTest(_SwarmdHTTPTestBase):
         self.assertFalse(any(p.get("kind") == "error" for p in s.pending))
         self.assertTrue(s.loaded)
 
-    def test_a_no_reply_the_model_runs_on_past_is_cut_off_and_stays_silent(self):
-        # app-bugs#167: a long-context silent turn went on after NO_REPLY inventing board input, up to 262K tokens.
-        sid = "cli-runaway"
+    def test_prompt_reloads_once_on_agy_session_not_found_and_surfaces_load_failure(self):
+        # 1) Immediate Antigravity "Session not found: <sid>" (0 updates streamed) clears loaded,
+        #    reloads via ensure_loaded, and retries session/prompt once.
+        sid = "cli-agy-session-not-found"
+        self._create_cli_session(sid, [(1, 14, 3, _make_user_step(text="hi"))])
+        s = runner.STORE.sessions[sid]
+        s.loaded = True
+        item = {"id": "live-snf", "kind": "user", "text": "ping", "ts": runner.now(), "live": True}
+        s.sent[item["id"]] = [{"type": "text", "text": "ping"}]
+        s.pending.append(item)
+        plain = self.fake_acp.call
+        dropped = [True]
+
+        def call(method, params, timeout=600, ready=True):
+            if method == "session/prompt" and dropped[0]:
+                dropped[0] = False
+                self.acp_calls.append((method, params))
+                raise runner.AcpError(f"Session not found: {sid}")
+            return plain(method, params, timeout, ready)
+
+        self.fake_acp.call = call
+        with mock.patch.object(runner, "log"):
+            runner.STORE._prompt(s, [item])
+        self.assertEqual([m for m, _ in self.acp_calls], ["session/prompt", "session/load", "session/prompt"])
+        self.assertFalse(any(p.get("kind") == "error" for p in s.pending))
+        self.assertTrue(s.loaded)
+
+        # 2) If session/load itself fails (genuinely missing DB), do not mask or loop: surface the error.
+        self.acp_calls.clear()
+        item2 = {"id": "live-snf2", "kind": "user", "text": "ping2", "ts": runner.now(), "live": True}
+        s.sent[item2["id"]] = [{"type": "text", "text": "ping2"}]
+        s.pending.append(item2)
+
+        def call_missing_db(method, params, timeout=600, ready=True):
+            self.acp_calls.append((method, params))
+            if method == "session/prompt":
+                raise runner.AcpError(f"Session not found: {sid}")
+            if method == "session/load":
+                raise runner.AcpError("conversation file missing")
+            return {}
+
+        self.fake_acp.call = call_missing_db
+        with mock.patch.object(runner, "log"):
+            runner.STORE._prompt(s, [item2])
+        self.assertEqual([m for m, _ in self.acp_calls], ["session/prompt", "session/load"])
+        self.assertTrue(any(p.get("kind") == "error" and "conversation file missing" in p.get("text", "") for p in s.pending))
+        self.assertFalse(s.loaded)
+
+        # 3) Never retry if streaming updates already arrived before the error.
+        self.acp_calls.clear()
+        s.pending.clear()
+        s.loaded = True
+        s.loaded_at = 0.0
+        s.replay_until = 0.0
+        item3 = {"id": "live-snf3", "kind": "user", "text": "ping3", "ts": runner.now(), "live": True}
+        s.sent[item3["id"]] = [{"type": "text", "text": "ping3"}]
+        s.pending.append(item3)
+
+        def call_after_updates(method, params, timeout=600, ready=True):
+            self.acp_calls.append((method, params))
+            if method == "session/prompt":
+                runner.STORE.on_notify("session/update", {"sessionId": sid, "update": {
+                    "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "partial"}}})
+                raise runner.AcpError(f"Session not found: {sid}")
+            return {}
+
+        self.fake_acp.call = call_after_updates
+        with mock.patch.object(runner, "log"):
+            runner.STORE._prompt(s, [item3])
+        self.assertEqual([m for m, _ in self.acp_calls], ["session/prompt"])
+        self.assertTrue(any(p.get("kind") == "error" and "Session not found" in p.get("text", "") for p in s.pending))
+
+    def test_no_reply_trailing_text_never_cancels_turn_or_truncates_stream(self):
+        # Trailing tokens after NO_REPLY (e.g. "NO_REPLY收起\n" or "NO_REPLYCP\n...") must never
+        # send session/cancel (which in agy runs ForceStopCascadeTree and kills live subagents and
+        # background commands) or drop the streamed text.
+        sid = "cli-no-reply-tail"
         self._create_cli_session(sid, [(1, 14, 3, _make_user_step(text="hi"))])
         s = runner.STORE.sessions[sid]
         s.loaded = True
         item = {"id": "live-r", "kind": "user", "text": "New posts for you on the board", "ts": runner.now(), "live": True}
         s.sent[item["id"]] = [{"type": "text", "text": item["text"]}]
         s.pending.append(item)
-        cancelled = threading.Event()
-        self.fake_acp.notify = lambda method, params: (self.acp_notifies.append((method, params)), cancelled.set())
 
         def call(method, params, timeout=600, ready=True):
             self.acp_calls.append((method, params))
             if method != "session/prompt":
                 return {}
-            for text in ["NO_REPLY", "CP\n<USER_REQUEST>\nNew posts for you on the board, x.", " more " * 50]:
+            for text in ["NO_REPLY", "收起\n", "CP\n<USER_REQUEST>\nmore"]:
                 runner.STORE.on_notify("session/update", {"sessionId": sid, "update": {
                     "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}}})
-            self.assertTrue(cancelled.wait(2))
-            for _ in range(3):  # what streams in before the cancel lands
-                runner.STORE.on_notify("session/update", {"sessionId": sid, "update": {
-                    "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "<USER_REQUEST> again"}}})
-            return {"stopReason": "cancelled"}
+            return {"stopReason": "end_turn"}
 
         self.fake_acp.call = call
-        with mock.patch.object(runner, "log"):
-            runner.STORE._prompt(s, [item])
-        self.assertEqual([m for m, _ in self.acp_notifies], ["session/cancel"])  # once
-        self.assertEqual([it["text"] for it in s.tail if it["kind"] == "agent"], ["NO_REPLY"])
-        self.assertFalse(any(p.get("kind") == "error" for p in s.pending))  # a silent end: nothing retried
-        self.assertFalse(s.turn)
-        # The next message streams as usual.
-        runner.STORE.on_notify("session/update", {"sessionId": sid, "update": {"sessionUpdate": "tool_call", "toolCallId": "t"}})
-        runner.STORE.on_notify("session/update", {"sessionId": sid, "update": {
-            "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Done: " + "x" * 100}}})
-        self.assertEqual(s.tail[-1]["text"], "Done: " + "x" * 100)
-        self.assertEqual(len(self.acp_notifies), 1)
-
-    def test_a_runaway_no_reply_is_told_from_a_plain_one(self):
-        runaway = runner.no_reply_runaway
-        for text in ["NO_REPLY", "`NO_REPLY`", "**NO_REPLY**", "NO_REPLY\n", "NO_REPLY (waiting on @parser)", "NO_REPLYCP", "Done. NO_REPLY <USER_REQUEST>"]:
-            self.assertFalse(runaway(text), text)
-        for text in ["NO_REPLYCP\n<USER_REQUEST>", "NO_REPLY\n<ADDITIONAL_METADATA>", "NO_REPLY New posts for you on the board, x",
-                     "NO_REPLYCP and then it goes on", "NO_REPLY\n\n" + "Something else entirely, said at length. " * 2]:
-            self.assertTrue(runaway(text), text)
-        self.assertEqual(runner.strip_no_reply_lines("NO_REPLYCP\n<USER_REQUEST>\n" + "x" * 200000), "NO_REPLY")
+        runner.STORE._prompt(s, [item])
+        self.assertEqual(self.acp_notifies, [])
+        self.assertEqual([it["text"] for it in s.tail if it["kind"] == "agent"], ["NO_REPLY收起\nCP\n<USER_REQUEST>\nmore"])
+        self.assertTrue(runner.is_no_reply("NO_REPLY收起\n"))
+        self.assertEqual(runner.strip_no_reply_lines("NO_REPLY收起\n"), "NO_REPLY收起")
         self.assertEqual(runner.strip_no_reply_lines("NO_REPLY"), "NO_REPLY")
+        self.assertFalse(hasattr(runner, "no_reply_runaway"))
 
-    def test_swarmd_archived_conversations_are_archived_again_in_one_write(self):
-        # app-bugs#172: a rebuilt disk brought archived conversations back unarchived and pinned.
-        for sid in ("ghost-1", "ghost-2", "live-1"):
-            self._create_cli_session(sid, [(1, 14, 3, _make_user_step(text="hi"))])
-        runner.STORE.org["sessions"]["ghost-1"] = {"pinned": 1796000000}
-        runner.STORE.sessions["live-1"].turn = True
-        with mock.patch.object(runner.r2state, "save_org") as pushed, mock.patch.object(runner, "log"):
-            code, _, body = self.request("POST", "/v1/archived", body={"sessions": ["ghost-1", "ghost-2", "live-1", "gone"]})
-            self.assertEqual((code, json.loads(body)["archived"]), (200, 2))
-            self.assertEqual(pushed.call_count, 1)
-            self.assertEqual(runner.STORE.archive_known(["ghost-1", "ghost-2"]), 0)  # already archived: no write
-            self.assertEqual(pushed.call_count, 1)
-        self.assertTrue(runner.STORE.sessions["ghost-1"].archived)
-        self.assertNotIn("pinned", runner.STORE.org["sessions"]["ghost-1"])
-        self.assertTrue(runner.STORE.sessions["ghost-2"].archived)
-        self.assertFalse(runner.STORE.sessions["live-1"].archived)  # mid-turn: left alone
+    def test_worker_subagent_uses_worker_acp_folder_and_account(self):
+        # A subagent invoked by a board worker with its own worktree and account must resolve to that
+        # worker's host, not climb past it to the swarm coordinator.
+        lead_dir = os.path.join(self.tmp.name, "lead-ws")
+        wt_dir = os.path.join(self.tmp.name, "worktrees", "flat-arch", "infra")
+        os.makedirs(lead_dir)
+        os.makedirs(wt_dir)
+        lead_id = "aaaaaaaa-1111-4000-8000-000000000001"
+        worker_id = "aaaaaaaa-1111-4000-8000-000000000002"
+        sub_id = "aaaaaaaa-1111-4000-8000-000000000003"
+        lead = self._create_cli_session(lead_id, [(0, 14, 3, _make_user_step("hi"))])
+        lead.cwd = lead_dir
+        worker = self._create_cli_session(worker_id, [(0, 14, 3, _make_user_step("work"))])
+        worker.cwd = wt_dir
+        sub = self._create_cli_session(sub_id, [(0, 14, 3, _make_user_step("research"))])
+        sub.meta = {"parent": worker_id, "cwd": wt_dir, "role": "iOS Client Auditor"}
+        runner.STORE.board[worker_id] = "flat-arch"
+        runner.STORE.agy[lead_id] = {"account": "acct-lead"}
+        runner.STORE.agy[worker_id] = {"account": "acct-worker"}
+        self.assertEqual(runner.STORE.acp_folder(sub_id), wt_dir)
+        self.assertEqual(runner.STORE.agy_account_of(sub_id), "acct-worker")
+
+    def test_background_tasks_survives_more_than_12_later_steps(self):
+        t0 = int(runner.now())
+        sid = "bbbbbbbb-1111-4000-8000-000000000001"
+        steps = [
+            (0, 14, 3, _make_user_step("start long job", ts=t0 - 100)),
+            (1, 132, 2, _make_tool_step("run_command",
+                                        args={"CommandLine": "make full-test", "toolSummary": "Full test suite"},
+                                        ts=t0 - 95)),
+        ]
+        for i in range(2, 22):
+            steps.append((i, 132, 3, _make_tool_step("read_file", args={"Path": f"/tmp/f{i}"}, ts=t0 - 90 + i)))
+        steps.append((22, 15, 3, _make_planner_step(answer="NO_REPLY", ts=t0 - 20)))
+        s = self._create_cli_session(sid, steps)
+        s.read_db()
+        s.updated = t0 - 20
+        st = s.state()
+        self.assertEqual(len(st["background_tasks"]), 1)
+        self.assertEqual(st["background_tasks"][0]["step_id"], "s1")
+        self.assertEqual(st["background_tasks"][0]["title"], "Full test suite")
+        self.assertEqual(st["pose"], "working")
+
+    def test_idle_reap_respects_background_tasks_and_subagents(self):
+        t0 = int(runner.now())
+        wt_dir = os.path.join(self.tmp.name, "worktrees", "bg-reap", "infra")
+        os.makedirs(wt_dir)
+        sid = "cccccccc-1111-4000-8000-000000000001"
+        s = self._create_cli_session(sid, [
+            (0, 14, 3, _make_user_step("run bg", ts=t0 - 1200)),
+            (1, 132, 2, _make_tool_step("run_command",
+                                        args={"CommandLine": "pytest", "toolSummary": "Long pytest"},
+                                        ts=t0 - 1190)),
+            (2, 15, 3, _make_planner_step(answer="NO_REPLY", ts=t0 - 1180)),
+        ])
+        s.cwd = wt_dir
+        s.read_db()
+        s.updated = t0 - 1180
+        s.running = False  # simulate answered/quiet session whose background command still runs
+        runner.STORE.board[sid] = "bg-reap"
+        fake_host = mock.MagicMock()
+        fake_host.alive.return_value = True
+        fake_host.started = t0 - 1300
+        key = runner.AcpPool.key(wt_dir, runner.STORE.agy_account_of(sid))
+        with mock.patch.dict(runner.ACP.by_folder, {key: fake_host}, clear=False):
+            self.assertTrue(s.background_tasks)
+            self.assertFalse(runner.STORE.folder_idle(key, 600))
+            runner.STORE.org["sessions"].setdefault(sid, {})["archived"] = True
+            self.assertFalse(runner.ACP.stop_if_idle(key))
+            runner.STORE.org["sessions"][sid]["archived"] = False
+
+        # Claude idle check also protects sessions with live background tasks.
+        csid = "cccccccc-1111-4000-8000-000000000002"
+        cs = runner.ClaudeSession(csid, cwd=self.tmp.name)
+        cs.updated = t0 - 2000
+        cs._bg_tasks["bg-1"] = {"id": "bg-1", "kind": "task", "title": "Long build", "since": t0 - 1000, "step_id": "s1"}
+        runner.STORE.sessions[csid] = cs
+        claude_host = mock.MagicMock()
+        claude_host.alive.return_value = True
+        claude_host.started = t0 - 2500
+        with mock.patch.dict(runner.CLAUDE.by_account, {"claude-code": claude_host}, clear=False):
+            self.assertFalse(runner.STORE.claude_idle(1800, account="claude-code"))
+
+    def test_emit_subagents_pushes_parent_state_when_subagents_change(self):
+        t0 = int(runner.now())
+        worker_id = "dddddddd-1111-4000-8000-000000000002"
+        sub_id = "dddddddd-1111-4000-8000-000000000003"
+        worker = self._create_cli_session(worker_id, [
+            (0, 14, 3, _make_user_step("work", ts=t0 - 60)),
+            (1, 15, 3, _make_planner_step(answer="NO_REPLY", ts=t0 - 30)),
+        ])
+        worker.read_db()
+        worker.updated = t0 - 30
+        sub = self._create_cli_session(sub_id, [
+            (0, 14, 3, _make_user_step("audit", ts=t0 - 10)),
+            (1, 132, 2, _make_tool_step("read_file", args={"Path": "/tmp/a"}, ts=t0 - 5)),
+        ])
+        sub.read_db()
+        sub.updated = t0 - 5
+        sub.meta = {"parent": worker_id, "role": "Auditor"}
+        runner.STORE.children = {}
+        runner.STORE.emit_subagents(quiet=True)
+        worker.send_state(quiet=True)
+        self.assertEqual(worker.pose, "idle")
+
+        emitted = []
+        with mock.patch.object(runner.EVENTS, "emit", lambda typ, **kw: emitted.append((typ, kw))):
+            runner.STORE.children = {worker_id: [sub_id]}
+            runner.STORE.emit_subagents(quiet=False)
+        worker_states = [kw["state"] for typ, kw in emitted if typ == "state" and kw.get("session") == worker_id]
+        self.assertTrue(worker_states)
+        self.assertEqual(worker_states[-1]["pose"], "working")
+        self.assertEqual(worker_states[-1]["subagents"], 1)
+
+        emitted.clear()
+        with mock.patch.object(runner.EVENTS, "emit", lambda typ, **kw: emitted.append((typ, kw))):
+            sub.running = False
+            sub.last_step = (15, 3, None)
+            sub.updated = t0 - 30
+            runner.STORE.emit_subagents(quiet=False)
+        worker_states = [kw["state"] for typ, kw in emitted if typ == "state" and kw.get("session") == worker_id]
+        self.assertTrue(worker_states)
+        self.assertEqual(worker_states[-1]["pose"], "idle")
+        self.assertEqual(worker_states[-1]["subagents"], 0)
 
     def test_r2s_organization_replaces_what_restored_conversations_brought(self):
         self._create_cli_session("old-pin", [(1, 14, 3, _make_user_step(text="hi"))])
-        runner.STORE.org["sessions"]["old-pin"] = {"pinned": 1796000000}
-        runner.STORE.restore_org({"sections": ["Work"], "sessions": {"old-pin": {"archived": True}}})
-        self.assertTrue(runner.STORE.sessions["old-pin"].archived)
-        self.assertEqual(runner.STORE.org["sections"], ["Work"])
+        runner.STORE.org["sessions"]["old-pin"] = {"title": "Old"}
+        runner.STORE.restore_org({"sessions": {"old-pin": {"title": "Restored", "color": "#0099D4"}}})
+        self.assertEqual(runner.STORE.sessions["old-pin"].title, "Restored")
         with open(runner.ORGANIZE) as f:
-            self.assertEqual(json.load(f)["sessions"], {"old-pin": {"archived": True}})
+            self.assertEqual(json.load(f)["sessions"], {"old-pin": {"title": "Restored", "color": "#0099D4"}})
 
     def test_a_conversation_whose_folder_is_gone_is_served_with_the_workspace_ones(self):
         self._create_cli_session("old-folder", [(1, 14, 3, _make_user_step(text="hi"))])
@@ -3430,6 +3838,139 @@ class AskQuestionTest(_SwarmdHTTPTestBase):
 
 
 class BackendStabilityAndPerfTest(_SwarmdHTTPTestBase):
+    def test_list_idle_publishes_reply_before_folding_and_preserves_it_on_next_send(self):
+        sid = "cli-reply-order"
+        s = self._create_cli_session(sid, [
+            (0, 14, 3, _make_user_step("First question")),
+            (1, 14, 3, _make_user_step("Second question")),
+            (2, 15, 3, _make_planner_step(answer="Checking")),
+            (3, 132, 3, _make_tool_step()),
+            (4, 15, 3, _make_planner_step(answer="Both answers")),
+        ])
+        s.turn = True
+        s.read_db()
+        s.flush(quiet=True)
+        self.assertTrue(s.busy)
+        self.assertEqual([i["id"] for i in s.chat_items() if i["kind"] == "commentary"], ["s2a", "s4a"])
+        seq = runner.EVENTS.seq
+        # The list poll can observe the quiet timeout before a periodic flush.
+        with mock.patch.object(runner, "now", return_value=s.updated + runner.ANSWERED_AFTER + 1):
+            runner.STORE._emit_list_locked()
+            changes = [e for e in runner.EVENTS.since(seq, 0) if e.get("session") == sid]
+            self.assertEqual([e["type"] for e in changes], ["items", "state"])
+            self.assertFalse(changes[1]["state"]["working"])
+            self.assertEqual([(i["id"], i["kind"]) for i in changes[0]["upsert"]], [("s4a", "agent")])
+
+        for idx, kind, payload in [(5, 14, _make_user_step("More?")), (6, 15, _make_planner_step(answer="More."))]:
+            _write_db(s.db_path, [(idx, kind, 3, payload)])
+            s.read_db()
+            s.flush()
+            self.assertEqual([i["id"] for i in s.chat_items() if i["kind"] == "agent"], ["s4a"])
+        s.turn = False
+        s.flush()
+        reopened = runner.Session(sid, "cli")
+        reopened.read_db()
+        for session in (s, reopened):
+            self.assertEqual([i["id"] for i in session.page()[0]["items"] if i["kind"] == "agent"], ["s4a", "s6a"])
+
+    def test_db_metadata_write_does_not_restart_a_settled_answer(self):
+        s = self._create_cli_session("cli-held-open", [
+            (0, 14, 3, _make_user_step("Question")),
+            (1, 15, 3, _make_planner_step(answer="Answer")),
+        ])
+        s.turn = True
+        s.read_db()
+        later = s.updated + runner.ANSWERED_AFTER + 1
+        with mock.patch.object(runner, "now", return_value=later):
+            s.flush(quiet=True)
+            self.assertFalse(s.busy)
+            seq = runner.EVENTS.seq
+            os.utime(s.db_path, (later, later))
+            s.read_db()
+            s.flush()
+            self.assertFalse(s.busy)
+            self.assertEqual(runner.EVENTS.since(seq, 0), [])
+            self.assertEqual(s.detail()["items"][-1]["kind"], "agent")
+
+    def test_background_tool_writes_never_refold_a_settled_steer_reply(self):
+        for stamped in (True, False):
+            with self.subTest(stamped=stamped):
+                sid = "background-steer-" + str(stamped)
+                t = int(time.time())
+                s = self._create_cli_session(sid, [
+                    (0, 14, 3, _make_user_step("Run this")),
+                    (1, 15, 3, _make_planner_step(answer="Checking", tool_call=True)),
+                    (2, 132, 1, _make_tool_step(output="started")),
+                    (3, 14, 3, _make_user_step("Any results?")),
+                    (4, 15, 3, _make_planner_step(answer="Results", ts=t - 60, finished=t if stamped else None)),
+                ])
+                s.turn = True
+                s.inflight = 1
+                s.read_db()
+                self.assertTrue(s.busy)  # creation time is not completion
+                later = int(s.updated) + runner.ANSWERED_AFTER + 2
+                with mock.patch.object(runner, "now", return_value=later + 4):
+                    s.flush(quiet=True)
+                    self.assertFalse(s.busy)
+                    for status, output in [(1, "more output"), (3, "finished")]:
+                        later += 1
+                        seq = runner.EVENTS.seq
+                        _write_db(s.db_path, [(2, 132, status, _make_tool_step(output=output))])
+                        os.utime(s.db_path, (later, later))
+                        self.assertTrue(s.read_db())
+                        s.flush()
+                        self.assertEqual(s.updated, later)
+                        self.assertFalse(s.busy)
+                        self.assertEqual([i["id"] for i in s.chat_items() if i["kind"] == "agent"], ["s4a"])
+                        changes = [i for e in runner.EVENTS.since(seq, 0) for i in e.get("upsert", [])]
+                        self.assertNotIn("s4a", [i["id"] for i in changes])
+                        if stamped:
+                            reopened = runner.Session(sid, "cli")
+                            reopened.turn = True
+                            reopened.read_db()
+                            self.assertEqual(reopened.detail()["items"][-1]["kind"], "agent")
+                    s.chunk("agent", "Next reply")
+                    self.assertTrue(s.busy)
+                    self.assertEqual([i["id"] for i in s.chat_items() if i["kind"] == "agent"], ["s4a"])
+                    _write_db(s.db_path, [(5, 14, 3, _make_user_step("Continue")),
+                                           (6, 15, 3, _make_planner_step(answer="Following up"))])
+                    os.utime(s.db_path, (later + 1, later + 1))
+                    s.read_db()
+                    self.assertEqual([i["id"] for i in s.chat_items() if i["kind"] == "agent"], ["s4a"])
+
+    def test_folded_chat_stream_history(self):
+        sid = "cli-chat-output"
+        steps = [
+            (0, 14, 3, _make_user_step("first")),
+            (1, 15, 3, _make_planner_step(answer="Previous answer")),
+            (2, 14, 3, _make_user_step("second")),
+            (3, 15, 3, _make_planner_step(answer="Checking")),
+            (4, 132, 3, _make_tool_step()),
+            (5, 15, 3, _make_planner_step(answer="Done")),
+        ]
+        s = self._create_cli_session(sid, steps)
+        s.read_db()
+        s.turn = True
+        s.flush(quiet=True)
+
+        def read(path):
+            status, _, body = self.request("GET", f"/v1/sessions/{sid}" + path)
+            self.assertEqual(status, 200)
+            return json.loads(body)
+
+        def replies():
+            return [it["text"] for it in read("")["session"]["items"] if it["kind"] == "agent"]
+
+        self.assertEqual(replies(), ["Previous answer"])
+        self.assertEqual(s.summary()["preview"], "second")
+        seq = runner.EVENTS.seq
+        s.turn = False
+        s.flush()
+        upserts = [it for ev in runner.EVENTS.since(seq, 0.05) if ev["type"] == "items" for it in ev["upsert"]]
+        self.assertEqual([(it["kind"], it["text"]) for it in upserts], [("agent", "Done")])
+        self.assertEqual(replies(), ["Previous answer", "Done"])
+        self.assertEqual(s.summary()["preview"], "Done")
+
     def test_get_session_does_not_load_the_conversation(self):
         import time
 
@@ -3505,6 +4046,7 @@ class BackendStabilityAndPerfTest(_SwarmdHTTPTestBase):
         first_evs = [e for e in runner.EVENTS.since(seq3, 0.05) if e["type"] == "items"]
         self.assertEqual(len(first_evs), 1)
         self.assertEqual(first_evs[0]["upsert"][0]["text"], "Hello")
+        self.assertEqual(first_evs[0]["upsert"][0]["kind"], "commentary")
 
         seq4 = runner.EVENTS.seq
         s.chunk("agent", " world")
@@ -3539,13 +4081,15 @@ class BackendStabilityAndPerfTest(_SwarmdHTTPTestBase):
             acp.call("session/prompt", {"sessionId": "s1"})
         self.assertEqual(acp.pending, {})
 
-        class BrokenSocket:
-            def sendall(self, data):
-                raise BrokenPipeError("broken pipe")
-
-        acp.sock = BrokenSocket()
-        with self.assertRaises(runner.AcpError):
-            acp.call("session/prompt", {"sessionId": "s1"})
+        writer, peer = socket.socketpair()
+        with writer, peer:
+            acp.sock = writer
+            peer.close()
+            with self.assertRaises(runner.AcpError):
+                acp.call("session/prompt", {"sessionId": "s1"})
+            self.assertFalse(acp.ready.is_set())
+            self.assertIsNone(acp.sock)
+            self.assertEqual(writer.fileno(), -1)
         self.assertEqual(acp.pending, {})
 
         # notify() checks ready.wait return value
@@ -3675,74 +4219,14 @@ class BackendStabilityAndPerfTest(_SwarmdHTTPTestBase):
             runner._with_db = orig_with_db
         self.assertEqual(sorted(s.steps.keys()), [0, 1, 2])
 
-    def test_swarm_board_and_include_swarm_default_limit(self):
-        coord = "coord-page-1"
-        wid = "worker-page-1"
-        self._create_cli_session(coord, [(0, 14, 3, _make_user_step(text="Start"))])
-        self._create_cli_session(wid, [(0, 14, 3, _make_user_step(text="Work"))])
-
-        runner.STORE.show_group({
-            "session": coord, "title": "Big Board",
-            "members": [{"name": "worker-a", "session": wid}],
-            "posts": [{"seq": seq, "agent": "worker-a" if seq == 5 else "coordinator", "text": f"post #{seq}"} for seq in range(1, 66)],
-        })
-
-        # 1) Legacy GET /v1/swarms/<coord> (no params) returns full 65 posts
-        code, _, raw = self.request("GET", f"/v1/swarms/{coord}")
-        self.assertEqual(code, 200)
-        doc = json.loads(raw)
-        self.assertFalse(doc["board_has_older"])
-        self.assertEqual(len(doc["swarm"]["board"]), 65)
-        self.assertEqual(doc["swarm"]["board"][0]["seq"], 1)
-        self.assertEqual(doc["swarm"]["board"][-1]["seq"], 65)
-
-        # 4) include_swarm=1 defaults to at most 40 latest board posts with board_has_older=True
-        code, _, raw_inc = self.request("GET", f"/v1/sessions/{wid}?slim=1&limit=10&include_swarm=1")
-        self.assertEqual(code, 200)
-        sw = json.loads(raw_inc)["session"]["swarm_detail"]
-        self.assertEqual(len(sw["board"]), 40)
-        self.assertEqual(sw["board"][0]["seq"], 26)
-        self.assertEqual(sw["board"][-1]["seq"], 65)
-        self.assertTrue(sw["board_has_older"])
-
     def test_caching_disk_hygiene_telemetry_and_body_timeout(self):
         import socket
         import time
 
-        # 1) Session.summary() uses swarm_counts() and does NOT call swarm_detail()
         coord = "coord-cache-1"
-        wid = "worker-cache-1"
         s_coord = self._create_cli_session(coord, [(0, 14, 3, _make_user_step(text="coord"))])
-        s_worker = self._create_cli_session(wid, [(0, 14, 3, _make_user_step(text="work"))])
-        s_worker.turn = True
-        runner.STORE.show_group({
-            "session": coord, "title": "Cache",
-            "members": [{"name": "w1", "session": wid}],
-            "posts": [{"seq": 1, "agent": "w1", "text": "hi"}],
-        })
 
-        detail_calls = []
-        orig_detail = runner.STORE.swarm_detail
-
-        def spy_detail(*args, **kwargs):
-            detail_calls.append(args)
-            return orig_detail(*args, **kwargs)
-
-        runner.STORE.swarm_detail = spy_detail
-        try:
-            summ = s_coord.summary()
-        finally:
-            runner.STORE.swarm_detail = orig_detail
-        self.assertEqual(detail_calls, [])
-        self.assertEqual((summ["members"], summ["busy"]), (1, 1))
-
-        # 2) board_snaps cached across emit_swarms calls when mt_board unchanged
-        with runner.STORE.lock:
-            snaps_before = runner.STORE.swarms[coord]["board_snaps"]
-            runner.STORE.emit_swarms(quiet=True)
-            self.assertIs(runner.STORE.swarms[coord]["board_snaps"], snaps_before)
-
-        # 3) catalog() caches annotations by mtime/size
+        # 1) catalog() caches annotations by mtime/size
         ann_dir = os.path.join(self.cli_dir, "annotations")
         os.makedirs(ann_dir, exist_ok=True)
         ann_path = os.path.join(ann_dir, coord + ".pbtxt")
@@ -3816,15 +4300,6 @@ class BackendStabilityAndPerfTest(_SwarmdHTTPTestBase):
             self.assertTrue(json.load(f)["useG1Credits"])
         self.assertFalse(any(n.endswith(".tmp") for n in os.listdir(self.state_dir)))
 
-        # 7) AgyLog skips Stream goroutine exited & .worktrees/ noise
-        follower = runner.AgyLog()
-        follower._line("I1121 13:47:22.1 1 stream.go:10] Stream goroutine exited normally")
-        follower._line("W1121 13:47:22.2 1 repo.go:426] failed to scan /Users/x/work/.worktrees/wt1")
-        follower._line("E1121 13:47:22.3 1 real.go:99] real failure")
-        logged = runner.TELEMETRY.query({"kind": ["agy_log"]})
-        self.assertEqual(len(logged), 1)
-        self.assertIn("real failure", logged[0]["msg"])
-
         # 8) Handler._body() times out with HTTP 408 on stalled client
         orig_timeout = runner.BODY_READ_TIMEOUT
         runner.BODY_READ_TIMEOUT = 0.15
@@ -3848,89 +4323,6 @@ class BackendStabilityAndPerfTest(_SwarmdHTTPTestBase):
                 sock.close()
         finally:
             runner.BODY_READ_TIMEOUT = orig_timeout
-
-    def test_worker_model_and_cwd_fallbacks_across_states_and_updates(self):
-        coord = "coord-wm-1"
-        w_run = "worker-wm-run"
-        w_wait = "worker-wm-wait"
-        w_stop = "worker-wm-stop"
-        w_own = "worker-wm-own"
-
-        s_coord = self._create_cli_session(coord, [(0, 14, 3, _make_user_step(text="Start"))])
-        s_coord.cwd = "/Users/alice/Projects/infra"
-        self._create_cli_session(w_run, [(0, 14, 3, _make_user_step(text="Run"))])
-        self._create_cli_session(w_wait, [(0, 14, 3, _make_user_step(text="Wait"))])
-        self._create_cli_session(w_stop, [(0, 14, 3, _make_user_step(text="Stop"))])
-        s_own = self._create_cli_session(w_own, [(0, 14, 3, _make_user_step(text="Own"))])
-        s_own.cwd = "/tmp/wt-isolated-share"
-
-        runner.STORE.models = [
-            {"id": "gemini-4-neon-high", "name": "Gemini 4 Neon (High)"},
-            {"id": "gemini-3.8-flash-low", "name": "Gemini 3.8 Flash (Low)"},
-        ]
-
-        runner.STORE.show_group({
-            "session": coord, "title": "Model Fallback Swarm", "model": "gemini-4-neon-high",
-            "members": [
-                {"name": "monitor", "session": w_wait, "model": "gemini-4-neon-high"},
-                {"name": "runner", "session": w_run, "model": "Gemini 4 Neon (High)"},
-                {"name": "stopped-w", "session": w_stop, "model": "gemini-3.8-flash-low", "archived": True},
-                {"name": "own-ws", "session": w_own, "model": "gemini-4-neon-high"},
-            ],
-        })
-
-        # 1) Unloaded workers (waiting / working / stopped) and coordinator all return canonical model IDs
-        code, _, raw = self.request("GET", f"/v1/sessions/{w_wait}?slim=1&limit=80&include_swarm=0")
-        self.assertEqual(code, 200)
-        sess_wait = json.loads(raw)["session"]
-        self.assertEqual(sess_wait["model"], "gemini-4-neon-high")
-        self.assertEqual(sess_wait["cwd"], "/Users/alice/Projects/infra")
-
-        code, _, raw = self.request("GET", f"/v1/sessions/{w_run}?slim=1&limit=80&include_swarm=0")
-        self.assertEqual(code, 200)
-        self.assertEqual(json.loads(raw)["session"]["model"], "gemini-4-neon-high")
-
-        code, _, raw = self.request("GET", f"/v1/sessions/{w_stop}?slim=1&limit=80&include_swarm=0")
-        self.assertEqual(code, 200)
-        sess_stop = json.loads(raw)["session"]
-        self.assertEqual(sess_stop["model"], "gemini-3.8-flash-low")
-        self.assertEqual(sess_stop["cwd"], "/Users/alice/Projects/infra")
-
-        # Worker with its own workspace keeps its own cwd
-        code, _, raw = self.request("GET", f"/v1/sessions/{w_own}?slim=1&limit=80&include_swarm=0")
-        self.assertEqual(code, 200)
-        self.assertEqual(json.loads(raw)["session"]["cwd"], "/tmp/wt-isolated-share")
-
-        # Coordinator also gets its model from members.json when unloaded
-        code, _, raw = self.request("GET", f"/v1/sessions/{coord}?slim=1&limit=80&include_swarm=0")
-        self.assertEqual(code, 200)
-        self.assertEqual(json.loads(raw)["session"]["model"], "gemini-4-neon-high")
-
-        # 2) Info endpoint also returns effective model & cwd
-        code, _, raw = self.request("GET", f"/v1/sessions/{w_wait}/info")
-        self.assertEqual(code, 200)
-        info_doc = json.loads(raw)
-        self.assertEqual(info_doc["model"], "gemini-4-neon-high")
-        self.assertEqual(info_doc["cwd"], "/Users/alice/Projects/infra")
-
-        # 3) Switching worker model via POST /v1/sessions/<id>/model updates both session and swarm_detail
-        code, _, _ = self.request("POST", f"/v1/sessions/{w_wait}/model", body={"model": "gemini-3.8-flash-low"})
-        self.assertEqual(code, 200)
-        code, _, raw = self.request("GET", f"/v1/sessions/{w_wait}?slim=1&limit=80&include_swarm=1")
-        self.assertEqual(code, 200)
-        doc = json.loads(raw)["session"]
-        self.assertEqual(doc["model"], "gemini-3.8-flash-low")
-        monitor_m = next(m for m in doc["swarm_detail"]["members"] if m["conversation"] == w_wait)
-        self.assertEqual(monitor_m["model"], "gemini-3.8-flash-low")
-
-        # 4) Coordinator switching a worker's model in show_group updates loaded session too
-        s_run = runner.STORE.get(w_run)
-        s_run.model = "gemini-4-neon-high"
-        runner.STORE.show_group({
-            "session": coord, "title": "Model Fallback Swarm", "model": "gemini-4-neon-high",
-            "members": [{"name": "runner", "session": w_run, "model": "gemini-3.8-flash-low"}],
-        })
-        self.assertEqual(s_run.effective_model, "gemini-3.8-flash-low")
 
     def test_model_survives_restart_and_falls_back_to_default(self):
         s = self._create_cli_session("m-keep", [(0, 14, 3, _make_user_step(text="hi"))])
@@ -3971,6 +4363,40 @@ class _RecordingApns:
                 self.alerts.append({k: v for k, v in job.items() if k != "kind"})
             elif kind == "clear":
                 self.clears.append({k: v for k, v in job.items() if k != "kind"})
+
+
+class PushViaSwarmdTest(unittest.TestCase):
+    """A linked runner hands its pushes to swarmd, which sends them."""
+
+    def setUp(self):
+        self.saved = runner.PUSH_VIA_SWARMD
+        while not runner.PUSHES.empty():
+            runner.PUSHES.get_nowait()
+
+    def tearDown(self):
+        runner.PUSH_VIA_SWARMD = self.saved
+        while not runner.PUSHES.empty():
+            runner.PUSHES.get_nowait()
+
+    def test_alert_and_clear_are_built_as_apns_wants(self):
+        alert = runner.swarmd_push({"kind": "alert", "devices": [("d", {})], "title": "Lead", "subtitle": "infra", "body": "Done.",
+                                    "thread_id": "s1", "category": "SWARM_REPLY", "badge": 2, "collapse_id": "turn-s1",
+                                    "user_info": {"session_id": "s1", "sender": {"id": "lead"}}, "session_id": "s1"})
+        self.assertEqual(alert["push_type"], "alert")
+        self.assertEqual(alert["collapse_id"], "turn-s1")
+        self.assertEqual(alert["badge"], 2)
+        self.assertEqual(alert["payload"]["aps"]["alert"], {"title": "Lead", "body": "Done.", "subtitle": "infra"})
+        self.assertEqual(alert["payload"]["aps"]["mutable-content"], 1)
+        self.assertEqual(alert["payload"]["session_id"], "s1")
+        clear = runner.swarmd_push({"kind": "clear", "devices": [], "session_id": "s1", "badge": 0, "extra_session_ids": ["w1"]})
+        self.assertEqual(clear["push_type"], "background")
+        self.assertEqual(clear["collapse_id"], "clear-s1")
+        self.assertEqual(clear["payload"], {"aps": {"content-available": 1}, "swarm_clear": ["s1", "w1"], "swarm_badge": 0})
+
+    def test_linked_runner_queues_for_swarmd(self):
+        runner.PUSH_VIA_SWARMD = True
+        runner.STORE._dispatch_apns([{"kind": "clear", "devices": [("d", {})], "session_id": "s1", "badge": 0}])
+        self.assertEqual(runner.PUSHES.get_nowait()["session_id"], "s1")
 
 
 class NotificationAndSortStateMachineTest(_SwarmdHTTPTestBase):
@@ -4026,7 +4452,7 @@ class NotificationAndSortStateMachineTest(_SwarmdHTTPTestBase):
         self.assertLessEqual(len(trunc), 240)
         self.assertTrue(trunc.endswith("…"))
 
-    def test_three_swarm_wait_trajectories_and_debounce_and_cancellation(self):
+    def test_three_schedule_wait_trajectories_and_debounce_and_cancellation(self):
         self._register_devices()
         t0 = int(self.clock[0])
 
@@ -4039,14 +4465,15 @@ class NotificationAndSortStateMachineTest(_SwarmdHTTPTestBase):
                 (1, 15, 3, _make_planner_step(answer="Initial reply", ts=t0 - 95)),
             ],
         )
-        s.cwd = "/Users/alice/Projects/infra"
+        s.cwd = "/Users/adapan/Projects/infra"
         s.meta = {"title": "Deploy Pipeline"}
         s.read_db()
+        runner.STORE.board_notify[sid] = True
         dispatches, _ = runner.STORE.process_notifications(boot=True, now_mono=100.0)
         self.assertEqual(dispatches, [])
         self.assertEqual(self.rec_apns.alerts, [])
 
-        # Trajectory 3: pure internal coordination + swarm_wait (thought only, no agent text)
+        # Trajectory 3: pure internal coordination + a schedule wait (thought only, no agent text)
         self.clock[0] += 10
         t1 = int(self.clock[0])
         sort_before = s.summary()["sort_at"]
@@ -4057,7 +4484,7 @@ class NotificationAndSortStateMachineTest(_SwarmdHTTPTestBase):
                 (3, 132, 3, _make_tool_step(name="read_board", ts=t1)),
                 (4, 15, 3, _make_planner_step(thought="Workers still running", answer="", ts=t1)),
                 (5, 132, 3, _make_tool_step(name="post_message", ts=t1)),
-                (6, 132, 2, _make_tool_step(name="swarm_wait", ts=t1)),
+                (6, 132, 2, _make_tool_step(name="schedule", ts=t1)),
             ],
         )
         self.assertFalse(s.working)
@@ -4068,7 +4495,7 @@ class NotificationAndSortStateMachineTest(_SwarmdHTTPTestBase):
         self.assertEqual(s.summary()["sort_at"], sort_before)
         self.assertLessEqual(s.summary()["unread_at"], s.summary()["read_at"])
 
-        # Trajectory 2: agent reply followed by post_message + swarm_wait -> 0.5s fast debounce
+        # Trajectory 2: agent reply followed by post_message + a schedule wait -> 2.0s debounce
         self.clock[0] += 10
         t2 = int(self.clock[0])
         self._rewrite_steps(
@@ -4076,18 +4503,18 @@ class NotificationAndSortStateMachineTest(_SwarmdHTTPTestBase):
             [
                 (7, 15, 3, _make_planner_step(thought="Ready", answer="First milestone shipped.", ts=t2)),
                 (8, 132, 3, _make_tool_step(name="post_message", ts=t2)),
-                (9, 132, 2, _make_tool_step(name="swarm_wait", ts=t2)),
+                (9, 132, 2, _make_tool_step(name="schedule", ts=t2)),
             ],
         )
         self.assertFalse(s.working)
-        # First tick schedules 0.5s debounce
+        # First tick schedules the 2.0s debounce
         dispatches, _ = runner.STORE.process_notifications(boot=False, now_mono=120.0)
         self.assertEqual(dispatches, [])
-        # At +0.3s still waiting
-        dispatches, _ = runner.STORE.process_notifications(boot=False, now_mono=120.3)
+        # At +1.0s still waiting
+        dispatches, _ = runner.STORE.process_notifications(boot=False, now_mono=121.0)
         self.assertEqual(dispatches, [])
-        # At +0.55s fires!
-        dispatches, _ = runner.STORE.process_notifications(boot=False, now_mono=120.55)
+        # At +2.05s fires
+        dispatches, _ = runner.STORE.process_notifications(boot=False, now_mono=122.05)
         self.assertEqual(len(dispatches), 1)
         runner.STORE._dispatch_apns(dispatches)
         self.assertEqual(len(self.rec_apns.alerts), 1)
@@ -4182,6 +4609,7 @@ class NotificationAndSortStateMachineTest(_SwarmdHTTPTestBase):
             ],
         )
         s2.read_db()
+        runner.STORE.board_notify[sid2] = True
         runner.STORE.notify_state["sessions"][sid2] = {
             "notified_step": 0,
             "sort_at": float(t_now - 800),
@@ -4209,11 +4637,14 @@ class NotificationAndSortStateMachineTest(_SwarmdHTTPTestBase):
         s_coord.read_db()
         s_worker.read_db()
 
-        runner.STORE.show_group({"session": coord, "title": "Refactor Auth", "members": [{"name": "db-migrator", "session": wid}]})
+        runner.STORE.board_directory({"agents": {
+            "refactor": {"session": coord, "label": "Refactor Auth", "notify": True},
+            "db-migrator": {"session": wid, "label": "db-migrator", "notify": True},
+        }})
         runner.STORE.process_notifications(boot=True, now_mono=10.0)
-        coord_sort_before = s_coord.summary()["sort_at"]
+        worker_sort_before = s_worker.summary()["sort_at"]
 
-        # 1) Worker asks a question -> attributes to parent coordinator
+        # 1) Pinned & unfolded peer asks a question -> pushes directly on its own session (no coordinator rollup)
         self.clock[0] += 20
         ans_box = []
         t_worker = threading.Thread(
@@ -4238,37 +4669,50 @@ class NotificationAndSortStateMachineTest(_SwarmdHTTPTestBase):
 
         self.assertEqual(len(self.rec_apns.alerts), 1)
         alert_w = self.rec_apns.alerts[0]
-        self.assertEqual(alert_w["title"], "Refactor Auth")
-        self.assertEqual(alert_w["subtitle"], "db-migrator needs your answer")
+        self.assertEqual(alert_w["subtitle"], "Needs your answer")
         self.assertEqual(alert_w["body"], "Drop legacy_users?")
         self.assertEqual(alert_w["category"], "SWARM_QUESTION")
         self.assertEqual(alert_w["interruption_level"], "time-sensitive")
-        self.assertEqual(alert_w["collapse_id"], f"q-{coord}")
-        self.assertEqual(alert_w["thread_id"], coord)
+        self.assertEqual(alert_w["collapse_id"], f"q-{wid}")
+        self.assertEqual(alert_w["thread_id"], wid)
         sender_w = alert_w["user_info"].pop("sender")
         self.assertEqual(
             alert_w["user_info"],
-            {"kind": "question", "session_id": coord, "request_id": rid_w, "worker_id": wid},
+            {"kind": "question", "session_id": wid, "request_id": rid_w},
         )
-        # The worker itself is the sender, keyed by its member name like the app's swarm marks.
-        self.assertEqual({k: sender_w[k] for k in ("id", "name", "key", "member")},
-                         {"id": wid, "name": "db-migrator", "key": "db-migrator", "member": True})
-        # Parent coordinator summary reflects waiting_on_you, sort_at, and unread
-        summ = s_coord.summary()
+        self.assertEqual(sender_w["id"], wid)
+        summ = s_worker.summary()
         self.assertTrue(summ["waiting_on_you"])
-        self.assertGreater(summ["sort_at"], coord_sort_before)
+        self.assertGreater(summ["sort_at"], worker_sort_before)
         self.assertGreater(summ["unread_at"], summ["read_at"])
 
-        # Answering via HTTP clears unread & sends swarm_clear
+        # Answering via HTTP clears wid's unread & sends clear on wid directly
         code, _, _ = self.request("POST", f"/v1/requests/{rid_w}", body={"answers": {"q1": "yes"}, "device_id": "iphone-1"})
         self.assertEqual(code, 200)
         t_worker.join(timeout=2.0)
         self.assertEqual(ans_box[0], {"answers": {"q1": "yes"}, "device_id": "iphone-1"})
-        self.assertGreaterEqual(s_coord.summary()["read_at"], s_coord.summary()["unread_at"])
+        self.assertGreaterEqual(s_worker.summary()["read_at"], s_worker.summary()["unread_at"])
         self.assertEqual(len(self.rec_apns.clears), 1)
-        self.assertEqual(self.rec_apns.clears[0]["session_id"], coord)
+        self.assertEqual(self.rec_apns.clears[0]["session_id"], wid)
 
-        # 2) Top-level session asks a question -> deduped by rid
+        # 2) Unpinned/folded peer (notify=False) asking a question stays silent (no APNs push)
+        runner.STORE.board_directory({"agents": {
+            "refactor": {"session": coord, "label": "Refactor Auth", "notify": True},
+            "db-migrator": {"session": wid, "label": "db-migrator", "notify": False},
+        }})
+        t_silent = threading.Thread(
+            target=lambda: runner.STORE.ask(wid, {"title": "Silent?", "options": []}),
+            daemon=True,
+        )
+        t_silent.start()
+        deadline = time.monotonic() + 2.0
+        while not s_worker.question and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(len(self.rec_apns.alerts), 1)
+        runner.STORE.drop_question(s_worker)
+        t_silent.join(timeout=2.0)
+
+        # 3) Top-level session asks a question -> deduped by rid
         self.clock[0] += 10
         t_top = threading.Thread(
             target=lambda: runner.STORE.ask(coord, {"title": "Proceed to prod?", "options": []}),
@@ -4283,9 +4727,8 @@ class NotificationAndSortStateMachineTest(_SwarmdHTTPTestBase):
         alert_top = self.rec_apns.alerts[1]
         self.assertEqual(alert_top["subtitle"], "Needs your answer")
         self.assertEqual(alert_top["body"], "Proceed to prod?")
-        self.assertEqual(alert_top["user_info"], {"kind": "question", "session_id": coord, "request_id": rid_top,
-                                                  "sender": {"id": coord, "name": "Refactor Auth", "key": coord, "member": False}})
-        self.assertNotIn("worker_id", alert_top["user_info"])
+        self.assertEqual(alert_top["user_info"]["session_id"], coord)
+        self.assertEqual(alert_top["user_info"]["request_id"], rid_top)
 
         # Calling _prepare_question_notify_locked again with same rid is deduped
         with runner.STORE.lock:
@@ -4301,6 +4744,7 @@ class NotificationAndSortStateMachineTest(_SwarmdHTTPTestBase):
         s = self._create_cli_session(sid, [(0, 14, 3, _make_user_step("run", ts=t0 - 10))])
         s.meta = {"title": "Build Job"}
         s.read_db()
+        runner.STORE.board_notify[sid] = True
         runner.STORE.process_notifications(boot=True, now_mono=10.0)
 
         # Retried error followed by empty-answer thought -> NO notification
@@ -4366,13 +4810,14 @@ class NotificationAndSortStateMachineTest(_SwarmdHTTPTestBase):
         s_new.read_db()
         s_worker.read_db()
 
-        runner.STORE.show_group({"session": "sess-old", "title": "Old Swarm", "members": [{"name": "w1", "session": "sess-w"}]})
+        runner.STORE.board_notify["sess-old"] = True
+        runner.STORE.board_notify["sess-new"] = True
         runner.STORE.process_notifications(boot=True, now_mono=10.0)
 
-        self.assertEqual([x["id"] for x in runner.STORE.list()], ["sess-new", "sess-old"])
+        self.assertEqual([x["id"] for x in runner.STORE.list()], ["sess-w", "sess-new", "sess-old"])
         old_sort_at = s_old.summary()["sort_at"]
 
-        # Tool calls, thought, board wakeup on sess-old and replies on worker update db mtime,
+        # Tool calls, thought, board wakeup on sess-old update db mtime,
         # but must NEVER change sess-old's sort_at or sidebar position!
         self.clock[0] += 100
         t1 = int(self.clock[0])
@@ -4385,11 +4830,6 @@ class NotificationAndSortStateMachineTest(_SwarmdHTTPTestBase):
             ],
             mtime=float(t1),
         )
-        self._rewrite_steps(
-            "sess-w",
-            [(1, 15, 3, _make_planner_step(answer="Worker finished sub-task", ts=t1))],
-            mtime=float(t1),
-        )
         # Organize (rename/avatar) must also NOT change sort_at
         code, _, _ = self.request("POST", "/v1/sessions/sess-old/organize", body={"title": "Renamed", "shape": "nuage"})
         self.assertEqual(code, 200)
@@ -4398,16 +4838,82 @@ class NotificationAndSortStateMachineTest(_SwarmdHTTPTestBase):
         runner.STORE.process_notifications(boot=False, now_mono=25.0)
         self.assertEqual(s_old.summary()["sort_at"], old_sort_at)
         self.assertGreater(s_old.summary()["updated"], s_new.summary()["updated"])
-        # Order stays stable: sess-new still first!
-        self.assertEqual([x["id"] for x in runner.STORE.list()], ["sess-new", "sess-old"])
+        # Order stays stable: sess-new still before sess-old!
+        self.assertEqual([x["id"] for x in runner.STORE.list()], ["sess-w", "sess-new", "sess-old"])
 
         # User sending a message to sess-old bumps sort_at WITHOUT unread blue dot or alert push
         self.clock[0] += 10
         code, _, _ = self.request("POST", "/v1/sessions/sess-old/messages", body={"text": "ping"})
         self.assertEqual(code, 202)
-        self.assertEqual([x["id"] for x in runner.STORE.list()], ["sess-old", "sess-new"])
+        self.assertEqual([x["id"] for x in runner.STORE.list()], ["sess-old", "sess-w", "sess-new"])
         self.assertLessEqual(s_old.summary()["unread_at"], s_old.summary()["read_at"])
         self.assertEqual(self.rec_apns.alerts, [])
+
+    def _active_replies(self, *ids):
+        store = runner.STORE
+        t = int(self.clock[0])
+        for sid in ids:
+            self._create_cli_session(sid, [(0, 14, 3, _make_user_step("go", ts=t - 20))]).read_db()
+            store.board_notify[sid] = True
+        store.process_notifications(boot=True, now_mono=0)
+        store.update_presence("mac", "other", True)
+        for sid in ids:
+            self._rewrite_steps(sid, [(1, 15, 3, _make_planner_step(answer=sid, ts=t))])
+        store.process_notifications(now_mono=1)
+        jobs, changed = store.process_notifications(now_mono=4)
+        self.assertTrue(changed)
+        self.assertEqual(jobs, [])
+        self.assertEqual(store.notification_sync_state()["unread_count"], len(ids))
+        self.assertEqual(store.notification_sync_state()["active_alerts"], [])
+        return store
+
+    def test_active_replies_keep_first_deadline_and_latest_text(self):
+        store = self._active_replies("chat")
+        self.clock[0] += 45
+        store.update_presence("mac", "other", True)
+        self._rewrite_steps("chat", [(2, 15, 3, _make_planner_step(answer="Latest", ts=int(self.clock[0])))])
+        store.process_notifications(now_mono=46)
+        self.assertEqual(store.process_notifications(now_mono=49)[0], [])
+        store._load_notify_state()
+        self.clock[0] += 44
+        self.assertEqual(store.process_notifications(now_mono=93)[0], [])
+        self.clock[0] += 1
+        jobs, _ = store.process_notifications(now_mono=94)
+        self.assertEqual([(j["body"], j["badge"]) for j in jobs], [("Latest", 1)])
+        self.assertEqual(store.notification_sync_state()["active_alerts"], ["chat"])
+        self.assertEqual(store.process_notifications(now_mono=95)[0], [])
+
+    def test_only_outstanding_replies_flush_when_last_device_leaves(self):
+        store = self._active_replies("read", "opened", "dismissed", "folded", "waiting")
+        self.clock[0] += 5
+        for path in ("read/read", "dismissed/notifications/dismiss"):
+            code, _, _ = self.request("POST", "/v1/sessions/" + path, body={"device_id": "mac"})
+            self.assertEqual(code, 200)
+        self.assertEqual(self.rec_apns.clears, [])
+        store.board_notify["folded"] = False
+        store.update_presence("ipad", "opened", True)
+        store.update_presence("mac", None, False)
+        self.assertEqual(store.process_notifications()[0], [])
+        store.update_presence("ipad", None, True)
+        self.assertEqual(store.process_notifications()[0], [])
+        store.update_presence("ipad", None, False)
+        jobs, _ = store.process_notifications()
+        self.assertEqual([(j["session_id"], j["badge"]) for j in jobs], [("waiting", 2)])
+        self.assertEqual(store.notification_sync_state()["active_alerts"], ["waiting"])
+        self.assertEqual(store.process_notifications()[0], [])
+
+    def test_presence_expiry_flushes_and_urgent_alerts_bypass_delay(self):
+        store = self._active_replies("waiting", "failed", "ask")
+        self.clock[0] += 5
+        with store.lock:
+            question = store._prepare_question_notify_locked(store.sessions["ask"], {"title": "Choose"}, "q")
+        self.assertEqual(question["category"], "SWARM_QUESTION")
+        self._rewrite_steps("failed", [(2, 17, 3, _make_error_step("Quota exceeded", ts=int(self.clock[0])))])
+        store.process_notifications(now_mono=10)
+        jobs, _ = store.process_notifications(now_mono=13)
+        self.assertEqual([j["user_info"]["kind"] for j in jobs], ["error"])
+        self.clock[0] += 55
+        self.assertEqual([j["session_id"] for j in store.process_notifications()[0]], ["waiting"])
 
     def test_presence_suppression_read_endpoint_and_device_registration(self):
         self._register_devices()
@@ -4418,13 +4924,15 @@ class NotificationAndSortStateMachineTest(_SwarmdHTTPTestBase):
         s2 = self._create_cli_session(sid2, [(0, 14, 3, _make_user_step("hi2", ts=t0 - 10))])
         s1.read_db()
         s2.read_db()
+        runner.STORE.board_notify[sid1] = True
+        runner.STORE.board_notify[sid2] = True
         runner.STORE.process_notifications(boot=True, now_mono=10.0)
 
         # Device mac-1 is actively viewing sid1 -> turn completion suppressed & auto-read
         code, _, raw = self.request(
             "POST",
             "/v1/presence",
-            body={"device_id": "mac-1", "active_session": sid1, "active": True},
+            body={"device_id": "mac-1", "active_session": sid1, "live_visible": True, "active": True},
         )
         self.assertEqual(code, 200)
         self.assertEqual(json.loads(raw)["ttl"], 60.0)
@@ -4488,7 +4996,11 @@ class NotificationAndSortStateMachineTest(_SwarmdHTTPTestBase):
         s_worker.read_db()
         s_other.read_db()
 
-        runner.STORE.show_group({"session": coord, "title": "ReqChain", "members": [{"name": "worker-1", "session": worker}]})
+        runner.STORE.board_directory({"agents": {
+            "c": {"session": coord, "notify": True},
+            "w": {"session": worker, "notify": False},
+            "o": {"session": other, "notify": True},
+        }})
         runner.STORE.process_notifications(boot=True, now_mono=10.0)
 
         # 1) Turn finishes on coord -> alert sent, alert_at set -> appears in GET /v1/notifications/state active_alerts
@@ -4507,12 +5019,11 @@ class NotificationAndSortStateMachineTest(_SwarmdHTTPTestBase):
         self.assertNotIn(coord, sync_st["cleared"])
         self.assertEqual(sync_st["unread_count"], 1)
 
-        # 2) Dismiss on Mac via worker ID -> resolves to parent coord, preserves unread & badge=1,
-        #    broadcasts silent clear to iphone-1 & ipad-1 (excluding mac-1), includes worker in extra_session_ids
+        # 2) Dismiss directly on coord preserves unread & badge=1 and broadcasts silent clear
         self.clock[0] += 3
         code, _, raw = self.request(
             "POST",
-            f"/v1/sessions/{worker}/notifications/dismiss",
+            f"/v1/sessions/{coord}/notifications/dismiss",
             body={"device_id": "mac-1"},
         )
         self.assertEqual(code, 200)
@@ -4527,15 +5038,13 @@ class NotificationAndSortStateMachineTest(_SwarmdHTTPTestBase):
         clr = self.rec_apns.clears[0]
         self.assertEqual(clr["session_id"], coord)
         self.assertEqual(clr["badge"], 1)
-        self.assertIn(worker, clr.get("extra_session_ids") or [])
 
-        # Foreground reconciliation state now marks coord (and its worker) as cleared, NOT active!
+        # Foreground reconciliation state now marks coord as cleared, NOT active!
         code, _, raw = self.request("GET", "/v1/notifications/state")
         self.assertEqual(code, 200)
         sync_st = json.loads(raw)
         self.assertNotIn(coord, sync_st["active_alerts"])
         self.assertIn(coord, sync_st["cleared"])
-        self.assertIn(worker, sync_st["cleared"])
         self.assertEqual(sync_st["unread_count"], 1)
 
         # 3) Repeat dismiss sends ZERO redundant silent pushes
@@ -4610,8 +5119,13 @@ class NotificationAndSortStateMachineTest(_SwarmdHTTPTestBase):
         for sess in (s_coord, s_worker, s_deleted, s_archived, s_orphan):
             sess.read_db()
 
-        runner.STORE.show_group({"session": "nonexistent-coord", "title": "Ghost Swarm", "members": [{"name": "orphan-1", "session": orphan_worker}]})
-        runner.STORE.show_group({"session": coord, "title": "Badge Swarm", "members": [{"name": "worker-1", "session": worker}]})
+        runner.STORE.board_directory({"agents": {
+            "c": {"session": coord, "notify": True},
+            "w": {"session": worker, "notify": False},
+            "d": {"session": deleted, "notify": True},
+            "a": {"session": archived, "notify": True},
+            "o": {"session": orphan_worker, "notify": False},
+        }})
         runner.STORE.process_notifications(boot=True, now_mono=10.0)
 
         # Inject stale unread/alert records in notify_state for:
@@ -4686,25 +5200,15 @@ class NotificationAndSortStateMachineTest(_SwarmdHTTPTestBase):
         self.assertEqual(st["active_alerts"], [archived])
         self.assertIn(deleted, st["cleared"])
 
-        # Archive `archived` -> clears unread & alert, sends silent clear with badge == 0, unread_count == 0
-        self.clock[0] += 5
-        code, _, _ = self.request("POST", f"/v1/sessions/{archived}/organize", body={"archived": True})
-        self.assertEqual(code, 200)
-        self.assertEqual(len(self.rec_apns.clears), 1)
-        self.assertEqual(self.rec_apns.clears[0]["session_id"], archived)
-        self.assertEqual(self.rec_apns.clears[0]["badge"], 0)
-
+        # Unpinning `archived` via board_directory (notify=False) drops it from unread_count
+        runner.STORE.board_directory({"agents": {
+            "c": {"session": coord, "notify": True},
+            "a": {"session": archived, "notify": False},
+        }})
         code, _, raw = self.request("GET", "/v1/notifications/state")
         self.assertEqual(code, 200)
         st = json.loads(raw)
         self.assertEqual(st["unread_count"], 0)
-        self.assertEqual(st["active_alerts"], [])
-        self.assertIn(archived, st["cleared"])
-
-        # Top-level list matches: 0 unread top-level sessions
-        listed = runner.STORE.list()
-        self.assertEqual([x["id"] for x in listed], [coord])
-        self.assertLessEqual(listed[0]["unread_at"], listed[0]["read_at"])
 
     def test_answer_in_a_turn_agy_keeps_open_marks_unread(self):
         self._register_devices()
@@ -4712,6 +5216,7 @@ class NotificationAndSortStateMachineTest(_SwarmdHTTPTestBase):
         sid = "open-turn-1"
         s = self._create_cli_session(sid, [(0, 14, 3, _make_user_step("start", ts=t0 - 100))])
         s.read_db()
+        runner.STORE.board_notify[sid] = True
         runner.STORE.process_notifications(boot=True, now_mono=100.0)
         self.clock[0] += 5
         s = self._rewrite_steps(sid, [
@@ -4735,66 +5240,60 @@ class NotificationAndSortStateMachineTest(_SwarmdHTTPTestBase):
         s_worker = self._create_cli_session(worker, [(0, 14, 3, _make_user_step("brief", ts=t0 - 40))])
         for sess in (s_coord, s_worker):
             sess.read_db()
-        runner.STORE.show_group({"session": coord, "members": [{"name": "w", "session": worker}]})
+        runner.STORE.board_directory({"agents": {
+            "c": {"session": coord, "notify": True},
+            "w": {"session": worker, "notify": False},
+        }})
         runner.STORE.process_notifications(boot=True, now_mono=10.0)
 
         def unread(sid):
             x = runner.STORE.sessions[sid].summary()
             return x["unread_at"] > x["read_at"]
 
-        # A round of checks that ends back in a wait: nothing to read, no dot.
+        # Unpinned peer (notify=False) stays silent with no push and 0 badge.
         self.clock[0] += 5
         ts = int(self.clock[0])
         steps = [(0, 14, 3, _make_user_step("brief", ts=t0 - 40)),
-                 (1, 132, 3, _make_tool_step("run_command", ts=ts)),
-                 (2, 132, 3, _make_tool_step("swarm_wait", ts=ts))]
-        self._rewrite_steps(worker, steps)
-        runner.STORE.process_notifications(boot=False, now_mono=20.0)
-        self.assertFalse(unread(worker))
-
-        # A board post, then back to waiting: the worker's row is unread, with no push or badge.
-        self.clock[0] += 5
-        ts = int(self.clock[0])
-        steps += [(3, 132, 3, _make_tool_step("post_message", args={"content": "@coordinator [done] ok"}, ts=ts)),
-                  (4, 132, 3, _make_tool_step("swarm_wait", ts=ts))]
+                 (1, 132, 3, _make_tool_step("post_message", args={"content": "@c [done] ok"}, ts=ts))]
         self._rewrite_steps(worker, steps)
         dispatches, _ = runner.STORE.process_notifications(boot=False, now_mono=30.0)
         self.assertEqual(dispatches, [])
-        self.assertTrue(unread(worker))
         self.assertEqual(runner.STORE._unread_count_locked(), 0)
-        runner.STORE.org["sessions"].setdefault(worker, {})["pinned"] = 1.0
-        pins = runner.STORE.sessions[coord].summary()["pinned_workers"]
-        self.assertEqual([(p["id"], p["unread_at"] > p["read_at"], p["asking"]) for p in pins], [(worker, True, False)])
 
-        # The coordinator answers too; reading the worker leaves the coordinator's dot alone.
+        # Pinning both: each manages its own unread independently; reading worker keeps coord unread.
+        runner.STORE.board_directory({"agents": {
+            "c": {"session": coord, "notify": True},
+            "w": {"session": worker, "notify": True},
+        }})
         self.clock[0] += 5
         self._rewrite_steps(coord, [(0, 14, 3, _make_user_step("go", ts=t0 - 50)),
                                     (1, 15, 3, _make_planner_step(answer="Done.", ts=int(self.clock[0])))])
+        self._rewrite_steps(worker, steps + [(2, 15, 3, _make_planner_step(answer="Worker done.", ts=int(self.clock[0])))])
         runner.STORE.process_notifications(boot=False, now_mono=40.0)
         runner.STORE.process_notifications(boot=False, now_mono=43.0)
         self.assertTrue(unread(coord))
+        self.assertTrue(unread(worker))
         code, _, _ = self.request("POST", f"/v1/sessions/{worker}/read", body={"device_id": "mac-1"})
         self.assertEqual(code, 200)
         self.assertFalse(unread(worker))
         self.assertTrue(unread(coord))
 
-    def test_turn_push_only_for_sidebar_conversations_pinned_workers_follow_live_pin(self):
-        """the user 2026-12-05: a finished turn pushes for every conversation the sidebar shows (top-level
-        chats, pinned or not, and the workers pinned under them); an unpinned worker stays silent."""
+    def test_turn_push_driven_by_board_notify_flag(self):
+        """Flat-arch: turn pushes and badge count strictly follow swarmd's `board_notify[sid]` (pinned & unfolded)."""
         self._register_devices()
         t0 = int(self.clock[0])
-        chat, pinned_chat, coord, worker, remote = ("pn-chat", "pn-pinned-chat", "pn-coord", "pn-worker",
-                                                    "pn-remote-worker")
+        top, child_open, child_folded, unpinned = ("pn-top", "pn-child-open", "pn-child-folded", "pn-unpinned")
         sessions = {sid: self._create_cli_session(sid, [(0, 14, 3, _make_user_step("go", ts=t0 - 50))])
-                    for sid in (chat, pinned_chat, coord, worker, remote)}
+                    for sid in (top, child_open, child_folded, unpinned)}
         for sid, sess in sessions.items():
             sess.meta = {"title": sid}
             sess.read_db()
-        runner.STORE.org["sessions"].setdefault(pinned_chat, {})["pinned"] = 1.0
-        runner.STORE.show_group({"session": coord, "members": [
-            {"name": "w", "session": worker},
-            {"name": "r", "session": remote},
-        ]})
+        runner.STORE.board_directory({"agents": {
+            "top": {"session": top, "notify": True},
+            "open": {"session": child_open, "notify": True},
+            "folded": {"session": child_folded, "notify": False},
+            "unpinned": {"session": unpinned, "notify": False},
+        }})
         runner.STORE.process_notifications(boot=True, now_mono=10.0)
         steps = {sid: [(0, 14, 3, _make_user_step("go", ts=t0 - 50))] for sid in sessions}
         mono = [10.0]
@@ -4810,33 +5309,24 @@ class NotificationAndSortStateMachineTest(_SwarmdHTTPTestBase):
             out, _ = runner.STORE.process_notifications(boot=False, now_mono=mono[0])
             return sorted(d["session_id"] for d in out if d["kind"] == "alert")
 
-        # Top-level (pinned or not) push; the unpinned workers only light their own dot.
-        self.assertEqual(reply(chat, pinned_chat, worker, remote), sorted([chat, pinned_chat]))
-        w = sessions[worker].summary()
-        self.assertGreater(w["unread_at"], w["read_at"])
+        # Only notify=True sessions push and count toward badge.
+        self.assertEqual(reply(top, child_open, child_folded, unpinned), sorted([top, child_open]))
+        self.assertEqual(runner.STORE._unread_count_locked(), 2)
 
-        # Pinned in the app (org) or by its lead on another machine (swarmd's member pin): both push now.
-        code, _, _ = self.request("POST", f"/v1/sessions/{worker}/organize", body={"pinned": True})
-        self.assertEqual(code, 200)
-        runner.STORE.show_group({"session": coord, "members": [
-            {"name": "w", "session": worker},
-            {"name": "r", "session": remote, "pinned": 5.0},
-        ]})
-        self.assertEqual(reply(worker, remote), sorted([worker, remote]))
-        sync = runner.STORE.notification_sync_state()
-        self.assertIn(worker, sync["active_alerts"])
-        self.assertNotIn(worker, sync["cleared"])
+        # Unfolding child_folded flips notify=True -> starts pushing immediately.
+        runner.STORE.board_directory({"agents": {
+            "top": {"session": top, "notify": True},
+            "open": {"session": child_open, "notify": False},
+            "folded": {"session": child_folded, "notify": True},
+            "unpinned": {"session": unpinned, "notify": False},
+        }})
+        self.assertEqual(reply(child_open, child_folded), [child_folded])
 
-        # Reading the pinned worker clears its own push and leaves the coordinator alone.
+        # Reading child_folded clears its own notification directly.
         self.rec_apns.clears.clear()
-        code, _, _ = self.request("POST", f"/v1/sessions/{worker}/read", body={"device_id": "mac-1"})
+        code, _, _ = self.request("POST", f"/v1/sessions/{child_folded}/read", body={"device_id": "mac-1"})
         self.assertEqual(code, 200)
-        self.assertTrue(any(c["session_id"] == worker for c in self.rec_apns.clears))
-
-        # Unpinned again: silent from the next reply on.
-        code, _, _ = self.request("POST", f"/v1/sessions/{worker}/organize", body={"pinned": False})
-        self.assertEqual(code, 200)
-        self.assertEqual(reply(worker, chat), [chat])
+        self.assertTrue(any(c["session_id"] == child_folded for c in self.rec_apns.clears))
 
     def test_no_reply_turn_suppresses_push_unread_and_sort_while_staying_visible(self):
         t0 = int(self.clock[0])
@@ -4850,7 +5340,10 @@ class NotificationAndSortStateMachineTest(_SwarmdHTTPTestBase):
         s_worker = self._create_cli_session(worker, [(0, 14, 3, _make_user_step("brief", ts=t0 - 100))])
         s_coord.read_db()
         s_worker.read_db()
-        runner.STORE.show_group({"session": coord, "members": [{"name": "w", "session": worker}]})
+        runner.STORE.board_directory({"agents": {
+            "lead": {"session": coord, "notify": True},
+            "w": {"session": worker, "notify": False},
+        }})
         runner.STORE.process_notifications(boot=True, now_mono=10.0)
 
         # Leave an unread real reply on the coordinator first so we also verify a silent wake does not wipe it.
@@ -4888,6 +5381,8 @@ class NotificationAndSortStateMachineTest(_SwarmdHTTPTestBase):
         self.assertTrue(after["unread_at"] > after["read_at"])
         self.assertEqual(after["preview"], "Real update.")
         # Literal NO_REPLY stays visible in the transcript items for observation.
+        page = runner.STORE.sessions[coord].detail()["items"]
+        self.assertEqual([it["text"] for it in page if it["kind"] == "commentary"], ["Let me check."])
         self.assertTrue(any(it.get("kind") == "agent" and it.get("text") == "NO_REPLY"
                             for it in runner.STORE.sessions[coord].items()))
 
@@ -4934,10 +5429,11 @@ class NotificationAndSortStateMachineTest(_SwarmdHTTPTestBase):
         self.assertEqual(len(st["background_tasks"]), 1)
         self.assertEqual(st["background_tasks"][0]["title"], "Unit test execution")
         self.assertEqual(st["background_tasks"][0]["step_id"], "s1")
-        self.assertEqual(st["pose"], "watching")
+        # Active background tasks animate as working (no downward-scanning watching state).
+        self.assertEqual(st["pose"], "working")
         self.assertIsNone(st["next_wake"])
 
-        # Board wake from swarmd names updates next_wake and sets pose to parked when idle.
+        # Board wake from swarmd names updates next_wake and rests in idle unless active_wait.
         self._rewrite_steps(sid, [
             (0, 14, 3, _make_user_step("run tests", ts=t0 - 20)),
             (1, 132, 3, _make_tool_step("run_command",
@@ -4949,7 +5445,7 @@ class NotificationAndSortStateMachineTest(_SwarmdHTTPTestBase):
         st2 = runner.STORE.sessions[sid].state()
         self.assertEqual(st2["background_tasks"], [])
         self.assertEqual(st2["next_wake"], float(t0 + 300))
-        self.assertEqual(st2["pose"], "parked")
+        self.assertEqual(st2["pose"], "idle")
 
         # Claude Code background Bash tracks description until terminal task-notification.
         csid = "eeeeeeee-2222-4000-8000-000000000002"
@@ -4981,7 +5477,7 @@ class NotificationAndSortStateMachineTest(_SwarmdHTTPTestBase):
         self.assertEqual(len(cst["background_tasks"]), 1)
         self.assertEqual(cst["background_tasks"][0]["title"], "Build and run tests")
         self.assertEqual(cst["background_tasks"][0]["step_id"], "s1")
-        self.assertEqual(cst["pose"], "watching")
+        self.assertEqual(cst["pose"], "working")
 
         with open(cpath, "a") as f:
             f.write(json.dumps({
@@ -5029,13 +5525,21 @@ class NotificationAndSortStateMachineTest(_SwarmdHTTPTestBase):
         self.assertNotIn("session/cancel", [c.args[0] for c in fake.notify.call_args_list])
         self.assertIn("session/prompt", [c.args[0] for c in fake.call.call_args_list])
 
-        # A reply still streaming is steered as before.
+        # A reply still streaming is steered natively (`_session/steering`), never cancelled: a cancel
+        # killed the running command and background subagents.
         cs.turn = True
+        cs.inflight = 1
         cs.tail_open, cs.tail = True, [{"ts": runner.now()}]
+        steered = threading.Event()
+        fake.call.side_effect = lambda method, params, timeout=None, ready=True: (
+            steered.set() if method == "_session/steering" else None,
+            {"outcome": "injected"} if method == "_session/steering" else {"stopReason": "end_turn"})[1]
         with mock.patch.object(runner.CLAUDE, "get", lambda account=None: fake), \
                 mock.patch.object(runner.CLAUDE, "ready_for", lambda account=None: True):
-            runner.STORE.send(cs, "stop, different plan")
-        self.assertIn("session/cancel", [c.args[0] for c in fake.notify.call_args_list])
+            item = runner.STORE.send(cs, "stop, different plan")
+            self.assertTrue(steered.wait(3))
+        self.assertFalse(item.get("queued"))
+        self.assertNotIn("session/cancel", [c.args[0] for c in fake.notify.call_args_list])
 
     def test_background_tasks_ignores_foreground_output_and_clears_on_host_restart(self):
         t0 = int(self.clock[0])
@@ -5088,7 +5592,7 @@ class NotificationAndSortStateMachineTest(_SwarmdHTTPTestBase):
         cs._bg_tasks["bg999"]["since"] = t0 - 30
         runner.STORE.sessions[csid] = cs
         self.assertEqual(len(cs.state()["background_tasks"]), 1)
-        self.assertEqual(cs.state()["pose"], "watching")
+        self.assertEqual(cs.state()["pose"], "working")
 
         fake_acp = mock.MagicMock(kind="claude", account="claude-code", cwd=runner.HOME, started=float(t0 - 10))
         fake_acp.alive.return_value = True
@@ -5106,24 +5610,23 @@ class NotificationAndSortStateMachineTest(_SwarmdHTTPTestBase):
 
         # 3. agy: non-backgroundable unfinished tool (read_file) never shows; unfinished run_command clears on host exit.
         asid = "eeeeeeee-3333-4000-8000-000000000002"
-        s = self._create_cli_session(asid, [
+        # The planner's fallback completion time comes from the file on first read.
+        s = self._rewrite_steps(asid, [
             (0, 14, 3, _make_user_step("inspect", ts=t0 - 40)),
             (1, 132, 1, _make_tool_step("read_file", args={"Path": "/tmp/a.py"}, ts=t0 - 35)),
             (2, 15, 3, _make_planner_step(answer="Done.", ts=t0 - 30)),
-        ])
-        s.read_db()
-        s.updated = t0 - 30
+        ], mtime=t0 - 30)
+        self.assertEqual(s.updated, t0 - 30)
         runner.STORE.sessions[asid] = s
         self.assertEqual(s.state()["background_tasks"], [])
         self.assertEqual(s.state()["pose"], "idle")
 
-        self._rewrite_steps(asid, [
+        s = self._rewrite_steps(asid, [
             (0, 14, 3, _make_user_step("run", ts=t0 - 40)),
             (1, 132, 1, _make_tool_step("run_command", args={"CommandLine": "sleep 60", "toolSummary": "Wait job"}, ts=t0 - 25)),
             (2, 15, 3, _make_planner_step(answer="Started.", ts=t0 - 20)),
-        ])
-        s = runner.STORE.sessions[asid]
-        s.updated = t0 - 20
+        ], mtime=t0 - 20)
+        self.assertEqual(s.updated, t0 - 20)
         self.assertEqual(len(s.state()["background_tasks"]), 1)
         fake_agy = mock.MagicMock(kind="agy", cwd=runner.STORE.acp_folder(asid), started=float(t0 - 5))
         fake_agy.alive.return_value = True
@@ -5136,19 +5639,19 @@ class NotificationAndSortStateMachineTest(_SwarmdHTTPTestBase):
         # wrappers into a short readable label instead of dumping raw shell soup.
         cases = [
             (
-                "timeout 1500 ssh -o BatchMode=yes personal-mac 'zsh -lc \"iosdev ship swarm 2>&1 | tail -12\"'",
-                "iosdev ship swarm on personal-mac",
+                "timeout 1500 ssh -o BatchMode=yes home-mac 'zsh -lc \"iosdev ship swarm 2>&1 | tail -12\"'",
+                "iosdev ship swarm on home-mac",
             ),
             (
-                "timeout 900 ssh -o BatchMode=yes personal-mac 'zsh -lc \"iosdev sim swarm --ref fix/foo --wait 8\"'",
-                "iosdev sim swarm on personal-mac",
+                "timeout 900 ssh -o BatchMode=yes home-mac 'zsh -lc \"iosdev sim swarm --ref fix/foo --wait 8\"'",
+                "iosdev sim swarm on home-mac",
             ),
             (
-                "ssh personal-mac 'export PATH=$HOME/.local/bin:$PATH; ~/.local/bin/iosdev ship swarm --ref main'",
-                "iosdev ship swarm on personal-mac",
+                "ssh home-mac 'export PATH=$HOME/.local/bin:$PATH; ~/.local/bin/iosdev ship swarm --ref main'",
+                "iosdev ship swarm on home-mac",
             ),
             (
-                "cd /Users/alice/Projects/infra/apps/swarm/ios && timeout 1500 scripts/remote-sim.sh --device iphone --uitest-file scripts/sim/ComposerStillUITests.swift --ref fix/foo",
+                "cd /Users/adapan/Projects/infra/apps/swarm/ios && timeout 1500 scripts/remote-sim.sh --device iphone --uitest-file scripts/sim/ComposerStillUITests.swift --ref fix/foo",
                 "ComposerStillUITests",
             ),
             (
@@ -5160,7 +5663,7 @@ class NotificationAndSortStateMachineTest(_SwarmdHTTPTestBase):
                 "unittest test_runner",
             ),
             (
-                "bash /Users/alice/Projects/infra/apps/swarm/runner/install.sh work-mac main",
+                "bash /Users/adapan/Projects/infra/apps/swarm/runner/install.sh work-mac main",
                 "install.sh",
             ),
             (
@@ -5168,8 +5671,8 @@ class NotificationAndSortStateMachineTest(_SwarmdHTTPTestBase):
                 "background command",
             ),
             (
-                "ssh personal-mac 'while true; do sleep 5; done'",
-                "command on personal-mac",
+                "ssh home-mac 'while true; do sleep 5; done'",
+                "command on home-mac",
             ),
             (
                 "node apps/swarm/ios/scripts/web-shots.js /tmp/out",
@@ -5187,7 +5690,7 @@ class NotificationAndSortStateMachineTest(_SwarmdHTTPTestBase):
         entries = [
             {"type": "assistant", "timestamp": ts_iso, "message": {"role": "assistant", "content": [
                 {"type": "tool_use", "id": "tu-nodesc", "name": "Bash",
-                 "input": {"command": "timeout 1500 ssh -o BatchMode=yes personal-mac 'zsh -lc \"iosdev ship swarm 2>&1 | tail -12\"'",
+                 "input": {"command": "timeout 1500 ssh -o BatchMode=yes home-mac 'zsh -lc \"iosdev ship swarm 2>&1 | tail -12\"'",
                            "run_in_background": True}},
             ]}},
             {"type": "user", "timestamp": ts_iso, "toolUseResult": {"backgroundTaskId": "bg-nodesc"},
@@ -5205,9 +5708,9 @@ class NotificationAndSortStateMachineTest(_SwarmdHTTPTestBase):
         cs.updated = t0 - 15
         tasks = cs.state()["background_tasks"]
         self.assertEqual(len(tasks), 1)
-        self.assertEqual(tasks[0]["title"], "iosdev ship swarm on personal-mac")
-        self.assertEqual(runner._tool_bg_title({"desc": "Ship TestFlight", "command": "ssh personal-mac iosdev ship swarm"}), "Ship TestFlight")
-        self.assertEqual(runner._tool_bg_title({"command": "ssh personal-mac 'iosdev ship swarm'"}), "iosdev ship swarm on personal-mac")
+        self.assertEqual(tasks[0]["title"], "iosdev ship swarm on home-mac")
+        self.assertEqual(runner._tool_bg_title({"desc": "Ship TestFlight", "command": "ssh home-mac iosdev ship swarm"}), "Ship TestFlight")
+        self.assertEqual(runner._tool_bg_title({"command": "ssh home-mac 'iosdev ship swarm'"}), "iosdev ship swarm on home-mac")
 
     def test_strip_no_reply_lines_both_engines_and_mid_turn(self):
         # Unit checks for strip_no_reply_lines: strips stray standalone NO_REPLY lines while
@@ -5270,6 +5773,126 @@ class NotificationAndSortStateMachineTest(_SwarmdHTTPTestBase):
         s.tail = [{"id": "live1", "kind": "agent", "live": True, "text": "Streaming line.\n\nNO_", "base": 10, "ts": t0}]
         live_texts = [it["text"] for it in s.items() if it.get("live") and it.get("kind") == "agent"]
         self.assertEqual(live_texts, ["Streaming line."])
+
+class SwarmdAsrTest(_SwarmdHTTPTestBase):
+    def test_asr_direct_config_and_recordings(self):
+        # Unconfigured: the app says voice is unavailable.
+        code, _, raw = self.request("GET", "/v1/asr/direct")
+        self.assertEqual(code, 503)
+        self.assertIn("not configured", json.loads(raw)["error"])
+        with open(runner.VOLC_CONFIG, "w") as f:
+            json.dump({"api_key": "k-direct"}, f)
+        code, _, raw = self.request("GET", "/v1/asr/direct?session_id=nope")
+        self.assertEqual(code, 200)
+        cfg = json.loads(raw)
+        self.assertEqual(cfg["api_key"], "k-direct")
+        self.assertEqual(cfg["url"], runner.VOLC_WSS_URL)
+        self.assertIn("Agentix", cfg["start"]["request"]["corpus"]["context"])
+        self.assertTrue(cfg["recording_dir"].endswith(os.path.join("uploads", "voice")))
+        # The recording follows the text, kept as a WAV where the config said.
+        pcm = b"\x01\x00" * 16000
+        code, _, raw = self.request("POST", "/v1/asr/recordings/abc-1", body=pcm,
+                                    headers={"Content-Type": "application/octet-stream"})
+        self.assertEqual(code, 200)
+        path = json.loads(raw)["path"]
+        self.assertEqual(path, os.path.join(cfg["recording_dir"], "abc-1.wav"))
+        import wave
+        with wave.open(path) as w:
+            self.assertEqual(w.getnframes(), 16000)
+        code, _, _ = self.request("POST", "/v1/asr/recordings/empty", body=b"",
+                                  headers={"Content-Type": "application/octet-stream"})
+        self.assertEqual(code, 400)
+        # The relay is gone.
+        code, _, _ = self.request("POST", "/v1/asr/sessions", body={})
+        self.assertEqual(code, 404)
+
+    def test_asr_start_payload_matches_seed2_params_and_caps_hotwords(self):
+        hw = ["Swarm", "swarm", "  Claude  ", ""] + ["term%d" % i for i in range(120)]
+        payload = runner.asr_start_payload(hotwords=hw)
+        self.assertEqual(payload["audio"], {"format": "pcm", "codec": "raw", "rate": 16000, "bits": 16, "channel": 1})
+        req = payload["request"]
+        self.assertEqual(req["model_name"], "bigmodel")
+        for key in ("enable_itn", "enable_punc", "enable_ddc", "enable_nonstream", "show_utterances"):
+            self.assertTrue(req[key])
+        self.assertEqual(req["result_type"], "full")
+        self.assertEqual(req["end_window_size"], runner.ASR_END_WINDOW_MS)
+        ctx = json.loads(req["corpus"]["context"])
+        self.assertEqual(list(ctx.keys()), ["hotwords"])
+        self.assertEqual(len(ctx["hotwords"]), 100)
+        self.assertEqual(ctx["hotwords"][:2], [{"word": "Swarm"}, {"word": "Claude"}])
+
+    def test_asr_dialog_context_rides_with_hotwords(self):
+        ctx = ["newest message", "  older   reply  ", "", "x" * 5000, "dropped"]
+        corpus = json.loads(runner.asr_start_payload(hotwords=["Agentix"], context=ctx)["request"]["corpus"]["context"])
+        self.assertEqual(corpus["hotwords"], [{"word": "Agentix"}])
+        self.assertEqual(corpus["context_type"], "dialog_ctx")
+        texts = [d["text"] for d in corpus["context_data"]]
+        self.assertEqual(texts[:2], ["newest message", "older reply"])
+        self.assertEqual(sum(len(t) for t in texts), runner.ASR_MAX_CONTEXT_CHARS)
+        self.assertNotIn("dropped", texts)
+
+    def test_asr_dynamic_hotwords_extracts_session_context_and_caps_at_100(self):
+        sid = "asr-hw-coord"
+        s = self._create_cli_session(sid, [(0, 14, 3, _make_user_step("Build VoiceInputController for Catalyst"))])
+        s.cwd = "/Users/adapan/Projects/infra/worldbench"
+        s.model = "claude-opus-4-6"
+        s.meta["title"] = "Swarm VoiceInputController 语音流式识别优化"
+        runner.STORE.models = [{"id": "claude-opus-4-6", "name": "Claude Opus 4.6"}]
+        runner.STORE.board[sid] = "voice-backend-impl"
+
+        hw = runner.build_asr_hotwords(sid)
+        self.assertLessEqual(len(hw), 100)
+        # Case-insensitive uniqueness
+        self.assertEqual(len(hw), len({w.lower() for w in hw}))
+        # Base technical vocabulary preserved
+        for expected in ("Agentix", "Swarm", "Claude"):
+            self.assertIn(expected, hw)
+        # Dynamic session context extracted
+        self.assertIn("worldbench", hw)
+        self.assertIn("claude-opus-4-6", hw)
+        self.assertIn("voice-backend-impl", hw)
+
+    def test_asr_context_is_recent_messages_newest_first_then_title(self):
+        sid = "asr-ctx"
+        s = self._create_cli_session(sid, [(0, 14, 3, _make_user_step("先看一下 swarmd 的 telemetry"))])
+        s.meta["title"] = "语音识别准确率"
+        runner.STORE.scan()
+        with runner.STORE.lock:
+            runner.STORE.sessions[sid].db_items = [
+                {"kind": "user", "text": "先看一下 swarmd 的 telemetry"},
+                {"kind": "thought", "text": "ignored"},
+                {"kind": "agent", "text": "x" * 500 + "要不要把热词也去掉？"},
+            ]
+        runner._ASR_VOCAB_CACHE.update(at=0.0, words=[])
+        ctx = runner.build_asr_context(sid)
+        self.assertTrue(ctx[0].endswith("要不要把热词也去掉？"))
+        self.assertEqual(len(ctx[0]), 300)
+        self.assertEqual(ctx[1], "先看一下 swarmd 的 telemetry")
+        self.assertEqual(ctx[-2], "对话标题：" + runner.STORE.sessions[sid].title)
+        self.assertTrue(ctx[-1].startswith("常用词："))
+        self.assertLessEqual(sum(len(t) for t in ctx), runner.ASR_MAX_CONTEXT_CHARS)
+        self.assertEqual(runner.build_asr_context("missing"), [])
+
+    def test_asr_vocab_learns_recurring_terms_then_fixed_list(self):
+        sid = "asr-vocab"
+        self._create_cli_session(sid, [(0, 14, 3, _make_user_step("hi"))])
+        runner.STORE.scan()
+        with runner.STORE.lock:
+            runner.STORE.sessions[sid].db_items = [
+                {"kind": "user", "text": "把 Grafana 的面板挂到 Claude Code 上，看 `ignored_code` 和 ~/x/y.py"},
+                {"kind": "agent", "text": "Grafana 已经接好 the panel"},
+                {"kind": "agent", "text": "Loki once"},
+            ]
+        runner._ASR_VOCAB_CACHE.update(at=0.0, words=[])
+        words = runner.build_asr_vocab()
+        self.assertEqual(words[0], "Grafana")  # 3 for his message + 1 for a reply
+        self.assertNotIn("Loki", words)  # one reply is not enough
+        self.assertNotIn("ignored_code", words)
+        self.assertNotIn("the", words)
+        self.assertIn(runner.ASR_BASE_HOTWORDS[0], words)
+        self.assertEqual(sum(1 for w in words if w.lower() == "claude code"), 1)
+        self.assertLessEqual(len("、".join(words)), runner.ASR_VOCAB_CHARS)
+
 
 class SwarmdReplaySuppressionTest(_SwarmdHTTPTestBase):
     def test_async_session_load_history_replay_is_suppressed_and_tail_capped(self):
@@ -5571,9 +6194,12 @@ class ClaudeHostAccountTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
         self.patch = mock.patch.object(runner, "CLAUDE_ACCOUNTS_FILE", os.path.join(self.tmp, "claude-accounts.json"))
+        self.patch_unified = mock.patch.object(runner.accounts, "ACCOUNTS_FILE", os.path.join(self.tmp, "accounts.json"))
         self.patch.start()
+        self.patch_unified.start()
 
     def tearDown(self):
+        self.patch_unified.stop()
         self.patch.stop()
         shutil.rmtree(self.tmp, ignore_errors=True)
 
@@ -5708,9 +6334,12 @@ class ZombieWorkingAndErrorTest(_SwarmdHTTPTestBase):
         host_thread.start()
         self.addCleanup(lambda: (host.proc and host.proc.terminate(), host_thread.join(5)))
         for _ in range(50):
-            if os.path.exists(sock_path):
+            # bind creates the path before listen. Connecting in that gap
+            # would spawn a second host instead of testing the handoff.
+            if os.path.exists(sock_path) and host.proc is not None:
                 break
             time.sleep(0.05)
+        self.assertIsNotNone(host.proc)
 
         exits = []
         real_sleep = time.sleep
@@ -5748,7 +6377,12 @@ class ZombieWorkingAndErrorTest(_SwarmdHTTPTestBase):
     def test_acp_detach_and_adopt_preserves_in_flight_prompt_and_clears_on_prompt_done(self):
         import agyhost
         import sys
+        from pathlib import Path
 
+        wiki = Path(self.tmp.name) / "personal-wiki"
+        subprocess.run(["git", "init", "-q", str(wiki)], check=True)
+        for name in runner.wiki.RESIDENT:
+            (wiki / name).write_text("handoff context " + name)
         gate = os.path.join(self.tmp.name, "release_prompt")
         fake_engine = os.path.join(self.tmp.name, "fake_slow_engine.py")
         with open(fake_engine, "w") as f:
@@ -5756,12 +6390,15 @@ class ZombieWorkingAndErrorTest(_SwarmdHTTPTestBase):
                 "import json, os, sys, threading, time\n"
                 f"GATE = {gate!r}\n"
                 "def handle(m):\n"
-                "    if m['method'] == 'session/prompt':\n"
+                "    if m['method'] == 'initialize':\n"
+                "        res = {'agentCapabilities': {'_meta': {'antigravity': {'systemPrompt': {'append': True}}}}}\n"
+                "    elif m['method'] == 'session/prompt':\n"
                 "        while not os.path.exists(GATE):\n"
                 "            time.sleep(0.02)\n"
                 "        res = {'stopReason': 'end_turn'}\n"
                 "    elif m['method'] == 'session/load':\n"
-                "        res = {'models': {'currentModelId': 'm1'}}\n"
+                "        context = m['params']['_meta']['antigravity']['systemPrompt']['append']\n"
+                "        res = {'models': {'currentModelId': 'm1'}, 'context': context}\n"
                 "    else:\n"
                 "        res = {'ok': True}\n"
                 "    sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': m['id'], 'result': res}) + '\\n')\n"
@@ -5782,9 +6419,10 @@ class ZombieWorkingAndErrorTest(_SwarmdHTTPTestBase):
             host_thread.join(5),
         ))
         for _ in range(50):
-            if os.path.exists(sock_path):
+            if os.path.exists(sock_path) and host.proc is not None:
                 break
             time.sleep(0.05)
+        self.assertIsNotNone(host.proc)
 
         sid = "survive-prompt-1"
         t0 = runner.now()
@@ -5813,7 +6451,10 @@ class ZombieWorkingAndErrorTest(_SwarmdHTTPTestBase):
             acp1.start()
             self.assertTrue(acp1.ready.wait(5))
             engine_pid = host.proc.pid
-            acp1.call("session/load", {"sessionId": sid, "cwd": folder_key})
+            self.assertEqual(acp1.pid, engine_pid)
+            with mock.patch.object(runner, "HOME", self.tmp.name):
+                loaded = acp1.call("session/load", {"sessionId": sid, "cwd": folder_key}, timeout=5)
+            self.assertIn("handoff context profile.md", loaded["context"])
 
             # Start an in-flight prompt, wait until agyhost records it, then detach acp1 (simulating runner restart).
             def run_prompt():
@@ -5848,6 +6489,7 @@ class ZombieWorkingAndErrorTest(_SwarmdHTTPTestBase):
                 self.assertFalse(s.answered)
                 self.assertTrue(s.busy)
                 self.assertIn(sid, runner.STORE.board_state()["working"])
+                self.assertEqual(s.detail()["items"][-1]["kind"], "agent")
 
                 # Once the engine finishes the inherited prompt, agyhost emits prompt_done and working clears.
                 with open(gate, "w") as f:
@@ -5880,29 +6522,400 @@ class ZombieWorkingAndErrorTest(_SwarmdHTTPTestBase):
     def test_begin_shutdown_in_place_vs_full_container_stop(self):
         for full in (False, True):
             done = threading.Event()
+            order = []
+            shutting = threading.Event()
+            fake_srv = mock.MagicMock()
+            fake_srv.shutdown.side_effect = lambda: order.append("http_shutdown")
+            fake_srv.server_close.side_effect = lambda: order.append("http_close")
             with mock.patch.object(runner, "_SHUTDOWN_STARTED", False), \
-                 mock.patch.object(runner.ACP, "detach_all") as acp_detach, \
-                 mock.patch.object(runner.CLAUDE, "detach_all") as claude_detach, \
-                 mock.patch.object(runner.TELEMETRY, "flush") as tel_flush, \
+                 mock.patch.object(runner, "SHUTTING_DOWN", shutting), \
+                 mock.patch.object(runner, "_HTTP_SERVER", fake_srv), \
+                 mock.patch.object(runner.EVENTS, "close", side_effect=lambda: order.append("events_close")) as events_close, \
+                 mock.patch.object(runner.link, "halt", side_effect=lambda: order.append("link_halt")) as link_halt, \
+                 mock.patch.object(runner.ACP, "detach_all", side_effect=lambda: order.append("acp_detach")) as acp_detach, \
+                 mock.patch.object(runner.CLAUDE, "detach_all", side_effect=lambda: order.append("claude_detach")) as claude_detach, \
+                 mock.patch.object(runner.STORE, "save_pending", side_effect=lambda: order.append("save_pending")) as save_pending, \
+                 mock.patch.object(runner.TELEMETRY, "flush", side_effect=lambda: order.append("tel_flush")) as tel_flush, \
                  mock.patch.object(runner.r2state, "ENABLED", True), \
-                 mock.patch.object(runner.r2state, "run_before_exit") as before_exit, \
-                 mock.patch.object(runner.r2state, "abort_waits") as abort_waits, \
-                 mock.patch.object(runner.r2state, "flush") as r2_flush, \
-                 mock.patch.object(runner.os, "_exit", side_effect=lambda _code: done.set()) as mock_exit:
+                 mock.patch.object(runner.r2state, "run_before_exit", side_effect=lambda: order.append("before_exit")) as before_exit, \
+                 mock.patch.object(runner.r2state, "abort_waits", side_effect=lambda: order.append("abort_waits")) as abort_waits, \
+                 mock.patch.object(runner.r2state, "mark_in_place_restart", side_effect=lambda: order.append("mark_in_place")) as mark_in_place, \
+                 mock.patch.object(runner.r2state, "flush", side_effect=lambda timeout: order.append(("r2_flush", timeout))) as r2_flush, \
+                 mock.patch.object(runner.os, "_exit", side_effect=lambda _code: (order.append("exit"), done.set())) as mock_exit:
                 runner._begin_shutdown("SIGUSR1" if not full else "SIGTERM", full=full)
+                self.assertTrue(shutting.is_set())
                 self.assertTrue(done.wait(3))
+                events_close.assert_called_once()
+                link_halt.assert_called_once()
+                fake_srv.shutdown.assert_called_once()
+                fake_srv.server_close.assert_called_once()
                 acp_detach.assert_called_once()
                 claude_detach.assert_called_once()
+                save_pending.assert_called_once()
                 tel_flush.assert_called_once()
                 mock_exit.assert_called_once_with(0)
+                # Outbound channels (SSE, link, HTTP) must shut down BEFORE detaching engine hosts and R2 handoff/flush.
+                self.assertLess(order.index("events_close"), order.index("link_halt"))
+                self.assertLess(order.index("link_halt"), order.index("acp_detach"))
+                self.assertLess(order.index("http_close"), order.index("acp_detach"))
                 if full:
+                    self.assertLess(order.index("acp_detach"), order.index(("r2_flush", 90)))
+                    self.assertLess(order.index("claude_detach"), order.index(("r2_flush", 90)))
                     before_exit.assert_called_once()
                     abort_waits.assert_not_called()
+                    mark_in_place.assert_not_called()
                     r2_flush.assert_called_once_with(90)
                 else:
+                    self.assertLess(order.index("acp_detach"), order.index("mark_in_place"))
+                    self.assertLess(order.index("claude_detach"), order.index("mark_in_place"))
                     before_exit.assert_not_called()
                     abort_waits.assert_called_once()
-                    r2_flush.assert_called_once_with(8)
+                    mark_in_place.assert_called_once()
+                    r2_flush.assert_not_called()
+
+    def test_board_state_skips_stale_idle_dbs_under_long_lived_host(self):
+        cwd = os.path.realpath(self.tmp.name)
+        k = ("antigravity", cwd)
+        idle_sid = "11111111-aaaa-4000-8000-000000000001"
+        active_sid = "11111111-aaaa-4000-8000-000000000002"
+        t_now = time.time()
+        s_idle = self._create_cli_session(idle_sid, [(0, 14, 3, _make_user_step("idle", ts=t_now - 3600))])
+        s_active = self._create_cli_session(active_sid, [(0, 14, 3, _make_user_step("active", ts=t_now - 5))])
+        s_idle.cwd = cwd
+        s_active.cwd = cwd
+        s_idle.db_stamp = None
+        s_active.db_stamp = None
+        runner.STORE.board[idle_sid] = "idle-agent"
+        runner.STORE.board[active_sid] = "active-agent"
+        self.addCleanup(lambda: runner.STORE.board.pop(idle_sid, None))
+        self.addCleanup(lambda: runner.STORE.board.pop(active_sid, None))
+
+        class LongLivedHost:
+            kind = "agy"
+            account = "antigravity"
+            stopped = False
+            def __init__(self):
+                self.cwd = cwd
+                self.started = t_now - 86400  # running for 1 day
+                self.lock = threading.Lock()
+                self.adopted = {idle_sid: {}, active_sid: {}}
+                self.active_prompts = {active_sid: t_now - 5}
+                self.ready = threading.Event()
+                self.ready.set()
+            def alive(self):
+                return True
+            def _host_alive(self):
+                return True
+            def active_prompt_since(self, sid):
+                return self.active_prompts.get(sid)
+
+        host = LongLivedHost()
+        with mock.patch.dict(runner.ACP.by_folder, {k: host}, clear=False):
+            bs = runner.STORE.board_state()
+        # Unread DBs (even in `adopted` or `active_prompts`) are never synchronously parsed during hello/board_state.
+        self.assertIsNone(s_idle.db_stamp)
+        self.assertIsNone(s_active.db_stamp)
+        # In-flight adopted prompt is STILL reported immediately as working via RAM `active_prompts`.
+        self.assertIn(active_sid, bs["working"])
+        self.assertNotIn(idle_sid, bs["working"])
+
+    def test_acp_detach_during_inflight_prompt_silently_exits_without_fake_error_or_working_false(self):
+        import agyhost
+        import sys
+
+        for kind in ("agy", "claude"):
+            with self.subTest(kind=kind):
+                gate = os.path.join(self.tmp.name, "release_%s" % kind)
+                fake_engine = os.path.join(self.tmp.name, "fake_engine_%s.py" % kind)
+                with open(fake_engine, "w") as f:
+                    f.write(
+                        "import json, os, sys, threading, time\n"
+                        f"GATE = {gate!r}\n"
+                        "def handle(m):\n"
+                        "    if m['method'] == 'session/prompt':\n"
+                        "        while not os.path.exists(GATE):\n"
+                        "            time.sleep(0.02)\n"
+                        "        res = {'stopReason': 'end_turn'}\n"
+                        "    else:\n"
+                        "        res = {'ok': True}\n"
+                        "    sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': m['id'], 'result': res}) + '\\n')\n"
+                        "    sys.stdout.flush()\n"
+                        "for line in sys.stdin:\n"
+                        "    m = json.loads(line)\n"
+                        "    if 'method' in m and 'id' in m:\n"
+                        "        threading.Thread(target=handle, args=(m,), daemon=True).start()\n"
+                    )
+                sock_path = os.path.join(self.tmp.name, "detach_%s.sock" % kind)
+                self.addCleanup(subprocess.run, ["pkill", "-f", sock_path], check=False)
+                host = agyhost.Host(self.tmp.name, sock_path, cmd=[sys.executable, fake_engine])
+                host_thread = threading.Thread(target=host.run, daemon=True)
+                host_thread.start()
+                self.addCleanup(lambda g=gate, h=host, ht=host_thread: (
+                    os.path.isdir(self.tmp.name) and open(g, "w").close(),
+                    h.proc and h.proc.terminate(),
+                    ht.join(5),
+                ))
+                # bind creates the socket before listen. An early connect can
+                # start a second engine instead of using the host under test.
+                for _ in range(50):
+                    if os.path.exists(sock_path) and host.proc is not None:
+                        break
+                    time.sleep(0.05)
+                self.assertIsNotNone(host.proc)
+
+                sid = "detach-inflight-%s" % kind
+                t0 = runner.now()
+                if kind == "agy":
+                    s = self._create_cli_session(sid, [
+                        (0, 14, 3, _make_user_step("hi", ts=int(t0 - 10))),
+                    ])
+                    s.cwd = self.tmp.name
+                    s.read_db()
+                    folder_key = runner.AcpPool.key(self.tmp.name)
+                    acp = runner.Acp(lambda *_: None, lambda *_: {}, cwd=folder_key[1], account=folder_key[0])
+                    pool_patch = mock.patch.dict(runner.ACP.by_folder, {folder_key: acp})
+                    sock_patch = mock.patch.object(runner, "acp_socket", return_value=sock_path)
+                else:
+                    s = runner.ClaudeSession(sid, cwd=self.tmp.name, account="claude-code")
+                    runner.STORE.sessions[sid] = s
+                    runner.STORE.claude[sid] = {"account": "claude-code", "cwd": self.tmp.name}
+                    self.addCleanup(lambda sid=sid: (runner.STORE.sessions.pop(sid, None), runner.STORE.claude.pop(sid, None)))
+                    acp = runner.Acp(lambda *_: None, lambda *_: {}, cwd=self.tmp.name, kind="claude", account="claude-code")
+                    pool_patch = mock.patch.dict(runner.CLAUDE.by_account, {"claude-code": acp})
+                    sock_patch = mock.patch.object(runner, "claude_socket", return_value=sock_path)
+                self.addCleanup(acp.detach)
+
+                s.loaded = True
+                s.turn = True
+                item = {"id": "p1", "kind": "user", "text": "go", "ts": t0, "base": s.user_steps}
+                queued = {"id": "p2", "kind": "user", "text": "next", "queued": True, "ts": t0 + 1, "base": s.user_steps}
+                s.pending.extend([item, queued])
+                s.sent["p1"] = [{"type": "text", "text": "go"}]
+                s.sent["p2"] = [{"type": "text", "text": "next"}]
+                s.queue.append(queued)
+                real_sleep = time.sleep
+                recorded_errors = []
+
+                with pool_patch, sock_patch, \
+                     mock.patch.object(runner, "ACP_SOCKETS", self.tmp.name), \
+                     mock.patch.object(runner, "agy_started_offline", return_value=False), \
+                     mock.patch.object(runner.time, "sleep", side_effect=lambda sec: None if sec >= 5 else real_sleep(sec)), \
+                     mock.patch.object(runner.STORE, "rpc", return_value=acp), \
+                     mock.patch.object(runner.TELEMETRY, "record", side_effect=lambda ev, **kw: recorded_errors.append((ev, kw))):
+                    acp.start()
+                    self.assertTrue(acp.ready.wait(5))
+                    self.assertEqual(acp.pid, host.proc.pid)
+                    with acp.lock:
+                        acp.active_prompts[sid] = t0
+                    t_prompt = threading.Thread(target=runner.STORE._prompt, args=(s, [item]), daemon=True)
+                    t_prompt.start()
+                    for _ in range(100):
+                        with host.lock:
+                            if sid in host._active_prompts():
+                                break
+                        real_sleep(0.02)
+                    with host.lock:
+                        self.assertIn(sid, host._active_prompts())
+
+                    # Detach mid-prompt (as on SIGUSR1 in-place restart).
+                    acp.detach()
+                    t_prompt.join(5)
+                    self.assertFalse(t_prompt.is_alive())
+
+                    # No fake "agy restarted" error, turn stays True, queue intact, host pid & active_prompts intact.
+                    self.assertFalse(any(p.get("kind") == "error" for p in s.pending))
+                    self.assertTrue(s.turn)
+                    self.assertTrue(s.working)
+                    self.assertFalse(s._host_dead_for_bg())
+                    self.assertEqual([q["id"] for q in s.queue], ["p2"])
+                    self.assertIsNotNone(acp.active_prompt_since(sid))
+                    self.assertFalse(any(ev == "acp_error" and "agy restarted" in str(kw.get("error") or "")
+                                         for ev, kw in recorded_errors))
+                    if kind == "claude":
+                        # ClaudePool.get must return the detached host instead of spawning a new one while handing off.
+                        self.assertIs(runner.CLAUDE.get("claude-code"), acp)
+
+    def test_acp_replaced_during_inflight_prompt_never_injects_agy_restarted(self):
+        import agyhost
+        import sys
+
+        gate = os.path.join(self.tmp.name, "release_replaced")
+        fake_engine = os.path.join(self.tmp.name, "fake_engine_replaced.py")
+        with open(fake_engine, "w") as f:
+            f.write(
+                "import json, os, sys, threading, time\n"
+                f"GATE = {gate!r}\n"
+                "def handle(m):\n"
+                "    if m['method'] == 'session/prompt':\n"
+                "        while not os.path.exists(GATE):\n"
+                "            time.sleep(0.02)\n"
+                "        res = {'stopReason': 'end_turn'}\n"
+                "    else:\n"
+                "        res = {'ok': True}\n"
+                "    sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': m['id'], 'result': res}) + '\\n')\n"
+                "    sys.stdout.flush()\n"
+                "for line in sys.stdin:\n"
+                "    m = json.loads(line)\n"
+                "    if 'method' in m and 'id' in m:\n"
+                "        threading.Thread(target=handle, args=(m,), daemon=True).start()\n"
+            )
+        sock_path = os.path.join(self.tmp.name, "replaced_prompt.sock")
+        self.addCleanup(subprocess.run, ["pkill", "-f", sock_path], check=False)
+        host = agyhost.Host(self.tmp.name, sock_path, cmd=[sys.executable, fake_engine])
+        host_thread = threading.Thread(target=host.run, daemon=True)
+        host_thread.start()
+        self.addCleanup(lambda: (
+            os.path.isdir(self.tmp.name) and open(gate, "w").close(),
+            host.proc and host.proc.terminate(),
+            host_thread.join(5),
+        ))
+        for _ in range(50):
+            if os.path.exists(sock_path):
+                break
+            time.sleep(0.05)
+
+        sid = "replaced-inflight-1"
+        t0 = runner.now()
+        s = self._create_cli_session(sid, [(0, 14, 3, _make_user_step("hi", ts=int(t0 - 10)))])
+        s.cwd = self.tmp.name
+        s.read_db()
+        s.loaded = True
+        s.turn = True
+        item = {"id": "r1", "kind": "user", "text": "go", "ts": t0, "base": s.user_steps}
+        s.pending.append(item)
+        s.sent["r1"] = [{"type": "text", "text": "go"}]
+        folder_key = runner.AcpPool.key(self.tmp.name)
+        acp1 = runner.Acp(lambda *_: None, lambda *_: {}, cwd=folder_key[1], account=folder_key[0])
+        acp2 = runner.Acp(lambda *_: None, lambda *_: {}, cwd=folder_key[1], account=folder_key[0], adopted=True)
+        self.addCleanup(acp1.detach)
+        self.addCleanup(acp2.detach)
+        real_sleep = time.sleep
+
+        with mock.patch.dict(runner.ACP.by_folder, {folder_key: acp1}), \
+             mock.patch.object(runner, "ACP_SOCKETS", self.tmp.name), \
+             mock.patch.object(runner, "acp_socket", return_value=sock_path), \
+             mock.patch.object(runner, "agy_started_offline", return_value=False), \
+             mock.patch.object(runner.time, "sleep", side_effect=lambda sec: None if sec >= 5 else real_sleep(sec)), \
+             mock.patch.object(runner.STORE, "rpc", return_value=acp1):
+            acp1.start()
+            self.assertTrue(acp1.ready.wait(5))
+            t_prompt = threading.Thread(target=runner.STORE._prompt, args=(s, [item]), daemon=True)
+            t_prompt.start()
+            for _ in range(100):
+                with host.lock:
+                    if sid in host._active_prompts():
+                        break
+                real_sleep(0.02)
+
+            # A newer runner displaces acp1 while session/prompt is still running.
+            acp2.start()
+            self.assertTrue(acp2.ready.wait(5))
+            t_prompt.join(5)
+            self.assertFalse(t_prompt.is_alive())
+            self.assertTrue(acp1._replaced)
+            self.assertFalse(any(p.get("kind") == "error" for p in s.pending))
+            self.assertTrue(s.turn)
+            self.assertTrue(s.working)
+            self.assertFalse(s._host_dead_for_bg())
+            acp2.detach()
+
+    def test_shutting_down_silences_events_sse_and_http(self):
+        shutting = threading.Event()
+        evs = runner.Events()
+        with mock.patch.object(runner, "SHUTTING_DOWN", shutting), \
+             mock.patch.object(runner, "EVENTS", evs):
+            self.assertTrue(evs.emit("session", id="s1"))
+            seq_before = evs.seq
+
+            # Start an SSE waiter and verify EVENTS.close() + SHUTTING_DOWN wakes it immediately.
+            got = []
+            t0 = time.monotonic()
+            waiter = threading.Thread(target=lambda: got.append(evs.since_v(seq_before, 10.0)), daemon=True)
+            waiter.start()
+            time.sleep(0.05)
+
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), runner.Handler)
+            srv_thread = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+            srv_thread.start()
+            self.addCleanup(lambda: (srv.shutdown(), srv.server_close(), srv_thread.join(3)))
+
+            shutting.set()
+            evs.close()
+            waiter.join(2)
+            self.assertFalse(waiter.is_alive())
+            self.assertLess(time.monotonic() - t0, 2.0)
+            self.assertEqual(got, [([], seq_before)])
+
+            # Subsequent emits are dropped silently.
+            self.assertFalse(evs.emit("session", id="s1", working=False))
+            self.assertEqual(evs.seq, seq_before)
+
+            # HTTP GET and POST both immediately refuse with 503 during shutdown.
+            port = srv.server_address[1]
+            for method, path in (("GET", "/v1/sessions"), ("GET", "/v1/events"), ("POST", "/v1/sessions/x/messages")):
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                conn.request(method, path, body=b"{}" if method == "POST" else None,
+                             headers={"Content-Type": "application/json"} if method == "POST" else {})
+                resp = conn.getresponse()
+                body = json.loads(resp.read())
+                conn.close()
+                self.assertEqual(resp.status, 503, (method, path))
+                self.assertIn("restarting", body.get("error", ""))
+
+    def test_real_engine_crash_still_reports_agy_restarted_and_clears_host_pid(self):
+        import agyhost
+        import sys
+
+        fake_engine = os.path.join(self.tmp.name, "fake_crash_engine.py")
+        with open(fake_engine, "w") as f:
+            f.write(
+                "import json, os, sys\n"
+                "for line in sys.stdin:\n"
+                "    m = json.loads(line)\n"
+                "    if m.get('method') == 'session/prompt':\n"
+                "        os._exit(1)\n"
+                "    if 'method' in m and 'id' in m:\n"
+                "        sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': m['id'], 'result': {'ok': True}}) + '\\n')\n"
+                "        sys.stdout.flush()\n"
+            )
+        sock_path = os.path.join(self.tmp.name, "crash.sock")
+        self.addCleanup(subprocess.run, ["pkill", "-f", sock_path], check=False)
+        host = agyhost.Host(self.tmp.name, sock_path, cmd=[sys.executable, fake_engine])
+        host_thread = threading.Thread(target=host.run, daemon=True)
+        host_thread.start()
+        self.addCleanup(lambda: (host.proc and host.proc.terminate(), host_thread.join(5)))
+        for _ in range(50):
+            if os.path.exists(sock_path) and host.proc is not None:
+                break
+            time.sleep(0.05)
+        self.assertIsNotNone(host.proc)
+
+        acp = runner.Acp(lambda *_: None, lambda *_: {}, cwd=self.tmp.name)
+        self.addCleanup(acp.detach)
+        real_sleep = time.sleep
+        exits = []
+        with mock.patch.object(runner, "ACP_SOCKETS", self.tmp.name), \
+             mock.patch.object(runner, "acp_socket", return_value=sock_path), \
+             mock.patch.object(runner, "agy_started_offline", return_value=False), \
+             mock.patch.object(runner.time, "sleep", side_effect=lambda sec: None if sec >= 5 else real_sleep(sec)), \
+             mock.patch.object(runner.STORE, "on_acp_exit", side_effect=lambda a: (exits.append(a), setattr(a, "stopped", True))):
+            acp.start()
+            self.assertTrue(acp.ready.wait(5))
+            self.assertEqual(acp.pid, host.proc.pid)
+            with acp.lock:
+                acp.active_prompts["crash-1"] = runner.now()
+            with self.assertRaises(runner.AcpError) as ctx:
+                acp.call("session/prompt", {"sessionId": "crash-1", "prompt": [{"type": "text", "text": "boom"}]}, timeout=5)
+            self.assertNotIsInstance(ctx.exception, runner.AcpDetached)
+            self.assertEqual(str(ctx.exception), "agy restarted")
+            for _ in range(50):
+                if exits:
+                    break
+                real_sleep(0.02)
+            self.assertEqual(len(exits), 1)
+            self.assertIsNone(acp.active_prompt_since("crash-1"))
+            self.assertIsNone(acp.pid)
+            self.assertIsNone(acp.host_pid)
 
     def test_agy_account_never_silently_downgrades_when_config_missing(self):
         sid = "11111111-1111-1111-1111-111111111111"
@@ -5974,23 +6987,62 @@ class ZombieWorkingAndErrorTest(_SwarmdHTTPTestBase):
             # Turn 1 on A (pid 101)
             runner.STORE.record_agy_host(sid, acp1)
             self.assertFalse(runner.STORE.agy_host_is_stale(sid, acp1))
-            # Switch A -> B: pid 101 becomes stale
+            # Switch A -> B -> A with NO turn on B: pid 101 was never overwritten by another host, so NOT stale!
             runner.STORE.switch_agy_account(s, "antigravity-2")
-            self.assertTrue(runner.STORE.agy_host_is_stale(sid, acp1))
+            self.assertFalse(runner.STORE.agy_host_is_stale(sid, acp1))
             self.assertFalse(runner.STORE.agy_host_is_stale(sid, acp2))
-            # Turn 2 on B (pid 202)
+            runner.STORE.switch_agy_account(s, "antigravity")
+            runner.STORE._ensure_fresh_agy_host(s, acp1)
+            self.assertEqual(acp1.restarts, 0)
+            # Switch A -> B and actually run Turn 2 on B (pid 202): now pid 101 becomes stale.
+            runner.STORE.switch_agy_account(s, "antigravity-2")
             runner.STORE.record_agy_host(sid, acp2)
-            # Switch B -> A: pid 202 also becomes stale; pid 101 is still stale!
+            self.assertTrue(runner.STORE.agy_host_is_stale(sid, acp1))
+            # Switch B -> A: loading back on A must restart acp1 (giving fresh host_pid 1101)
             runner.STORE.switch_agy_account(s, "antigravity")
             self.assertTrue(runner.STORE.agy_host_is_stale(sid, acp1))
-            # Loading back on A must restart acp1 (giving fresh host_pid 1101)
             runner.STORE._ensure_fresh_agy_host(s, acp1)
             self.assertEqual(acp1.restarts, 1)
             self.assertEqual(acp1.host_pid, 1101)
             self.assertFalse(runner.STORE.agy_host_is_stale(sid, acp1))
-            # Verify persisted stale_hosts survives a runner restart (even if in-memory stale_sessions is empty)
+            # Once the fresh A (1101) records ownership, pid 202 is persisted in stale_hosts across restarts.
+            runner.STORE.record_agy_host(sid, acp1)
             acp2.stale_sessions.clear()
             self.assertTrue(runner.STORE.agy_host_is_stale(sid, acp2))
+
+    def test_mark_agy_host_stale_clears_matching_last_host_and_guards_self_stale(self):
+        sid = "44444444-1111-2222-3333-444444444445"
+        cwd = os.path.realpath(self.tmp.name)
+
+        class SimpleAcp:
+            account = "antigravity"
+            host_pid = 909
+            _adopted = False
+            _knows_touched = True
+            started = 1.0
+            def __init__(self):
+                self.cwd = cwd
+                self.lock = threading.Lock()
+                self.adopted = {}
+                self.touched_sessions = {sid}
+                self.stale_sessions = set()
+
+        acp = SimpleAcp()
+        agy_file = os.path.join(self.tmp.name, "agy_self_guard.json")
+        with mock.patch.object(runner, "AGY_SESSIONS", agy_file), \
+             mock.patch.object(runner.ACP, "procs", return_value=[acp]):
+            self.addCleanup(lambda: runner.STORE.agy.pop(sid, None))
+            # Legacy self-poisoned agy.json: last_host == host_pid AND host_pid in stale_hosts.
+            runner.STORE.agy[sid] = {"last_host": 909, "stale_hosts": [909]}
+            self.assertFalse(runner.STORE.agy_host_is_stale(sid, acp))
+            # Explicit mark_agy_host_stale clears matching last_host so the host is truly stale.
+            runner.STORE.mark_agy_host_stale(sid, 909)
+            self.assertNotIn("last_host", runner.STORE.agy[sid])
+            self.assertIn(909, runner.STORE.agy[sid]["stale_hosts"])
+            self.assertTrue(runner.STORE.agy_host_is_stale(sid, acp))
+            # Even after runner restart (in-memory stale_sessions cleared), remains stale because last_host was cleared.
+            acp.stale_sessions.clear()
+            self.assertTrue(runner.STORE.agy_host_is_stale(sid, acp))
 
     def test_switching_account_while_a_background_task_holds_the_prompt_is_busy_not_failed(self):
         # A background task keeps agy's session/prompt open (inflight) after the visible reply ended: the switch must
@@ -6015,14 +7067,14 @@ class ZombieWorkingAndErrorTest(_SwarmdHTTPTestBase):
             self.assertTrue(runner.STORE.switch_agy_account(s, "antigravity-2"))
 
     class _CronAcp:
-        """An agy process as the departed-cron reaper sees it."""
+        """An agy process as an account switch sees it."""
         def __init__(self, account, cwd, started):
             self.account, self.cwd, self.started = account, cwd, started
             self.host_pid, self.pid, self.stopped, self.generation = 4242, 4243, False, 1
             self.lock = threading.Lock()
             self.ready = threading.Event()
             self.ready.set()
-            self.touched_sessions, self.stale_sessions, self.departed, self.adopted = set(), set(), set(), {}
+            self.touched_sessions, self.stale_sessions, self.adopted = set(), set(), {}
             self.restarts, self.calls = 0, []
 
         def call(self, method, params, timeout=10):
@@ -6032,50 +7084,7 @@ class ZombieWorkingAndErrorTest(_SwarmdHTTPTestBase):
         def restart(self):
             self.restarts += 1
 
-    @staticmethod
-    def _cron_item(ts):
-        return {"id": "c1", "kind": "tool", "ts": ts,
-                "tool": {"name": "schedule", "status": "running", "args": '{"CronExpression": "*/5 * * * *", "IsDaemon": true}'}}
-
-    def test_a_conversation_leaving_a_host_with_crons_gets_that_host_restarted_once_quiet(self):
-        # app-bugs#152: session/close leaves a daemon cron running in the old agy process, which keeps writing the
-        # conversation's SQLite next to the new process. The old process is restarted once nothing is at work in it.
-        sid = "55555555-5555-5555-5555-555555555555"
-        cwd = os.path.realpath(self.tmp.name)
-        acp = self._CronAcp("antigravity", cwd, started=runner.now() - 600)
-        s = runner.Session(sid, "cli")
-        s.db_items = [self._cron_item(runner.now() - 300)]
-        self.assertEqual(len(runner.STORE.leave_agy_host(s, acp, "account")), 1)
-        self.assertEqual(acp.departed, {sid})
-        key = ("antigravity", cwd)
-        with mock.patch.dict(runner.ACP.by_folder, {key: acp}, clear=False):
-            with mock.patch.object(runner.STORE, "folder_quiet", return_value=False):
-                runner.ACP._evict()
-            self.assertEqual(acp.restarts, 0)  # another conversation is at work in it: wait
-            with mock.patch.object(runner.STORE, "folder_quiet", return_value=True):
-                runner.ACP._evict()
-            self.assertEqual((acp.restarts, acp.departed), (1, set()))
-            with mock.patch.object(runner.STORE, "folder_quiet", return_value=True):
-                runner.ACP._evict()
-            self.assertEqual(acp.restarts, 1)
-        # Nothing armed (or armed before this process started): nothing to evict.
-        other = self._CronAcp("antigravity", cwd, started=runner.now())
-        self.assertEqual(runner.STORE.leave_agy_host(s, other, "account"), [])
-        self.assertEqual(other.departed, set())
-
-    def test_an_archived_conversation_with_crons_in_a_host_counts_as_departed(self):
-        sid = "66666666-6666-6666-6666-666666666666"
-        acp = self._CronAcp("antigravity", os.path.realpath(self.tmp.name), started=runner.now() - 600)
-        acp.touched_sessions.add(sid)
-        s = runner.Session(sid, "cli")
-        s.db_items = [self._cron_item(runner.now() - 60)]
-        runner.STORE.sessions[sid] = s
-        self.addCleanup(lambda: runner.STORE.sessions.pop(sid, None))
-        self.assertEqual(runner.STORE.departed_crons(acp), set())
-        with mock.patch.object(runner.Session, "archived", new_callable=mock.PropertyMock, return_value=True):
-            self.assertEqual(runner.STORE.departed_crons(acp), {sid})
-
-    def test_switching_account_marks_the_old_host_and_points_to_board_wakeups(self):
+    def test_switching_account_moves_an_idle_conversation(self):
         sid = "77777777-7777-7777-7777-777777777777"
         cwd = os.path.realpath(self.tmp.name)
         accts_file = os.path.join(self.tmp.name, "agy-accounts.json")
@@ -6086,19 +7095,14 @@ class ZombieWorkingAndErrorTest(_SwarmdHTTPTestBase):
         s = runner.Session(sid, "cli")
         s.cwd = cwd
         s.loaded_in = ("antigravity", cwd)
-        s.db_items = [self._cron_item(runner.now() - 120)]
-        told = []
         with mock.patch.object(runner.agyaccount, "ACCOUNTS_FILE", accts_file), \
              mock.patch.object(runner, "AGY_SESSIONS", os.path.join(self.tmp.name, "agy.json")), \
-             mock.patch.dict(runner.ACP.by_folder, {("antigravity", cwd): old}, clear=False), \
-             mock.patch.object(runner.STORE, "_tell_schedules_ended", side_effect=lambda *a: told.append(a)):
+             mock.patch.dict(runner.ACP.by_folder, {("antigravity", cwd): old}, clear=False):
             runner.STORE.sessions[sid] = s
             self.addCleanup(lambda: runner.STORE.sessions.pop(sid, None))
             self.addCleanup(lambda: runner.STORE.agy.pop(sid, None))
             self.assertTrue(runner.STORE.switch_agy_account(s, "antigravity-2"))
-        self.assertEqual(old.departed, {sid})
-        self.assertEqual(len(told), 1)
-        self.assertEqual(told[0][2], "antigravity-2")
+        self.assertEqual(runner.STORE.agy_account_of(sid), "antigravity-2")
 
     def test_stale_agy_host_fails_closed_when_sibling_turn_busy(self):
         sid = "33333333-3333-3333-3333-333333333333"
@@ -6130,6 +7134,389 @@ class ZombieWorkingAndErrorTest(_SwarmdHTTPTestBase):
             with self.assertRaises(runner.Busy):
                 runner.STORE._ensure_fresh_agy_host(s, acp)
             self.assertEqual(acp.restarts, 0)
+
+    def test_stale_agy_host_rotates_busy_shared_host_without_disrupting_sibling_turn(self):
+        bigrepo_sid = "33333333-aaaa-4444-4444-444444444441"
+        busy_sid = "33333333-bbbb-4444-4444-444444444442"
+        idle_sid = "33333333-cccc-4444-4444-444444444443"
+        cwd = os.path.realpath(self.tmp.name)
+        k = ("antigravity", cwd)
+
+        class FakePooledAcp:
+            kind = "agy"
+            def __init__(self, on_notify=None, on_request=None, cwd=cwd, account="antigravity",
+                         adopted=False, socket_path=None, draining=False, host_pid=501):
+                self.cwd = cwd
+                self.account = account
+                self.host_pid = host_pid
+                self.pid = host_pid + 1
+                self.generation = 1
+                self.stopped = False
+                self._adopted = bool(adopted)
+                self._knows_touched = True
+                self.started = runner.now()
+                self.used = runner.now()
+                self.socket_path = socket_path or runner.acp_socket(cwd, account)
+                self.draining = bool(draining)
+                self.ready = threading.Event()
+                self.ready.set()
+                self.lock = threading.Lock()
+                self.adopted = {}
+                self.active_prompts = {}
+                self.touched_sessions = set()
+                self.stale_sessions = set()
+                self.restarts = 0
+                self.stop_calls = 0
+
+            def alive(self):
+                return not self.stopped
+
+            def _host_alive(self):
+                return not self.stopped
+
+            def start(self):
+                self.ready.set()
+
+            def restart(self):
+                self.restarts += 1
+
+            def stop(self):
+                self.stopped = True
+                self.stop_calls += 1
+
+        old_acp = FakePooledAcp(host_pid=501)
+        old_acp.stale_sessions.add(bigrepo_sid)
+        old_acp.adopted[idle_sid] = {}
+        old_acp.adopted[busy_sid] = {}
+
+        created = []
+        def make_new_acp(on_notify, on_request, cwd=None, account=None, adopted=False, socket_path=None, draining=False):
+            h = FakePooledAcp(on_notify, on_request, cwd=cwd, account=account, adopted=adopted,
+                              socket_path=socket_path, draining=draining, host_pid=601 + len(created))
+            created.append(h)
+            return h
+
+        s_bigrepo = runner.Session(bigrepo_sid, "cli")
+        s_bigrepo.cwd = cwd
+        s_busy = runner.Session(busy_sid, "cli")
+        s_busy.cwd = cwd
+        s_busy.turn = True
+        s_busy.loaded_in = k
+        s_idle = runner.Session(idle_sid, "cli")
+        s_idle.cwd = cwd
+        s_idle.loaded_in = k
+
+        orig_draining = list(runner.ACP.draining)
+        orig_pinned = dict(runner.ACP.pinned)
+        def restore_pool():
+            runner.ACP.draining[:] = orig_draining
+            runner.ACP.pinned.clear()
+            runner.ACP.pinned.update(orig_pinned)
+        self.addCleanup(restore_pool)
+        for sid in (bigrepo_sid, busy_sid, idle_sid):
+            self.addCleanup(lambda sid=sid: runner.STORE.sessions.pop(sid, None))
+
+        runner.STORE.sessions[bigrepo_sid] = s_bigrepo
+        runner.STORE.sessions[busy_sid] = s_busy
+        runner.STORE.sessions[idle_sid] = s_idle
+
+        with mock.patch.dict(runner.ACP.by_folder, {k: old_acp}, clear=False), \
+             mock.patch.object(runner, "Acp", side_effect=make_new_acp), \
+             mock.patch.object(runner.ACP, "STALE_HOST_WAIT", 0.0):
+            new_acp = runner.STORE._ensure_fresh_agy_host(s_bigrepo, old_acp)
+            self.assertEqual(len(created), 1)
+            self.assertIs(new_acp, created[0])
+            self.assertIs(runner.ACP.by_folder[k], new_acp)
+            self.assertNotEqual(new_acp.socket_path, old_acp.socket_path)
+            self.assertEqual(old_acp.restarts, 0)
+            self.assertTrue(old_acp.draining)
+            self.assertIn(old_acp, runner.ACP.draining)
+            # Busy sibling remains pinned to old_acp; idle sibling cleared to reload on new_acp.
+            self.assertIs(s_busy._host_acp(), old_acp)
+            self.assertIs(runner.ACP.for_session(busy_sid), old_acp)
+            self.assertIs(s_bigrepo._host_acp(), new_acp)
+            self.assertIsNone(s_idle.loaded_in)
+            self.assertNotIn(idle_sid, old_acp.adopted)
+            self.assertIn(busy_sid, old_acp.adopted)
+            # A second concurrent rotation attempt against old_acp reuses new_acp (no extra spawn).
+            reused = runner.ACP.rotate_busy_host(k, old_acp, {busy_sid})
+            self.assertIs(reused, new_acp)
+            self.assertEqual(len(created), 1)
+            # While sibling is still in turn, drain() keeps old_acp alive.
+            self.assertEqual(runner.ACP.drain(), 0)
+            self.assertFalse(old_acp.stopped)
+            # Exiting draining host only resets pinned sibling, never clobbering s_bigrepo on new_acp.
+            s_bigrepo.loaded_in = k
+            s_bigrepo.turn = True
+            # Once sibling finishes turn, drain() unpins and stops old_acp cleanly.
+            s_busy.turn = False
+            self.assertEqual(runner.ACP.drain(), 1)
+            self.assertTrue(old_acp.stopped)
+            self.assertNotIn(old_acp, runner.ACP.draining)
+            self.assertNotIn(busy_sid, runner.ACP.pinned)
+            self.assertIsNone(s_busy.loaded_in)
+            self.assertIs(s_busy._host_acp(), new_acp)
+            # on_acp_exit(old_acp) must not clobber s_bigrepo on new_acp.
+            runner.STORE.on_acp_exit(old_acp)
+            self.assertEqual(s_bigrepo.loaded_in, k)
+            self.assertTrue(s_bigrepo.turn)
+
+    def test_idle_reap_and_host_replacement_invalidate_loaded_state(self):
+        # Reproduces P0: _reap() / stop_if_idle() deletes ACP.by_folder[k] BEFORE calling a.stop().
+        # Previously on_acp_exit(a) saw `ACP.by_folder.get(k) is not a` (None != a) and skipped clearing
+        # s.loaded_in, leaving the session permanently stuck with `Session not found` on wake.
+        wt_dir = os.path.join(self.tmp.name, "worktrees", "liaison", "bigrepo")
+        os.makedirs(wt_dir, exist_ok=True)
+        cwd = os.path.realpath(wt_dir)
+        k = ("antigravity", cwd)
+        sid = "00aebe3f-1111-4444-8888-000000000001"
+        sid_new = "00aebe3f-2222-4444-8888-000000000002"
+
+        class DummyAcp:
+            kind = "agy"
+            account = "antigravity"
+            def __init__(self, gen=1, host_pid=901):
+                self.cwd = cwd
+                self.generation = gen
+                self.host_pid = host_pid
+                self.started = 1.0
+                self.stopped = False
+                self.draining = False
+                self.lock = threading.Lock()
+                self.adopted = {}
+            def _host_alive(self):
+                return not self.stopped
+            def alive(self):
+                return not self.stopped
+            def active_prompt_since(self, sid):
+                return None
+            def stop(self):
+                self.stopped = True
+
+        s = runner.Session(sid, "cli")
+        s.cwd = cwd
+        s2 = runner.Session(sid_new, "cli")
+        s2.cwd = cwd
+        runner.STORE.sessions[sid] = s
+        runner.STORE.sessions[sid_new] = s2
+        self.addCleanup(lambda: runner.STORE.sessions.pop(sid, None))
+        self.addCleanup(lambda: runner.STORE.sessions.pop(sid_new, None))
+
+        # 1) Removing primary host from by_folder (as _reap does) and running on_acp_exit clears loaded_in.
+        old_acp = DummyAcp(gen=1, host_pid=901)
+        with mock.patch.dict(runner.ACP.by_folder, {k: old_acp}, clear=False):
+            s.loaded = True
+            s.bind_loaded_host(old_acp)
+            self.assertTrue(s.loaded)
+            self.assertIs(s.loaded_host, old_acp)
+            del runner.ACP.by_folder[k]
+            # Even before on_acp_exit runs, bound host removal invalidates s.loaded immediately.
+            self.assertFalse(s.loaded)
+            runner.STORE.on_acp_exit(old_acp)
+            self.assertIsNone(s.loaded_in)
+            self.assertIsNone(s.loaded_host)
+
+        # 2) Same even if s.loaded_host was not bound (e.g. legacy/test state): on_acp_exit when cur is None clears loaded_in.
+        old_acp2 = DummyAcp(gen=1, host_pid=902)
+        with mock.patch.dict(runner.ACP.by_folder, {}, clear=False):
+            runner.ACP.by_folder.pop(k, None)
+            s.loaded_in = k
+            s.loaded_host = None
+            runner.STORE.on_acp_exit(old_acp2)
+            self.assertIsNone(s.loaded_in)
+            self.assertFalse(s.loaded)
+
+        # 3) Race: new_acp already took ACP.by_folder[k] before old_acp's on_acp_exit runs.
+        #    s (bound to old_acp) is invalidated, while s2 (already loaded on new_acp) is untouched.
+        old_acp3 = DummyAcp(gen=1, host_pid=903)
+        new_acp = DummyAcp(gen=1, host_pid=904)
+        with mock.patch.dict(runner.ACP.by_folder, {k: old_acp3}, clear=False):
+            s.loaded = True
+            s.bind_loaded_host(old_acp3)
+            runner.ACP.by_folder[k] = new_acp
+            self.assertFalse(s.loaded)  # immediately sees host changed
+            s2.loaded = True
+            s2.bind_loaded_host(new_acp)
+            s2.turn = True
+            self.assertTrue(s2.loaded)
+            runner.STORE.on_acp_exit(old_acp3)
+            self.assertIsNone(s.loaded_in)
+            self.assertTrue(s2.loaded)
+            self.assertEqual(s2.loaded_in, k)
+            self.assertTrue(s2.turn)
+
+        # 4) In-place restart incrementing generation immediately invalidates s.loaded.
+        gen_acp = DummyAcp(gen=1, host_pid=905)
+        with mock.patch.dict(runner.ACP.by_folder, {k: gen_acp}, clear=False):
+            s.loaded = True
+            s.bind_loaded_host(gen_acp)
+            self.assertTrue(s.loaded)
+            gen_acp.generation = 2
+            self.assertFalse(s.loaded)
+
+        # 5) stop_if_idle synchronously clears loaded_in before a.stop() finishes.
+        wt_acp = DummyAcp(gen=1, host_pid=906)
+        s2.turn = False
+        s.meta["archived"] = True
+        s2.meta["archived"] = True
+        with mock.patch.dict(runner.ACP.by_folder, {k: wt_acp}, clear=False), \
+             mock.patch.object(runner, "_is_worktree_cwd", return_value=True):
+            s.loaded = True
+            s.bind_loaded_host(wt_acp)
+            self.assertTrue(runner.ACP.stop_if_idle(k))
+            self.assertTrue(wt_acp.stopped)
+            self.assertIsNone(s.loaded_in)
+            self.assertFalse(s.loaded)
+
+    def test_stale_agy_host_rotation_respects_draining_cap(self):
+        sid = "33333333-dddd-4444-4444-444444444444"
+        cwd = os.path.realpath(self.tmp.name)
+        k = ("antigravity", cwd)
+
+        class DummyHost:
+            account = "antigravity"
+            host_pid = 701
+            generation = 1
+            stopped = False
+            draining = False
+            _adopted = False
+            started = 1.0
+            def __init__(self, pid=701):
+                self.cwd = cwd
+                self.host_pid = pid
+                self.ready = threading.Event()
+                self.ready.set()
+                self.lock = threading.Lock()
+                self.adopted = {}
+                self.active_prompts = {}
+                self.touched_sessions = set()
+                self.stale_sessions = {sid}
+            def _host_alive(self):
+                return not self.stopped
+
+        primary = DummyHost(701)
+        existing_draining = [DummyHost(710 + i) for i in range(runner.ACP.MAX_DRAINING_PER_KEY)]
+        s = runner.Session(sid, "cli")
+        s.cwd = cwd
+        orig_draining = list(runner.ACP.draining)
+        self.addCleanup(lambda: runner.ACP.draining.__setitem__(slice(None), orig_draining))
+        runner.ACP.draining[:] = existing_draining
+        with mock.patch.dict(runner.ACP.by_folder, {k: primary}, clear=False), \
+             mock.patch.object(runner.STORE, "_acp_other_in_turn", return_value=True), \
+             mock.patch.object(runner.ACP, "STALE_HOST_WAIT", 0.0):
+            with self.assertRaises(runner.Busy):
+                runner.STORE._ensure_fresh_agy_host(s, primary)
+
+    def test_adopt_primary_and_draining_rotated_sockets(self):
+        cwd = os.path.realpath(self.tmp.name)
+        sock_dir = os.path.join(self.tmp.name, "acp_socks")
+        os.makedirs(sock_dir, exist_ok=True)
+        with mock.patch.object(runner, "ACP_SOCKETS", sock_dir):
+            old_sock = runner.acp_socket(cwd, "antigravity")
+            new_sock = runner.acp_socket_fresh(cwd, "antigravity")
+            self.assertEqual(runner._match_acp_socket(old_sock, cwd), "antigravity")
+            self.assertEqual(runner._match_acp_socket(new_sock, cwd), "antigravity")
+            for p in (old_sock, new_sock):
+                with open(p, "w") as f:
+                    f.write("")
+
+            hellos = {
+                old_sock: {"agyhost": {"cwd": cwd, "started": 100.0, "sessions": {"s-busy": {}, "s-moved": {}}, "active_prompts": {"s-busy": 99.0}}},
+                new_sock: {"agyhost": {"cwd": cwd, "started": 200.0, "sessions": {"s-moved": {}}, "active_prompts": {}}},
+            }
+
+            class FakeSock:
+                def __init__(self, payload):
+                    self.payload = payload
+                def settimeout(self, _):
+                    pass
+                def makefile(self, _mode):
+                    import io
+                    return io.BytesIO((json.dumps(self.payload) + "\n").encode())
+                def close(self):
+                    pass
+
+            pool = runner.AcpPool(lambda *a: None, lambda *a: None)
+            with mock.patch.object(runner, "acp_connect", side_effect=lambda p: FakeSock(hellos[p])), \
+                 mock.patch.object(runner.Acp, "start", return_value=None):
+                pool.adopt()
+            k = ("antigravity", cwd)
+            self.assertIn(k, pool.by_folder)
+            self.assertEqual(pool.by_folder[k].socket_path, new_sock)
+            self.assertEqual(len(pool.draining), 1)
+            self.assertEqual(pool.draining[0].socket_path, old_sock)
+            self.assertTrue(pool.draining[0].draining)
+            self.assertIs(pool.pinned.get("s-busy"), pool.draining[0])
+            self.assertNotIn("s-moved", pool.pinned)
+
+    def test_restore_from_r2_skips_own_live_agy_host_and_scopes_invalidation(self):
+        import sqlite3
+        sid = "33333333-eeee-4444-4444-444444444445"
+        cwd = os.path.realpath(self.tmp.name)
+        wt_cwd = os.path.join(cwd, "other-wt")
+        os.makedirs(wt_cwd, exist_ok=True)
+        cli_root = os.path.join(self.tmp.name, "cli_root")
+        os.makedirs(os.path.join(cli_root, "conversations"), exist_ok=True)
+        db_path = os.path.join(cli_root, "conversations", sid + ".db")
+        con = sqlite3.connect(db_path)
+        con.execute("CREATE TABLE steps (id INTEGER PRIMARY KEY)")
+        con.executemany("INSERT INTO steps VALUES (?)", [(1,), (2,), (3,)])
+        con.commit()
+        con.close()
+
+        class LiveHost:
+            def __init__(self, cwd, host_pid, started):
+                self.cwd = cwd
+                self.account = "antigravity"
+                self.host_pid = host_pid
+                self.pid = host_pid + 1
+                self.started = started
+                self.stopped = False
+                self._adopted = False
+                self._knows_touched = True
+                self.ready = threading.Event()
+                self.ready.set()
+                self.lock = threading.Lock()
+                self.adopted = {}
+                self.touched_sessions = set()
+                self.stale_sessions = set()
+            def alive(self):
+                return not self.stopped
+            def _host_alive(self):
+                return not self.stopped
+
+        host_own = LiveHost(cwd, 801, 1000.5)
+        host_own.touched_sessions.add(sid)
+        host_wt = LiveHost(wt_cwd, 802, 1001.0)
+
+        s = runner.Session(sid, "cli")
+        s.cwd = cwd
+        agy_file = os.path.join(self.tmp.name, "agy_restore.json")
+        with mock.patch.dict(runner.DIRS, {"cli": cli_root}), \
+             mock.patch.object(runner, "AGY_SESSIONS", agy_file), \
+             mock.patch.object(runner.ACP, "procs", return_value=[host_own, host_wt]):
+            runner.STORE.sessions[sid] = s
+            self.addCleanup(lambda: runner.STORE.sessions.pop(sid, None))
+            self.addCleanup(lambda: runner.STORE.agy.pop(sid, None))
+            runner.STORE.record_agy_host(sid, host_own)
+            blob = runner.STORE.export_conversation(s)
+            # Case A: restore=True of own live host's snapshot skips unpack and does NOT mark host_own stale.
+            with mock.patch.object(runner.moving, "unpack_agy", wraps=runner.moving.unpack_agy) as spy_unpack:
+                runner.STORE.import_conversation(sid, blob, restore=True)
+                self.assertEqual(spy_unpack.call_count, 0)
+            self.assertFalse(runner.STORE.agy_host_is_stale(sid, host_own))
+            self.assertFalse(runner.STORE.agy_host_is_stale(sid, host_wt))
+            # Case B: restore=True from a different host (e.g. fallback container) unpacks and invalidates ONLY host_own, not host_wt.
+            foreign_blob = runner.moving.pack_agy(
+                cli_root, sid,
+                {"session_id": sid, "cwd": cwd, "account": "antigravity", "host_pid": 9999, "host_started": 2000.0, "db_steps": 4},
+            )
+            with mock.patch.object(runner.moving, "unpack_agy", wraps=runner.moving.unpack_agy) as spy_unpack:
+                runner.STORE.import_conversation(sid, foreign_blob, restore=True)
+                self.assertEqual(spy_unpack.call_count, 1)
+            self.assertTrue(runner.STORE.agy_host_is_stale(sid, host_own))
+            self.assertFalse(runner.STORE.agy_host_is_stale(sid, host_wt))
+            self.assertNotIn(host_wt.host_pid, (runner.STORE.agy.get(sid) or {}).get("stale_hosts") or ())
 
     def test_local_file_directory_chunks_and_archives(self):
         import zipfile
@@ -6172,4 +7559,949 @@ class ZombieWorkingAndErrorTest(_SwarmdHTTPTestBase):
         self.assertFalse(member["binary"])
         with self.assertRaises(ValueError):
             runner.archive_info(zpath, member="../escape.txt")
+
+    def test_activity_48h_and_perf(self):
+        now = runner.time.time()
+        # Two nearby working bursts (merged within 90s) + one older turn inside 48h + one outside 48h.
+        items = [
+            {"id": "s1", "kind": "user", "ts": now - 60 * 3600, "text": "too old"},
+            {"id": "s2", "kind": "agent", "ts": now - 60 * 3600 + 20, "text": "old reply"},
+            {"id": "s10", "kind": "user", "ts": now - 7200, "text": "inspect telemetry"},
+            {"id": "s11", "kind": "thought", "ts": now - 7195, "text": "checking fields"},
+            {"id": "s12", "kind": "tool", "ts": now - 7190, "tool": {"name": "read_file", "act": ["Reading", "Read"], "detail": "runner.py", "secs": 4.2}},
+            {"id": "s13", "kind": "agent", "ts": now - 7170, "text": "done checking"},
+            {"id": "s20", "kind": "inbox", "ts": now - 120, "sender": "lead", "channel": "agent-details", "seq": 5, "title": "ship inspector"},
+            {"id": "s21", "kind": "tool", "ts": now - 110, "tool": {"name": "edit_file", "act": ["Editing", "Edited"], "detail": "InfoView.swift", "secs": 2.5}},
+            {"id": "s22", "kind": "agent", "ts": now - 95, "text": "updated"},
+            {"id": "s30", "kind": "user", "ts": now - 50, "text": "follow up"},
+            {"id": "s31", "kind": "agent", "ts": now - 30, "text": "merged into recent block"},
+        ]
+        act = runner.activity_48h(items, now_ts=now)
+        self.assertEqual(len(act["intervals"]), 2)
+        self.assertGreater(act["workingSeconds"], 60.0)
+
+        perf = runner.perf_summary([
+            {"input": 2000, "cached": 98000, "output": 1000, "ttft": 2.0, "streaming": 10.0},
+            {"input": 4000, "cached": 96000, "output": 1500, "ttft": 4.0, "streaming": 10.0},
+        ])
+        self.assertEqual(perf["sampleCalls"], 2)
+        self.assertEqual(perf["decode"], 125)
+        self.assertEqual(perf["prefill"], 1000)
+        self.assertEqual(perf["avgInput"], 100000)
+        self.assertEqual(perf["ttftAvg"], 3.0)
+
+        s = runner.Session("ins-test-1", "cli")
+        s.db_items = items
+        fake_calls = [
+            {"stepIndices": [11], "chatModel": {"modelDisplayName": "Gemini 4 Neon", "timeToFirstToken": "2.0s", "streamingDuration": "5.0s",
+                                                "usage": {"inputTokens": "2000", "cacheReadTokens": "48000", "outputTokens": "500", "thinkingOutputTokens": "200"}}},
+            {"stepIndices": [21], "chatModel": {"modelDisplayName": "Gemini 4 Neon", "timeToFirstToken": "3.0s", "streamingDuration": "4.0s",
+                                                "usage": {"inputTokens": "3000", "cacheReadTokens": "52000", "outputTokens": "600", "thinkingOutputTokens": "100"}}},
+        ]
+        with mock.patch.object(s, "read_db", return_value=None), \
+             mock.patch.object(runner, "language_server", side_effect=[{"generatorMetadata": fake_calls}, {"steps": []}]):
+            info = runner.session_info(s)
+        self.assertIn("activity48h", info)
+        self.assertEqual(info["perf"]["sampleCalls"], 2)
+
+    def test_board_worker_account_switch_does_not_oscillate_or_restart_coordinator_host(self):
+        # Regression for @wiki-editor-fix account-switch loop: a board worker on antigravity-2
+        # under an antigravity coordinator (and vice versa) must resolve its own account rather
+        # than walking up to its coordinator, so switch_agy_account settles cleanly with zero loop.
+        coord_id = "aaaaaaaa-1111-1111-1111-111111111111"
+        worker_id = "bbbbbbbb-2222-2222-2222-222222222222"
+        native_id = "cccccccc-3333-3333-3333-333333333333"
+        accts_file = os.path.join(self.tmp.name, "agy-accounts.json")
+        with open(accts_file, "w") as f:
+            json.dump([
+                {"id": "antigravity", "name": "Agy 1"},
+                {"id": "antigravity-2", "name": "Agy 2", "home": os.path.join(self.tmp.name, "shim2")},
+            ], f)
+        cwd = os.path.realpath(self.tmp.name)
+        coord = runner.Session(coord_id, "cli")
+        coord.cwd = cwd
+        worker = runner.Session(worker_id, "cli")
+        worker.cwd = cwd
+        native = runner.Session(native_id, "cli")
+        native.cwd = cwd
+        native.meta["parent"] = coord_id
+
+        acp1 = self._CronAcp("antigravity", cwd, started=runner.now() - 600)
+        acp2 = self._CronAcp("antigravity-2", cwd, started=runner.now() - 600)
+        acp2.host_pid = 5252
+        agy_file = os.path.join(self.tmp.name, "agy.json")
+        with mock.patch.object(runner.agyaccount, "ACCOUNTS_FILE", accts_file), \
+             mock.patch.object(runner, "AGY_SESSIONS", agy_file), \
+             mock.patch.dict(runner.ACP.by_folder, {("antigravity", cwd): acp1, ("antigravity-2", cwd): acp2}, clear=False):
+            runner.STORE.sessions[coord_id] = coord
+            runner.STORE.sessions[worker_id] = worker
+            runner.STORE.sessions[native_id] = native
+            runner.STORE.board[coord_id] = "agentix-lead"
+            runner.STORE.board[worker_id] = "wiki-editor-fix"
+            self.addCleanup(lambda: [
+                runner.STORE.sessions.pop(k, None) for k in (coord_id, worker_id, native_id)
+            ])
+            self.addCleanup(lambda: [
+                runner.STORE.board.pop(k, None) for k in (coord_id, worker_id)
+            ])
+            self.addCleanup(lambda: [
+                runner.STORE.agy.pop(k, None) for k in (coord_id, worker_id, native_id)
+            ])
+
+            # Worker switches to antigravity-2 while coordinator stays on antigravity.
+            self.assertTrue(runner.STORE.switch_agy_account(worker, "antigravity-2"))
+            self.assertEqual(runner.STORE.agy_account_of(worker_id), "antigravity-2")
+            self.assertEqual(runner.STORE.agy_account_of(coord_id), "antigravity")
+            # Second call with same target is a clean no-op (no re-switch, no host restart).
+            self.assertFalse(runner.STORE.switch_agy_account(worker, "antigravity-2"))
+            self.assertEqual(acp1.restarts, 0)
+            self.assertEqual(acp2.restarts, 0)
+
+            # Reverse direction: coordinator moves to antigravity-2, worker moves back to antigravity.
+            self.assertTrue(runner.STORE.switch_agy_account(coord, "antigravity-2"))
+            self.assertEqual(runner.STORE.agy_account_of(coord_id), "antigravity-2")
+            # Legacy non-board native subagent still follows coordinator's account.
+            self.assertEqual(runner.STORE.agy_account_of(native_id), "antigravity-2")
+            # Board worker switches cleanly to default antigravity and does NOT fall back to coordinator.
+            self.assertTrue(runner.STORE.switch_agy_account(worker, "antigravity"))
+            self.assertEqual(runner.STORE.agy_account_of(worker_id), "antigravity")
+            self.assertFalse(runner.STORE.switch_agy_account(worker, "antigravity"))
+
+            # Lazy set_model on unloaded cli worker switches account without loading/spawning a host.
+            worker.loaded_in = None
+            with mock.patch.object(runner.STORE, "ensure_loaded") as mock_load:
+                runner.STORE.set_model(worker, "gemini-4-neon-low", engine="antigravity-2", lazy=True)
+            mock_load.assert_not_called()
+            self.assertEqual(runner.STORE.agy_account_of(worker_id), "antigravity-2")
+            self.assertEqual(worker.pending_model, "gemini-4-neon-low")
+
+    def test_agy_idle_auto_compact_triggers_once_silently_and_backs_off_on_loop(self):
+        sid = "dddddddd-4444-4444-4444-444444444444"
+        cwd = os.path.realpath(self.tmp.name)
+        s = runner.Session(sid, "cli")
+        s.cwd = cwd
+        s.loaded_in = ("antigravity", cwd)
+        s.user_steps = 2
+        s.planner_done = 5
+        s.steps = {
+            1: ((14, 3, 1), [{"id": "s1", "kind": "user", "text": "hello", "ts": 100}]),
+            5: ((15, 3, 1), [{"id": "s5a", "kind": "agent", "text": "reply", "ts": 105}]),
+        }
+        rpc_calls = []
+        next_db_plan = []
+
+        class FakeRpc:
+            def call(self, method, params, timeout=None):
+                rpc_calls.append((method, params))
+                return {"stopReason": "end_turn"}
+
+        def fake_load_db():
+            return next_db_plan.pop(0) if next_db_plan else None
+
+        def fake_apply_db(plan):
+            if plan:
+                s.steps.update(plan)
+                s.user_steps += sum(1 for (meta, _) in plan.values() if meta and meta[0] == 14)
+
+        runner.STORE.sessions[sid] = s
+        runner.STORE.board[sid] = "watcher"
+        self.addCleanup(lambda: runner.STORE.sessions.pop(sid, None))
+        self.addCleanup(lambda: runner.STORE.board.pop(sid, None))
+        self.addCleanup(lambda: runner.STORE.board_compact_at.pop(sid, None))
+        self.addCleanup(lambda: runner.STORE.notify_state["sessions"].pop(sid, None))
+
+        # Threshold normalization & small-window runtime cap.
+        self.assertEqual(runner._normalize_compact_at(None), 500000)
+        self.assertEqual(runner._normalize_compact_at(0), 500000)
+        self.assertEqual(runner._normalize_compact_at(150000), 350000)
+        self.assertEqual(runner._normalize_compact_at(400000), 400000)
+        self.assertEqual(runner._normalize_compact_at(950000), 800000)
+        self.assertEqual(runner._cap_compact_threshold(500000, 512000), 500000)
+        self.assertEqual(runner._cap_compact_threshold(500000, 200000), 160000)
+        self.assertEqual(runner._cap_compact_threshold(700000, 512000), 409600)
+
+        with mock.patch.object(runner, "AUTO_COMPACT_SETTLE", 0), \
+             mock.patch.object(runner, "AUTO_COMPACT_COOLDOWN", 1800.0), \
+             mock.patch.object(runner, "AUTO_COMPACT_FAIL_COOLDOWN", 3600.0), \
+             mock.patch.object(runner.STORE, "rpc", return_value=FakeRpc()), \
+             mock.patch.object(runner.STORE, "_save_board_sessions"), \
+             mock.patch.object(runner.STORE, "_save_notify_state"), \
+             mock.patch.object(s, "load_db", side_effect=fake_load_db), \
+             mock.patch.object(s, "apply_db", side_effect=fake_apply_db):
+            # 0. Unset compact_at defaults to 500k (does not trigger at 450k).
+            runner.STORE.board_compact_at.pop(sid, None)
+            self.assertEqual(runner.STORE.compact_at_of(sid), 500000)
+            with mock.patch.object(runner, "_agy_context_usage", return_value=(450000, 512000)):
+                self.assertFalse(runner.STORE._run_auto_compact(s, 500000))
+            self.assertEqual(rpc_calls, [])
+
+            # 1. Bug 1 regression: s.compacting MUST stay False while checking context usage so
+            #    concurrent board sends are not rejected with Busy, and if a turn starts mid-check
+            #    auto-compact aborts without locking or calling /compact.
+            compacting_during_usage_check = []
+            def usage_below_check(sess):
+                compacting_during_usage_check.append(sess.compacting)
+                return (300000, 512000)
+            runner.STORE.board_compact_at[sid] = 350000
+            with mock.patch.object(runner, "_agy_context_usage", side_effect=usage_below_check):
+                self.assertFalse(runner.STORE._run_auto_compact(s, 350000))
+            self.assertEqual(compacting_during_usage_check, [False])
+            self.assertFalse(s.compacting)
+            self.assertEqual(rpc_calls, [])
+
+            def usage_while_turn_starts(sess):
+                compacting_during_usage_check.append(sess.compacting)
+                sess.turn = True  # simulate board message arriving during usage RPC
+                return (420000, 512000)
+            with mock.patch.object(runner, "_agy_context_usage", side_effect=usage_while_turn_starts):
+                self.assertFalse(runner.STORE._run_auto_compact(s, 350000))
+            s.turn = False
+            self.assertEqual(compacting_during_usage_check, [False, False])
+            self.assertFalse(s.compacting)
+            self.assertEqual(rpc_calls, [])
+
+            # 2. Working session: never interrupts.
+            s.turn = True
+            with mock.patch.object(runner, "_agy_context_usage", return_value=(420000, 512000)):
+                self.assertFalse(runner.STORE._run_auto_compact(s, 350000))
+            s.turn = False
+            self.assertEqual(rpc_calls, [])
+
+            # 3. Bug 2 regression: agy /compact writes user step (14) + CHECKPOINT step (23, status 3),
+            #    while GetCascadeTrajectoryGeneratorMetadata still reports pre-compact before == after.
+            #    Runner must treat CHECKPOINT as effective (normal 1800s cooldown, NOT 3600s backoff).
+            next_db_plan.append({
+                6: ((14, 3, 2954), [{"id": "s6", "kind": "user", "text": "/compact", "ts": 110}]),
+                7: ((23, 3, 112713), []),
+            })
+            before_mono = runner.time.monotonic()
+            with mock.patch.object(runner, "_agy_context_usage", return_value=(420000, 512000)):
+                self.assertTrue(runner.STORE._run_auto_compact(s, 350000))
+            self.assertEqual(len(rpc_calls), 1)
+            self.assertEqual(rpc_calls[0][0], "session/prompt")
+            self.assertEqual(rpc_calls[0][1]["prompt"], [{"type": "text", "text": "/compact"}])
+            self.assertFalse(s.compacting)
+            cooldown_span = s._compact_cooldown_until - before_mono
+            self.assertGreaterEqual(cooldown_span, 1700.0)
+            self.assertLess(cooldown_span, 2000.0)
+            # Compact steps are silent: latest notifiable step remains step 5.
+            self.assertIn(6, s.compact_steps)
+            self.assertIn(7, s.compact_steps)
+            notifiable = runner.STORE._latest_notifiable_step(s)
+            self.assertIsNotNone(notifiable)
+            self.assertEqual(notifiable[0], 5)
+
+            # 4. Immediate re-invocation blocked by cooldown & progress guard (anti-loop).
+            with mock.patch.object(runner, "_agy_context_usage", return_value=(420000, 512000)):
+                self.assertFalse(runner.STORE._run_auto_compact(s, 350000))
+            self.assertEqual(len(rpc_calls), 1)
+
+            # 5. Even after cooldown expires, without new turn progress it does NOT re-trigger.
+            s._compact_cooldown_until = 0.0
+            with mock.patch.object(runner, "_agy_context_usage", return_value=(420000, 512000)):
+                self.assertFalse(runner.STORE._run_auto_compact(s, 350000))
+            self.assertEqual(len(rpc_calls), 1)
+
+            # 6. Small-window model (200k) caps default 500k threshold to int(200k * 0.8) = 160k,
+            #    and newly CLEARED steps (status 5) also count as effective compaction.
+            runner.STORE.board_compact_at.pop(sid, None)
+            s.user_steps += 1
+            s.planner_done = 9
+            next_db_plan.append({
+                1: ((14, 5, 1), [{"id": "s1", "kind": "user", "text": "hello", "ts": 100}]),
+                8: ((14, 3, 2954), [{"id": "s8", "kind": "user", "text": "/compact", "ts": 120}]),
+            })
+            before_mono = runner.time.monotonic()
+            with mock.patch.object(runner, "_agy_context_usage", return_value=(165000, 200000)):
+                self.assertTrue(runner.STORE._run_auto_compact(s, 500000))
+            self.assertEqual(len(rpc_calls), 2)
+            cooldown_span = s._compact_cooldown_until - before_mono
+            self.assertGreaterEqual(cooldown_span, 1700.0)
+            self.assertLess(cooldown_span, 2000.0)
+
+            # 7. When /compact writes neither CHECKPOINT nor CLEARED steps AND usage does not shrink,
+            #    extended 3600s fail cooldown applies.
+            s._compact_cooldown_until = 0.0
+            s.user_steps += 1
+            s.planner_done = 11
+            next_db_plan.append({
+                9: ((14, 3, 2954), [{"id": "s9", "kind": "user", "text": "/compact", "ts": 130}]),
+            })
+            before_mono = runner.time.monotonic()
+            with mock.patch.object(runner, "_agy_context_usage", side_effect=[(520000, 1000000), (520000, 1000000)]):
+                self.assertTrue(runner.STORE._run_auto_compact(s, 500000))
+            self.assertEqual(len(rpc_calls), 3)
+            self.assertGreaterEqual(s._compact_cooldown_until - before_mono, 3500.0)
+
+            # 8. While compacting, board_state excludes session from working and board send raises Busy.
+            s.compacting = True
+            s.turn = True
+            self.assertNotIn(sid, runner.STORE.board_state()["working"])
+            with self.assertRaises(runner.Busy):
+                runner.STORE.send(s, "board post", by="board")
+            s.compacting = False
+            s.turn = False
+
+
+class AgyOfflineModelRecoveryTest(_SwarmdHTTPTestBase):
+    def test_acp_connect_marks_started_offline_after_retries_and_clears_on_models(self):
+        sock_a, sock_b = runner.socket.socketpair()
+        self.addCleanup(sock_a.close)
+        self.addCleanup(sock_b.close)
+        sock_b.sendall(json.dumps({"agyhost": {"pid": 4242, "host": 4241}}).encode("utf-8") + b"\n")
+
+        acp = runner.Acp(lambda *_: None, lambda *_: {}, cwd=runner.HOME)
+        acp.offline_starts = runner.AGY_OFFLINE_RETRIES
+        with mock.patch.object(runner, "acp_connect", return_value=sock_a), \
+             mock.patch.object(runner, "agy_started_offline", return_value=True), \
+             mock.patch.object(runner.time, "sleep"), \
+             mock.patch.object(acp, "call", return_value={}):
+            reader = acp._connect()
+            sock_b.close()
+            reader.join(2)
+        self.assertTrue(acp.ready.is_set())
+        self.assertTrue(acp.started_offline)
+        self.assertEqual(acp.offline_starts, 0)
+
+        # Once agy delivers availableModels, started_offline clears automatically.
+        s = runner.Session("offline-clear-1", "cli")
+        s.loaded_host = acp
+        runner.STORE._models(s, {"models": {
+            "availableModels": [{"modelId": "gemini-4-neon-high", "name": "Gemini 4 Neon (High)"}],
+            "currentModelId": "gemini-4-neon-high",
+        }})
+        self.assertFalse(acp.started_offline)
+        self.assertEqual(s.model, "gemini-4-neon-high")
+
+    def test_new_session_offline_refuses_model_less_session_restarts_unshared_host_and_returns_503(self):
+        class StubAcp:
+            def __init__(self):
+                self.started_offline = True
+                self.host_pid = 9100
+                self.generation = 4
+                self.cwd = runner.HOME
+                self.account = "antigravity"
+                self.stopped = False
+                self.lock = threading.Lock()
+                self.touched_sessions = set()
+                self.stale_sessions = set()
+                self._knows_touched = True
+                self.active_prompts = {}
+                self.restarts = 0
+                self.closed = []
+
+            def restart(self):
+                self.restarts += 1
+
+            def call(self, method, params, timeout=None):
+                if method == "session/close":
+                    self.closed.append(params["sessionId"])
+                return {}
+
+        stub = StubAcp()
+        calls = []
+
+        def fake_acp_call(method, params, timeout=None, account=None):
+            calls.append((method, params))
+            if method == "session/new":
+                return {"sessionId": "offline-new-1", "models": {"availableModels": []}}
+            if method == "session/set_model":
+                raise runner.AcpError("Unknown model ID: %s" % params["modelId"])
+            return {}
+
+        runner.ACP.call = fake_acp_call
+        runner.STORE.default_model = "gemini-4-neon-high"
+        with mock.patch.object(runner.ACP, "get", return_value=stub), \
+             mock.patch.object(runner.STORE, "send") as mock_send:
+            status, _, raw = self.request("POST", "/v1/sessions", body={
+                "text": "do work",
+                "cwd": runner.HOME,
+                "model": "gemini-4-neon-high",
+                "agent": "compact-threshold-fix",
+            })
+        self.assertEqual(status, 503)
+        self.assertIn("离线", json.loads(raw)["error"])
+        mock_send.assert_not_called()
+        self.assertEqual([m for m, _ in calls], ["session/new", "session/set_model"])
+        self.assertEqual(stub.restarts, 1)
+        self.assertNotIn("offline-new-1", runner.STORE.sessions)
+        self.assertNotIn("offline-new-1", runner.STORE.board)
+        self.assertNotIn("offline-new-1", runner.STORE.agy)
+
+    def test_new_session_offline_on_shared_host_closes_session_without_restarting_host(self):
+        class StubAcp:
+            def __init__(self):
+                self.started_offline = True
+                self.host_pid = 9101
+                self.generation = 4
+                self.cwd = runner.HOME
+                self.account = "antigravity"
+                self.stopped = False
+                self.lock = threading.Lock()
+                self.touched_sessions = set()
+                self.stale_sessions = set()
+                self._knows_touched = True
+                self.active_prompts = {}
+                self.restarts = 0
+                self.closed = []
+
+            def restart(self):
+                self.restarts += 1
+
+            def call(self, method, params, timeout=None):
+                if method == "session/close":
+                    self.closed.append(params["sessionId"])
+                return {}
+
+        stub = StubAcp()
+        sibling = runner.Session("sibling-alive", "cli")
+        sibling.cwd = runner.HOME
+        sibling.loaded = True
+        sibling.loaded_host = stub
+        sibling.loaded_gen = stub.generation
+        runner.STORE.sessions["sibling-alive"] = sibling
+
+        def fake_acp_call(method, params, timeout=None, account=None):
+            if method == "session/new":
+                return {"sessionId": "offline-shared-2", "models": {"availableModels": []}}
+            if method == "session/set_model":
+                raise runner.AcpError("Unknown model ID: gemini-4-neon-high")
+            return {}
+
+        runner.ACP.call = fake_acp_call
+        with mock.patch.object(runner.ACP, "get", return_value=stub), \
+             mock.patch.object(runner.STORE, "send") as mock_send:
+            with self.assertRaises(runner.Busy):
+                runner.STORE.new_session("hi", runner.HOME, model="gemini-4-neon-high")
+        mock_send.assert_not_called()
+        self.assertEqual(stub.restarts, 0)
+        self.assertEqual(stub.closed, ["offline-shared-2"])
+        self.assertNotIn("offline-shared-2", runner.STORE.sessions)
+        self.assertIn("sibling-alive", runner.STORE.sessions)
+
+    def test_new_session_offline_without_explicit_or_default_model_still_refuses(self):
+        class StubAcp:
+            started_offline = True
+            host_pid = 9102
+            generation = 4
+            cwd = runner.HOME
+            account = "antigravity"
+            stopped = False
+            active_prompts = {}
+
+            def __init__(self):
+                self.lock = threading.Lock()
+                self.touched_sessions = set()
+                self.stale_sessions = set()
+                self._knows_touched = True
+                self.restarts = 0
+
+            def restart(self):
+                self.restarts += 1
+
+        stub = StubAcp()
+        runner.ACP.call = lambda m, p, timeout=None, account=None: (
+            {"sessionId": "offline-nomodel-3", "models": {"availableModels": []}} if m == "session/new" else {}
+        )
+        runner.STORE.default_model = None
+        with mock.patch.object(runner.ACP, "get", return_value=stub), \
+             mock.patch.object(runner.STORE, "send") as mock_send:
+            with self.assertRaises(runner.Busy):
+                runner.STORE.new_session("hi", runner.HOME, model=None)
+        mock_send.assert_not_called()
+        self.assertEqual(stub.restarts, 1)
+        self.assertNotIn("offline-nomodel-3", runner.STORE.sessions)
+
+    def test_pre_prompt_set_model_fails_fast_while_offline_and_self_heals_next_turn(self):
+        class StubAcp:
+            started_offline = True
+            host_pid = 9200
+            generation = 4
+            cwd = runner.HOME
+            account = "antigravity"
+            stopped = False
+            started = 0.0
+
+            def alive(self):
+                return True
+
+            def active_prompt_since(self, sid):
+                return None
+
+        stub = StubAcp()
+        sid = "heal-model-1"
+        s = self._create_cli_session(sid, [])
+        s.cwd = runner.HOME
+        s.loaded_in = runner.AcpPool.key(stub.cwd, stub.account)
+        s.loaded_host = stub
+        s.loaded_gen = stub.generation
+        s.model = None
+        s.pending_model = "gemini-4-neon-high"
+        runner.STORE.default_model = "gemini-4-neon-high"
+
+        calls = []
+        state = {"online": False}
+
+        def fake_acp_call(method, params, timeout=None, account=None):
+            calls.append((method, dict(params)))
+            if method == "session/set_model":
+                if not state["online"]:
+                    raise runner.AcpError("Unknown model ID: %s" % params["modelId"])
+                return {}
+            if method == "session/prompt":
+                return {"stopReason": "end_turn"}
+            return {}
+
+        class FakeRpc:
+            def call(self, method, params, timeout=None):
+                return fake_acp_call(method, params, timeout=timeout)
+
+        runner.ACP.call = fake_acp_call
+        pool_key = runner.AcpPool.key(stub.cwd, stub.account)
+        with mock.patch.dict(runner.ACP.by_folder, {pool_key: stub}), \
+             mock.patch.object(runner.STORE, "rpc", return_value=FakeRpc()):
+            # Turn 1 (still offline): set_model fails, session/prompt is NOT sent, pending_model is preserved.
+            runner.STORE.send(s, "turn one")
+            deadline = time.time() + 3
+            while s.turn and time.time() < deadline:
+                time.sleep(0.01)
+            self.assertEqual([m for m, _ in calls], ["session/set_model"])
+            self.assertIsNone(s.model)
+            self.assertEqual(s.pending_model, "gemini-4-neon-high")
+            self.assertTrue(stub.started_offline)
+
+            # Turn 2 (network recovered): pre-prompt set_model succeeds, clears pending_model & started_offline,
+            # and proceeds straight into session/prompt.
+            state["online"] = True
+            calls.clear()
+            runner.STORE.send(s, "turn two")
+            deadline = time.time() + 3
+            while s.turn and time.time() < deadline:
+                time.sleep(0.01)
+            self.assertEqual([m for m, _ in calls], ["session/set_model", "session/prompt"])
+            self.assertEqual(calls[0][1]["modelId"], "gemini-4-neon-high")
+            self.assertEqual(s.model, "gemini-4-neon-high")
+            self.assertIsNone(s.pending_model)
+            self.assertFalse(stub.started_offline)
+
+    def test_ensure_loaded_preserves_pending_model_when_set_model_fails(self):
+        class StubAcp:
+            started_offline = True
+            host_pid = 9201
+            generation = 4
+            cwd = runner.HOME
+            account = "antigravity"
+            stopped = False
+            lock = threading.Lock()
+            touched_sessions = set()
+            stale_sessions = set()
+            _knows_touched = True
+            adopted = {}
+
+            def take_adopted(self, sid):
+                return None
+
+            def call(self, method, params, timeout=None):
+                if method == "session/load":
+                    return {"models": {"availableModels": []}}
+                if method == "session/set_model":
+                    raise runner.AcpError("Unknown model ID: %s" % params["modelId"])
+                return {}
+
+        stub = StubAcp()
+        sid = "load-pending-1"
+        s = self._create_cli_session(sid, [])
+        s.cwd = runner.HOME
+        s.loaded = False
+        s.model = None
+        s.pending_model = "gemini-4-neon-high"
+
+        with mock.patch.object(runner.STORE, "acp_of", return_value=stub), \
+             mock.patch.object(runner.STORE, "rpc", return_value=stub):
+            runner.STORE.ensure_loaded(s)
+        self.assertTrue(s.loaded)
+        self.assertIsNone(s.model)
+        self.assertEqual(s.pending_model, "gemini-4-neon-high")
+
+
+class LiveTailDuplicateRegressionTest(unittest.TestCase):
+    """Regression tests for app-bugs#368: Claude Code JSONL-before-chunk duplicate live tail."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.old_claude = runner.CLAUDE_PROJECTS
+        self.old_dirs = runner.DIRS
+        runner.CLAUDE_PROJECTS = self.tmp.name
+        runner.DIRS = {"cli": self.tmp.name, "app": self.tmp.name}
+        self.cwd = os.path.realpath(self.tmp.name)
+        os.makedirs(runner.claude_project_dir(self.cwd), exist_ok=True)
+
+    def tearDown(self):
+        runner.CLAUDE_PROJECTS = self.old_claude
+        runner.DIRS = self.old_dirs
+        self.tmp.cleanup()
+
+    @staticmethod
+    def _jline(**kw):
+        return json.dumps(kw, ensure_ascii=False) + "\n"
+
+    def _append_jsonl(self, path, *lines):
+        with open(path, "a", encoding="utf-8") as f:
+            f.write("".join(lines))
+        st = os.stat(path)
+        os.utime(path, (st.st_atime, st.st_mtime + 1))
+
+    def _make_claude(self, sid):
+        path = os.path.join(runner.claude_project_dir(self.cwd), sid + ".jsonl")
+        open(path, "w", encoding="utf-8").close()
+        s = runner.ClaudeSession(sid, self.cwd)
+        return s, path
+
+    def test_claude_jsonl_before_chunk_no_duplicate_after_end_turn(self):
+        # Case A: Claude Code writes thinking + text to JSONL BEFORE agent_message_chunk arrives
+        # (chunk's wake read_db() advances planner_done to the exact step being streamed).
+        s, path = self._make_claude("claude-dup-a")
+        self._append_jsonl(
+            path,
+            self._jline(type="user", timestamp="2026-12-12T07:01:00.000Z", isSidechain=False,
+                        message={"role": "user", "content": [{"type": "text", "text": "summarize"}]}),
+        )
+        self.assertTrue(s.read_db())
+        s.turn = True
+
+        reply = "Here is the complete final answer with enough detail to mirror the real incident."
+        self._append_jsonl(
+            path,
+            self._jline(type="assistant", timestamp="2026-12-12T07:01:59.062Z", isSidechain=False,
+                        message={"role": "assistant", "content": [{"type": "thinking", "thinking": "Checking everything."}]}),
+            self._jline(type="assistant", timestamp="2026-12-12T07:01:59.162Z", isSidechain=False,
+                        message={"role": "assistant", "content": [{"type": "text", "text": reply}]}),
+        )
+        # Chunks arrive after JSONL already committed s3a.
+        s.chunk("agent", reply[:35])
+        s.chunk("agent", reply[35:])
+        # Even during the turn, committed s3a and live item must not coexist.
+        mid_agents = [it for it in s.items() if it["kind"] == "agent"]
+        self.assertEqual(len(mid_agents), 1)
+        self.assertFalse(mid_agents[0].get("live"))
+
+        # Turn ends: live tail must be cleared immediately, not linger for 8 seconds.
+        s.turn = False
+        end_items = s.items()
+        self.assertEqual([it for it in end_items if it.get("live")], [])
+        self.assertEqual([it["text"] for it in end_items if it["kind"] == "agent"], [reply])
+        self.assertEqual(s.tail, [])
+
+        # Case B: poller already ran read_db() before chunk arrived (short exact reply "好的").
+        self._append_jsonl(
+            path,
+            self._jline(type="user", timestamp="2026-12-12T07:02:00.000Z", isSidechain=False,
+                        message={"role": "user", "content": [{"type": "text", "text": "ok?"}]}),
+            self._jline(type="assistant", timestamp="2026-12-12T07:02:01.000Z", isSidechain=False,
+                        message={"role": "assistant", "content": [{"type": "text", "text": "好的"}]}),
+        )
+        self.assertTrue(s.read_db())
+        s.turn = True
+        s.tail_open = False
+        s.chunk("agent", "好的")
+        s.turn = False
+        self.assertEqual([it for it in s.items() if it.get("live")], [])
+        self.assertEqual(s.tail, [])
+
+        # Case C: chunk 1 arrives before JSONL -> JSONL commits -> items() clears tail ->
+        # trailing-half chunk 2 arrives -> must NOT resurrect an 8s ghost live item.
+        self._append_jsonl(
+            path,
+            self._jline(type="user", timestamp="2026-12-12T07:03:00.000Z", isSidechain=False,
+                        message={"role": "user", "content": [{"type": "text", "text": "next"}]}),
+        )
+        self.assertTrue(s.read_db())
+        s.turn = True
+        s.tail_open = False
+        first_half = "First part of the streamed reply, "
+        second_half = "and this is the trailing half delivered after JSONL flushed."
+        s.chunk("agent", first_half)
+        self.assertEqual(len([it for it in s.items() if it.get("live")]), 1)
+
+        self._append_jsonl(
+            path,
+            self._jline(type="assistant", timestamp="2026-12-12T07:03:01.000Z", isSidechain=False,
+                        message={"role": "assistant", "content": [{"type": "text", "text": first_half + second_half}]}),
+        )
+        self.assertTrue(s.read_db())
+        self.assertEqual([it for it in s.items() if it.get("live")], [])
+        # Trailing-half chunk arrives after tail was emptied.
+        s.chunk("agent", second_half)
+        self.assertEqual([it for it in s.items() if it.get("live")], [])
+        s.turn = False
+        self.assertEqual([it for it in s.items() if it.get("live")], [])
+        self.assertEqual(s.tail, [])
+
+    def test_antigravity_delayed_db_flush_keeps_live_during_grace_window(self):
+        # Antigravity end_turn arrives before SQLite commits the final planner step as DONE:
+        # the 8s grace window must still preserve the live item so the UI does not flash blank.
+        path = os.path.join(self.tmp.name, "conversations", "agy-grace-1.db")
+        _write_db(path, [(0, 14, 3, _make_user_step("hello"))])
+        s = runner.Session("agy-grace-1", "cli")
+        self.assertTrue(s.read_db())
+
+        s.turn = True
+        s.chunk("agent", "Final answer from agy")
+        # Step 1 is written as RUNNING (not DONE yet -> in open_planner).
+        _write_db(path, [(1, 15, 1, _make_planner_step(answer="Final answer from agy"))])
+        st = os.stat(path)
+        os.utime(path, (st.st_atime, st.st_mtime + 2))
+        self.assertTrue(s.read_db())
+        self.assertIn("s1", s.open_planner)
+
+        # end_turn fires before SQLite marks step 1 DONE.
+        s.turn = False
+        items_grace = s.items()
+        live = [it for it in items_grace if it.get("live")]
+        self.assertEqual(len(live), 1)
+        self.assertEqual(live[0]["text"], "Final answer from agy")
+
+        # Once SQLite commits step 1 as DONE, live disappears immediately and s1a takes over.
+        _write_db(path, [(1, 15, 3, _make_planner_step(answer="Final answer from agy"))])
+        st = os.stat(path)
+        os.utime(path, (st.st_atime, st.st_mtime + 4))
+        self.assertTrue(s.read_db())
+        items_done = s.items()
+        self.assertEqual([it for it in items_done if it.get("live")], [])
+        self.assertEqual([it["text"] for it in items_done if it["kind"] == "agent"], ["Final answer from agy"])
+
+    def test_multistep_turn_and_thinking_before_agent_never_drop_live_stream(self):
+        # 1) Multi-step turn: wave 1 agent -> tool -> wave 2 thinking (DONE) -> wave 2 agent streaming
+        #    (even if wave 2 text matches wave 1 text, it must NOT be hidden or dropped).
+        s, path = self._make_claude("claude-multistep-1")
+        self._append_jsonl(
+            path,
+            self._jline(type="user", timestamp="2026-12-12T07:05:00.000Z", isSidechain=False,
+                        message={"role": "user", "content": [{"type": "text", "text": "run check"}]}),
+            self._jline(type="assistant", timestamp="2026-12-12T07:05:01.000Z", isSidechain=False,
+                        message={"role": "assistant", "content": [
+                            {"type": "text", "text": "Done."},
+                            {"type": "tool_use", "id": "tu1", "name": "Bash", "input": {"command": "echo ok"}},
+                        ]}),
+            self._jline(type="user", timestamp="2026-12-12T07:05:02.000Z", isSidechain=False,
+                        message={"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tu1", "content": "ok"}]}),
+            self._jline(type="assistant", timestamp="2026-12-12T07:05:03.000Z", isSidechain=False,
+                        message={"role": "assistant", "content": [{"type": "thinking", "thinking": "Looks good."}]}),
+        )
+        self.assertTrue(s.read_db())
+        s.turn = True
+        s.tail_open = False
+        # Wave 2 agent starts streaming before its JSONL line lands; text matches wave 1 ("Done.").
+        s.chunk("agent", "Done.")
+        live = [it for it in s.items() if it.get("live")]
+        self.assertEqual([(it["kind"], it["text"]) for it in live], [("agent", "Done.")])
+
+        # Once wave 2 agent lands in JSONL, live is replaced cleanly.
+        self._append_jsonl(
+            path,
+            self._jline(type="assistant", timestamp="2026-12-12T07:05:04.000Z", isSidechain=False,
+                        message={"role": "assistant", "content": [{"type": "text", "text": "Done."}]}),
+        )
+        self.assertTrue(s.read_db())
+        s.turn = False
+        self.assertEqual([it for it in s.items() if it.get("live")], [])
+        self.assertEqual([it["text"] for it in s.items() if it["kind"] == "agent"], ["Done.", "Done."])
+
+        # 2) New turn repeating the exact previous turn's reply before new user step hits disk:
+        #    _wave_step_base from prompt start must prevent Turn 1's reply from hiding Turn 2's live stream.
+        s._wave_step_base = max(s.steps, default=-1)
+        s.turn = True
+        s.tail_open = False
+        s.chunk("agent", "Done.")
+        live_t2 = [it for it in s.items() if it.get("live")]
+        self.assertEqual([(it["kind"], it["text"]) for it in live_t2], [("agent", "Done.")])
+
+    def test_same_wave_second_block_preserves_prefix_when_diverging(self):
+        # If a wave already has a committed text block ("I checked the file.") and a second
+        # distinct text block streams token-by-token ("the" -> " file" -> " has a bug."),
+        # hiding the matching prefix during the turn must NOT erase it from self.tail.
+        s, path = self._make_claude("claude-two-blocks-1")
+        self._append_jsonl(
+            path,
+            self._jline(type="user", timestamp="2026-12-12T07:06:00.000Z", isSidechain=False,
+                        message={"role": "user", "content": [{"type": "text", "text": "check"}]}),
+            self._jline(type="assistant", timestamp="2026-12-12T07:06:01.000Z", isSidechain=False,
+                        message={"role": "assistant", "content": [{"type": "text", "text": "I checked the file."}]}),
+        )
+        self.assertTrue(s.read_db())
+        s.turn = True
+        s.tail_open = False
+        s.chunk("agent", "the")
+        # Temporarily hidden while it still looks like a substring of block 1, but kept in s.tail.
+        self.assertEqual([it for it in s.items() if it.get("live")], [])
+        s.chunk("agent", " file")
+        s.chunk("agent", " has a bug.")
+        live = [it for it in s.items() if it.get("live")]
+        self.assertEqual([it["text"] for it in live], ["the file has a bug."])
+
+    def test_claude_prompt_end_to_end_jsonl_before_notify_clears_tail(self):
+        # End-to-end Store._prompt + Store.on_notify path: JSONL flushes before ACP chunk arrives.
+        s, path = self._make_claude("claude-e2e-dup-1")
+        s.loaded = True
+        s.loaded_in = ("claude", self.cwd)
+        reply = "End-to-end Claude reply that hits JSONL slightly before ACP delivers agent_message_chunk."
+
+        store = runner.Store()
+        store.sessions[s.id] = s
+
+        class StubClaudeAcp:
+            def __init__(self):
+                self.lock = threading.Lock()
+                self.ready = threading.Event()
+                self.ready.set()
+                self.adopted = {}
+                self.host_pid = 9999
+                self.generation = 1
+                self.stopped = False
+                self.cwd = s.cwd
+                self.account = "claude"
+
+            def alive(self):
+                return True
+
+            def call(self, method, params, timeout=None):
+                if method == "session/prompt":
+                    self._append_and_stream()
+                    return {"stopReason": "end_turn"}
+                return {}
+
+            def _append_and_stream(self_inner):
+                self._append_jsonl(
+                    path,
+                    self._jline(type="user", timestamp="2026-12-12T07:07:00.000Z", isSidechain=False,
+                                message={"role": "user", "content": [{"type": "text", "text": "go"}]}),
+                    self._jline(type="assistant", timestamp="2026-12-12T07:07:01.000Z", isSidechain=False,
+                                message={"role": "assistant", "content": [{"type": "thinking", "thinking": "Plan."}]}),
+                    self._jline(type="assistant", timestamp="2026-12-12T07:07:01.100Z", isSidechain=False,
+                                message={"role": "assistant", "content": [{"type": "text", "text": reply}]}),
+                )
+                store.on_notify("session/update", {
+                    "sessionId": s.id,
+                    "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": reply}},
+                })
+
+        stub = StubClaudeAcp()
+        s.loaded_host = stub
+        s.loaded_gen = stub.generation
+        with mock.patch.object(store, "ensure_loaded", lambda sess: None), \
+             mock.patch.object(store, "acp_of", return_value=stub), \
+             mock.patch.object(store, "rpc", return_value=stub), \
+             mock.patch.object(runner, "STORE", store):
+            store.send(s, "go")
+            deadline = time.time() + 5.0
+            while (s.turn or not s.db_items) and time.time() < deadline:
+                time.sleep(0.01)
+
+        self.assertFalse(s.turn)
+        self.assertFalse(s.tail_open)
+        items = s.items()
+        self.assertEqual([it for it in items if it.get("live")], [])
+        self.assertEqual([it["text"] for it in items if it["kind"] == "agent"], [reply])
+        self.assertEqual(s.tail, [])
+
+    def test_late_tail_chunk_followed_by_tool_call_never_resurrects(self):
+        # Regression test for app-bugs#384 / #385:
+        # Subcase A: s2a commits -> late trailing chunk arrives -> s3 tool_call commits & pushes
+        # _wave_floor() past s2a -> live tail must NOT resurrect and must be purged on tool_call.
+        full_reply = "我会先按 agentix:worker 技能核对任务边界，再从指定旧版基线查清两个入口和用量数据，只做离线交互稿。"
+        tail_piece = "数据，只做离线交互稿。"
+        s, path = self._make_claude("codex-tool-dup-a")
+        store = runner.Store()
+        store.sessions[s.id] = s
+
+        self._append_jsonl(
+            path,
+            self._jline(type="user", timestamp="2026-12-12T10:38:20.000Z", isSidechain=False,
+                        message={"role": "user", "content": [{"type": "text", "text": "start"}]}),
+            self._jline(type="assistant", timestamp="2026-12-12T10:38:21.000Z", isSidechain=False,
+                        message={"role": "assistant", "content": [{"type": "text", "text": full_reply}]}),
+        )
+        self.assertTrue(s.read_db())
+        s.turn = True
+        s.tail_open = False
+        # Late trailing chunk arrives after s2a (idx=2) already committed (base=2).
+        s.chunk("agent", tail_piece)
+        self.assertEqual([it for it in s.items() if it.get("live")], [])
+
+        # Immediately followed by tool calls (s3..s4) pushing non_planner > 2 while s.turn stays True.
+        self._append_jsonl(
+            path,
+            self._jline(type="assistant", timestamp="2026-12-12T10:38:22.000Z", isSidechain=False,
+                        message={"role": "assistant", "content": [
+                            {"type": "tool_use", "id": "tu1", "name": "Bash", "input": {"command": "ls"}},
+                            {"type": "tool_use", "id": "tu2", "name": "Bash", "input": {"command": "pwd"}},
+                        ]}),
+        )
+        self.assertTrue(s.read_db())
+        # Even before ACP tool_call notification arrives, the trailing chunk must stay suppressed.
+        self.assertEqual([it for it in s.items() if it.get("live")], [])
+
+        # Once ACP tool_call closes the wave, the covered tail must be purged from s.tail.
+        with mock.patch.object(runner, "STORE", store):
+            store.on_notify("session/update", {
+                "sessionId": s.id,
+                "update": {"sessionUpdate": "tool_call", "toolCallId": "tu1", "title": "Bash"},
+            })
+        self.assertFalse(s.tail_open)
+        self.assertEqual([it for it in s.items() if it.get("live")], [])
+        self.assertEqual(s.tail, [])
+
+        # Subcase B: s2a AND s3 tool_use BOTH hit disk before the late trailing chunk arrives,
+        # followed immediately by ACP tool_call closing the wave.
+        s2, path2 = self._make_claude("codex-tool-dup-b")
+        store.sessions[s2.id] = s2
+        self._append_jsonl(
+            path2,
+            self._jline(type="user", timestamp="2026-12-12T10:39:00.000Z", isSidechain=False,
+                        message={"role": "user", "content": [{"type": "text", "text": "start"}]}),
+            self._jline(type="assistant", timestamp="2026-12-12T10:39:01.000Z", isSidechain=False,
+                        message={"role": "assistant", "content": [
+                            {"type": "text", "text": full_reply},
+                            {"type": "tool_use", "id": "tu3", "name": "Bash", "input": {"command": "ls"}},
+                        ]}),
+        )
+        self.assertTrue(s2.read_db())
+        s2.turn = True
+        s2.tail_open = False
+        s2.chunk("agent", tail_piece)
+        with mock.patch.object(runner, "STORE", store):
+            store.on_notify("session/update", {
+                "sessionId": s2.id,
+                "update": {"sessionUpdate": "tool_call", "toolCallId": "tu3", "title": "Bash"},
+            })
+        self.assertFalse(s2.tail_open)
+        self.assertEqual([it for it in s2.items() if it.get("live")], [])
+        self.assertEqual(s2.tail, [])
+
+    def test_antigravity_turn2_delayed_flush_same_reply_keeps_grace_window(self):
+        # Turn 2 repeating Turn 1's exact reply ("Hi") when Antigravity end_turn fires before
+        # SQLite commits Turn 2's planner step: Turn 1's s1a must NOT cancel the 8s grace window.
+        path = os.path.join(self.tmp.name, "conversations", "agy-grace-t2.db")
+        _write_db(path, [
+            (0, 14, 3, _make_user_step("first")),
+            (1, 15, 3, _make_planner_step(answer="Hi")),
+            (2, 14, 3, _make_user_step("second")),
+        ])
+        s = runner.Session("agy-grace-t2", "cli")
+        self.assertTrue(s.read_db())
+        s.turn = True
+        s.chunk("agent", "Hi")
+        # Turn 2 ends (both turn and tail_open drop to False) before SQLite commits step 3.
+        s.turn = False
+        s.tail_open = False
+        live = [it for it in s.items() if it.get("live")]
+        self.assertEqual([it["text"] for it in live], ["Hi"])
+
+
+
+
+
+
+
+
 

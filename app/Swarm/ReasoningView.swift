@@ -190,9 +190,6 @@ struct ReasoningView: View {
         }
     }
 
-    /// Tools whose @words are agents even when the app no longer knows them (as `AGENT_TOOLS` in app.js).
-    private static let boardTools: Set<String> = ["read_conversation", "post_message", "send_message", "swarm"]
-
     private func toolRow(_ item: Item) -> some View {
         let t = item.tool
         let running = t?.running == true && !StepText.waits(item)
@@ -204,8 +201,9 @@ struct ReasoningView: View {
                 .foregroundStyle(Color.ink2)
                 .frame(width: 20, height: 20)
                 .alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] + 5 }
-            // The agents a board tool names show as their marks and names (`AppModel.agentText`).
-            Text("\(model.agentText(line, size: 15, all: Self.boardTools.contains(t?.name ?? "")).fontWeight(.medium))\(model.agentText(detail.isEmpty ? "" : "  " + detail, size: 15, all: Self.boardTools.contains(t?.name ?? "")).foregroundColor(Color.ink2))")
+            // Known agents a tool row names show as their marks and names; unknown @words stay
+            // plain text so failed or mistyped tool calls never draw ghost chips (app-bugs#381).
+            Text("\(model.agentText(line, size: 15).fontWeight(.medium))\(model.agentText(detail.isEmpty ? "" : "  " + detail, size: 15).foregroundColor(Color.ink2))")
                 .font(.ui(size: 15))
                 .lineLimit(2)
                 .agentSpans()

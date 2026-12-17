@@ -306,13 +306,41 @@
     });
   }
 
+  let pathResizeObs = null;
+  function syncPathClip() {
+    const el = root && root.querySelector(".fv-path-text");
+    if (!el) return;
+    const inner = el.querySelector(".fv-path-inner");
+    const clipped = Boolean(inner && inner.offsetWidth > el.clientWidth + 1);
+    el.classList.toggle("clipped", clipped);
+  }
+  function watchPathStrip() {
+    if (pathResizeObs) {
+      pathResizeObs.disconnect();
+      pathResizeObs = null;
+    }
+    const el = root && root.querySelector(".fv-path-text");
+    if (!el) return;
+    syncPathClip();
+    if (typeof ResizeObserver === "function") {
+      pathResizeObs = new ResizeObserver(syncPathClip);
+      pathResizeObs.observe(el);
+    }
+  }
+
   function renderPathStrip(msg) {
     const p = shortPath(msg.path || msg.name || "");
+    const idx = p.lastIndexOf("/");
+    const dir = idx >= 0 ? p.slice(0, idx + 1) : "";
+    const name = idx >= 0 ? p.slice(idx + 1) : p;
+    const pathInner = dir
+      ? `<span class="fv-path-dir">${esc(dir)}</span><span class="fv-path-name">${esc(name)}</span>`
+      : `<span class="fv-path-name">${esc(name)}</span>`;
     const badges = [];
     if (msg.source === "r2") badges.push(`<span class="fv-tag fv-tag-accent">Offline R2</span>`);
     if (msg.archive && msg.member) badges.push(`<span class="fv-tag">Archive</span>`);
     if (msg.size > 0 && !msg.isDir) badges.push(`<span class="fv-tag">${esc(fmtBytes(msg.size))}</span>`);
-    return `<div class="fv-path-strip"><span class="fv-path-text">${esc(p)}</span><span class="fv-tags">${badges.join("")}</span></div>`;
+    return `<div class="fv-path-strip"><span class="fv-path-text" title="${esc(p)}"><span class="fv-path-inner">${pathInner}</span></span><span class="fv-tags">${badges.join("")}</span></div>`;
   }
 
   function renderChunkBanner(msg, position) {
@@ -649,6 +677,7 @@
 
     const showStrip = state.viewKind !== "directory";
     root.innerHTML = `<div class="fv-shell arrive">${renderOverlays()}${showStrip ? renderPathStrip(msg) : ""}<div class="fv-content" id="fv-content">${bodyHtml}</div></div>`;
+    if (showStrip) watchPathStrip();
 
     const contentEl = document.getElementById("fv-content");
     if (state.viewKind === "markdown" && state.mode === "preview" && contentEl) {

@@ -1,22 +1,24 @@
 """How a tool step reads in one row: an icon, a short action and the one detail that tells you
 what the step is about.
 
-    [icon] Read  app.js, lines 120–180
-    [icon] Search the web  "swift concurrency"
+    [icon] Read chat  家庭群, last 40 messages
+    [icon] Run on build-mac  xcrun altool --list-builds
 
 `row()` returns {"icon", "act": [act, act], "detail"}. `act` is a verb phrase of two or three
 words in the plain (imperative) form, the same while the step runs and once it has finished: the
-row's shimmer and time say which. The pair keeps the shape
+row's shimmer and time say which (2026-11-30: no -ing / past tense). The pair keeps the shape
 older app builds read. `detail` is
 the key argument (a file, a query, a contact, a machine, a command, a date range), possibly empty.
-Built-in tools carry a Material Symbol name; MCP tools carry "extension".
+MCP tools carry their plugin's own icon as "plugin:<plugin dir>" (the app ships those PNGs);
+built-in tools carry a Material Symbol name.
 
-Every built-in agy and Claude Code tool has an entry; an MCP tool can get one in `MCP`. Anything
-else falls back to a verb found in its name.
+Every built-in agy tool and every tool of every plugin in `plugins/*/tools-cache.json` has an
+entry (test_tools.py checks the plugins). Anything else falls back to a verb found in its name.
 
-Standard library only, Python 3.9 (macOS's system Python).
+Standard library only, Python 3.9 (the work Mac's system Python).
 """
 
+import json
 import os
 import re
 
@@ -117,29 +119,43 @@ def at(node):
     return (" on " + str(node)) if node else ""
 
 
+AGENT_ID = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9_-]*[A-Za-z0-9])?$")
+
+
 def member(name):
     name = str(name or "").strip()
-    return name if name.startswith("@") or not name else "@" + name
+    if not name:
+        return ""
+    raw = name[1:] if name.startswith("@") else name
+    return ("@" + raw) if AGENT_ID.fullmatch(raw) else name
 
 
-# ---- MCP tools --------------------------------------------------------------
+# ---- MCP tools ---------------------------------------------------------------
+# Rows for plugin tools are registered by an extension module (personal.py for the owner's plugins): `MCP` maps a tool to
+# f(args) → ((doing, done), detail); `FROM_OUTPUT` names what the arguments only number, from the result; `ARGS_FROM_OUTPUT`
+# rewrites the arguments from the result before the row is made (a WeChat id becomes the chat's name); `PLUGINS` are
+# the plugin directories whose icons the app ships. A tool in none of them falls back to `guess`.
+
+MCP = {}
+FROM_OUTPUT = {}
+ARGS_FROM_OUTPUT = {}
+PLUGINS = ()
+
 
 def _bare_id(v):
-    """A numeric or opaque id ("2802020561", "68e9…") that means nothing to a reader."""
-    t = str(v or "").strip()
-    return bool(t and (t.isdigit() or re.fullmatch(r"[0-9a-f-]{16,}", t, re.I) or re.fullmatch(r"x?[0-9a-f]{10,}", t, re.I)))
+    """Numbers and hashes (a doc id, a chat gid, an exec id) say nothing on a row."""
+    return bool(re.fullmatch(r"[0-9a-fx]{8,}|\d{6,}", str(v or "").strip()))
 
 
-# Optional overrides: tool -> f(args) -> ((doing, done), detail).
-MCP = {
-    # Agentix (the board's own plugin; its board tools are built-in rows)
-    "plan": lambda a: (A("update", "plan"), q(a.get("goal"), 60) or count(a.get("tasks"), "task")),
-    "whoami": lambda a: (A("check", "identity"), ""),
-}
+def plugin_of(server):
+    """ServerName "acme-search_search" → "search" (the plugin directory); "" when not ours."""
+    srv = str(server or "")
+    key = srv.rsplit("_", 1)[-1].lower()  # Claude Code's "plugin_acme-search_search" too
+    return key if key in PLUGINS else ""
 
 
 def guess(tool, server=""):
-    """A tool not in any table: the verb in its name first ("notes_find_items" → "Find items")."""
+    """A tool not in any table: the verb in its name first ("things_find_tasks" → "Found tasks")."""
     words = [w for w in str(tool).lower().split("_") if w]
     prefix = str(server or "").lower().split("_")[-1].split("-")[-1]
     if len(words) > 1 and words[0] in (prefix, "mcp"):
@@ -165,21 +181,76 @@ def _first_scalar(a):
     return ""
 
 
+def _agentix_progress_title(a):
+    if a.get("title"):
+        return a["title"]
+    groups = a.get("groups")
+    if isinstance(groups, list):
+        for g in groups:
+            if isinstance(g, dict) and g.get("title"):
+                return g["title"]
+    return ""
+
+
+# Agentix MCP tool formatting (scoped to the `agentix` server so generic names never collide).
+_AGENTIX_MCP = {
+    "post": lambda a: (
+        A("post", "to #" + s(a.get("channel"), 24)) if a.get("channel") else A("post", "to board"),
+        q(a.get("title"), 50),
+    ),
+    "read": lambda a: (A("read", "board"), s(a.get("channel"), 30)),
+    "progress": lambda a: (A("set", "progress"), q(_agentix_progress_title(a), 50)),
+    "progress_step": lambda a: (
+        A("update", "progress"),
+        J(s(a.get("step"), 24), s(a.get("status"), 16)),
+    ),
+    "spawn": lambda a: (
+        A("spawn", "agent"),
+        J(s(a.get("name") or a.get("id"), 24), q(a.get("brief_title") or a.get("title"), 40)),
+    ),
+    "agents": lambda a: (A("list", "agents"), s(a.get("channel"), 24)),
+    "subscribe": lambda a: (
+        A("subscribe", "to #" + s(a.get("channel"), 24)) if a.get("channel") else A("subscribe"),
+        "",
+    ),
+    "update": lambda a: (A("update", "agent"), s(a.get("agent"), 24)),
+    "settings": lambda a: (A("check", "settings"), s(a.get("key"), 30)),
+    "configs": lambda a: (A("check", "configs"), s(a.get("name"), 24)),
+    "read_conversation": lambda a: (A("read", "conversation"), s(a.get("agent"), 24)),
+}
+
+
 def mcp_row(server, tool, args, out=""):
     a = args if isinstance(args, dict) else {}
-    tool = re.sub(r"^agentix_[0-9a-f]{6,}_", "", str(tool))  # agy names the agentix plugin per session
-    icon = "extension"
+    tool = str(tool)
+    srv = str(server or "").lower()
+    if srv == "agentix" or srv.endswith(("_agentix", "-agentix")):
+        fa = _AGENTIX_MCP.get(tool)
+        if fa:
+            try:
+                act, detail = fa(a)
+                return "extension", act, detail
+            except Exception:
+                pass
+    plugin = plugin_of(server)
+    icon = ("plugin:" + plugin) if plugin else "extension"
+    rewrite = ARGS_FROM_OUTPUT.get(tool)
+    if rewrite and out:
+        a = rewrite(a, str(out)) or a
     f = MCP.get(tool)
     if f:
         try:
             act, detail = f(a)
+            more = FROM_OUTPUT.get(tool)
+            if more and not detail and out:
+                detail = more(str(out))
             return icon, act, detail
         except Exception:
             pass
     detail = _first_scalar(a)
     if _bare_id(detail):
         detail = ""
-    if server:
+    if not plugin and server:
         detail = J(detail, "on " + str(server).split("_")[-1])
     return icon, guess(tool, server), detail
 
@@ -410,6 +481,414 @@ def claude_row(tool, a):
     return None
 
 
+_JS_IDENT_RE = re.compile(r"[A-Za-z_$][A-Za-z0-9_$]*")
+_JS_NUM_RE = re.compile(r"-?\d+(?:\.\d+)?")
+_JS_ALL_TOOLS_QUERY_RE = re.compile(
+    r"""ALL_TOOLS\b[^\n;]{0,160}?(?:includes|startsWith|===|==)\s*\(?\s*["'`]([^"'`]{1,48})["'`]|ALL_TOOLS\b[^\n;]{0,160}?/([^/\n]{1,48})/[a-z]*\.test""",
+    re.S,
+)
+_JS_STR_VALUE_CAP = 512
+
+
+def _unquote_js_lit(lit):
+    if not lit or len(lit) < 2:
+        return ""
+    if lit[0] == '"':
+        try:
+            return str(json.loads(lit))
+        except ValueError:
+            return lit[1:-1]
+    return lit[1:-1]
+
+
+def _js_skip_ws_and_comments(raw, i):
+    n = len(raw)
+    while i < n:
+        ch = raw[i]
+        if ch in " \t\r\n":
+            i += 1
+        elif ch == "/" and i + 1 < n and raw[i + 1] == "/":
+            nl = raw.find("\n", i + 2)
+            i = n if nl < 0 else nl + 1
+        elif ch == "/" and i + 1 < n and raw[i + 1] == "*":
+            end = raw.find("*/", i + 2)
+            i = n if end < 0 else end + 2
+        else:
+            break
+    return i
+
+
+def _js_read_string(raw, i, max_chars=_JS_STR_VALUE_CAP):
+    """Consume a JS string literal starting at `raw[i]` (`"`, `'`, or `` ` ``) of arbitrary length,
+    returning `(unquoted_value_capped, next_index)`. Never truncates the scan before the closing quote."""
+    quote = raw[i]
+    n = len(raw)
+    j = i + 1
+    esc = False
+    while j < n:
+        ch = raw[j]
+        if esc:
+            esc = False
+        elif ch == "\\":
+            esc = True
+        elif ch == quote:
+            lit = raw[i : j + 1]
+            if len(lit) > max_chars + 2:
+                # Decode prefix safely for double-quoted JSON escapes if needed, else slice raw interior.
+                body = lit[1 : max_chars + 1]
+                if quote == '"':
+                    body = body.replace('\\"', '"').replace("\\n", "\n").replace("\\t", "\t").replace("\\\\", "\\")
+                return body, j + 1
+            return _unquote_js_lit(lit), j + 1
+        j += 1
+    return raw[i + 1 : min(n, i + 1 + max_chars)], n
+
+
+def _js_skip_balanced(raw, i, open_ch, close_ch):
+    """Skip a balanced `{...}` or `[...]` expression starting at `raw[i]`, respecting strings and comments."""
+    n = len(raw)
+    depth = 0
+    while i < n:
+        i = _js_skip_ws_and_comments(raw, i)
+        if i >= n:
+            return n
+        ch = raw[i]
+        if ch in ('"', "'", "`"):
+            _, i = _js_read_string(raw, i, max_chars=0)
+        elif ch == open_ch:
+            depth += 1
+            i += 1
+        elif ch == close_ch:
+            depth -= 1
+            i += 1
+            if depth <= 0:
+                return i
+        else:
+            i += 1
+    return n
+
+
+def _parse_js_object_top(raw, start_pos):
+    """Parse top-level scalar fields (plus `groups[0].title` for Agentix progress) from a JS object literal
+    starting after `(` without failing on long string values (>4KB) or regex bleeding into string contents."""
+    n = len(raw)
+    i = _js_skip_ws_and_comments(raw, start_pos)
+    if i >= n or raw[i] != "{":
+        return {}
+    i += 1
+    parsed = {}
+    while i < n:
+        i = _js_skip_ws_and_comments(raw, i)
+        if i >= n or raw[i] == "}":
+            break
+        if raw[i] == ",":
+            i += 1
+            continue
+        if raw[i] in ('"', "'", "`"):
+            key, i = _js_read_string(raw, i, max_chars=128)
+        else:
+            km = _JS_IDENT_RE.match(raw, i)
+            if not km:
+                i += 1
+                continue
+            key, i = km.group(0), km.end()
+        i = _js_skip_ws_and_comments(raw, i)
+        if i >= n or raw[i] != ":":
+            # Shorthand property or unexpected token: advance to next comma or closing brace.
+            while i < n and raw[i] not in (",", "}"):
+                if raw[i] in ('"', "'", "`"):
+                    _, i = _js_read_string(raw, i, max_chars=0)
+                else:
+                    i += 1
+            continue
+        i = _js_skip_ws_and_comments(raw, i + 1)
+        if i >= n:
+            break
+        ch = raw[i]
+        if ch in ('"', "'", "`"):
+            val, i = _js_read_string(raw, i)
+            if key not in parsed:
+                parsed[key] = val
+        elif ch == "{":
+            end_i = _js_skip_balanced(raw, i, "{", "}")
+            i = end_i
+        elif ch == "[":
+            end_i = _js_skip_balanced(raw, i, "[", "]")
+            if key == "groups" and key not in parsed:
+                inner_i = _js_skip_ws_and_comments(raw, i + 1)
+                if inner_i < end_i and raw[inner_i] == "{":
+                    first_obj = _parse_js_object_top(raw, inner_i)
+                    if first_obj.get("title"):
+                        parsed["groups"] = [{"title": first_obj["title"]}]
+            i = end_i
+        else:
+            vm = _JS_IDENT_RE.match(raw, i)
+            nm = _JS_NUM_RE.match(raw, i) if not vm else None
+            if vm:
+                tok = vm.group(0)
+                if tok in ("true", "false") and key not in parsed:
+                    parsed[key] = tok == "true"
+                i = vm.end()
+            elif nm:
+                tok = nm.group(0)
+                if key not in parsed:
+                    try:
+                        parsed[key] = int(tok) if "." not in tok else float(tok)
+                    except ValueError:
+                        pass
+                i = nm.end()
+            # Consume any remainder of a compound expression up to the top-level comma or `}`.
+            while i < n:
+                i = _js_skip_ws_and_comments(raw, i)
+                if i >= n or raw[i] in (",", "}"):
+                    break
+                c2 = raw[i]
+                if c2 in ('"', "'", "`"):
+                    _, i = _js_read_string(raw, i, max_chars=0)
+                elif c2 == "{":
+                    i = _js_skip_balanced(raw, i, "{", "}")
+                elif c2 == "[":
+                    i = _js_skip_balanced(raw, i, "[", "]")
+                elif c2 == "(":
+                    i = _js_skip_balanced(raw, i, "(", ")")
+                else:
+                    i += 1
+    return parsed
+
+
+def _scan_codex_exec_js(raw):
+    """Lexically scan a Codex JS-mode `exec` script outside strings and comments, returning
+    `(tool_calls, has_all_tools)` where `tool_calls` is a list of `(tool_name, open_paren_end)`."""
+    n = len(raw)
+    i = 0
+    calls = []
+    has_all_tools = False
+    while i < n:
+        ch = raw[i]
+        if ch in ('"', "'", "`"):
+            _, i = _js_read_string(raw, i, max_chars=0)
+            continue
+        if ch == "/" and i + 1 < n and raw[i + 1] == "/":
+            nl = raw.find("\n", i + 2)
+            i = n if nl < 0 else nl + 1
+            continue
+        if ch == "/" and i + 1 < n and raw[i + 1] == "*":
+            end = raw.find("*/", i + 2)
+            i = n if end < 0 else end + 2
+            continue
+        if ch.isalpha() or ch in ("_", "$"):
+            m = _JS_IDENT_RE.match(raw, i)
+            if not m:
+                i += 1
+                continue
+            ident = m.group(0)
+            i = m.end()
+            if ident == "ALL_TOOLS":
+                has_all_tools = True
+                continue
+            if ident == "tools":
+                j = _js_skip_ws_and_comments(raw, i)
+                if j < n and raw[j] == ".":
+                    j = _js_skip_ws_and_comments(raw, j + 1)
+                    tm = _JS_IDENT_RE.match(raw, j)
+                    if tm:
+                        tname = tm.group(0)
+                        k = _js_skip_ws_and_comments(raw, tm.end())
+                        if k < n and raw[k] == "(":
+                            calls.append((tname, k + 1))
+                            i = k + 1
+                            continue
+            continue
+        i += 1
+    return calls, has_all_tools
+
+
+def _extract_codex_exec_mcp(raw):
+    """Find real (non-string, non-comment) `tools.mcp__<server>__<tool>(...)` calls in a Codex JS-mode `exec` snippet."""
+    tool_calls, _ = _scan_codex_exec_js(raw)
+    out = []
+    for tname, arg_pos in tool_calls:
+        if tname.startswith("mcp__") and tname.count("__") >= 2:
+            _, server, tool_name = tname.split("__", 2)
+            out.append((server, tool_name, _parse_js_object_top(raw, arg_pos)))
+    return out
+
+
+def _js_literal(raw, i):
+    """The JS object or array literal at `raw[i]` as a Python value (unquoted keys, any quotes, trailing
+    commas), or None when it holds anything else (a variable, a call, a template with `${}`)."""
+    n = len(raw)
+    out = []
+    depth = 0
+    while i < n:
+        i = _js_skip_ws_and_comments(raw, i)
+        if i >= n:
+            return None
+        ch = raw[i]
+        if ch in "{[":
+            depth += 1
+            out.append(ch)
+            i += 1
+        elif ch in "}]":
+            if out and out[-1] == ",":
+                out.pop()
+            depth -= 1
+            out.append(ch)
+            i += 1
+            if depth == 0:
+                break
+        elif ch in ",:":
+            out.append(ch)
+            i += 1
+        elif ch in "\"'`":
+            if ch == "`" and "${" in raw[i:raw.find("`", i + 1)]:
+                return None
+            s, i = _js_read_string(raw, i, max_chars=1 << 20)
+            out.append(json.dumps(s, ensure_ascii=False))
+        else:
+            m = _JS_IDENT_RE.match(raw, i) or re.compile(r"-?\d+(?:\.\d+)?").match(raw, i)
+            if not m or depth == 0:
+                return None
+            tok, i = m.group(0), m.end()
+            if _js_skip_ws_and_comments(raw, i) < n and raw[_js_skip_ws_and_comments(raw, i)] == ":":
+                out.append(json.dumps(tok))
+            elif tok in ("true", "false", "null") or tok[0] in "-0123456789":
+                out.append(tok)
+            else:
+                return None
+    try:
+        return json.loads("".join(out))
+    except ValueError:
+        return None
+
+
+def extract_codex_plan(a):
+    """The arguments of the last `tools.update_plan({...})` in a Codex JS-mode `exec` snippet, or None."""
+    raw = str(a.get("input") or a.get("code") or a.get("script") or "")
+    if "update_plan" not in raw:
+        return None
+    found = None
+    for tname, arg_pos in _scan_codex_exec_js(raw)[0]:
+        if tname == "update_plan":
+            obj = _js_literal(raw, _js_skip_ws_and_comments(raw, arg_pos))
+            if isinstance(obj, dict) and isinstance(obj.get("plan"), list):
+                found = obj
+    return found
+
+
+def extract_codex_exec(a):
+    """Extract the inner shell command from Codex GPT-6 JS-mode `exec` tool input, or fall back to
+    `cmd`/`command` JSON keys or the first meaningful JS line."""
+    c = a.get("cmd") or a.get("command")
+    if isinstance(c, list):
+        c = " ".join(str(x) for x in c)
+    if isinstance(c, str) and c.strip():
+        return c.strip(), "exec"
+    raw = str(a.get("input") or a.get("code") or a.get("script") or "").strip()
+    if not raw:
+        return "", "exec"
+    tool_calls, has_all_tools = _scan_codex_exec_js(raw)
+    for tname, arg_pos in tool_calls:
+        if tname == "exec_command":
+            obj = _parse_js_object_top(raw, arg_pos)
+            cmd_val = obj.get("cmd") or obj.get("command")
+            if isinstance(cmd_val, str) and cmd_val.strip():
+                return cmd_val.strip(), "exec"
+    for tname, arg_pos in tool_calls:
+        if tname == "apply_patch":
+            files = re.findall(r"\*\*\* (?:Update|Add|Delete) File: ([^\n\\\"'`]+)", raw[arg_pos:])
+            return ", ".join(fname(p.strip()) for p in files[:3]), "patch"
+    for tname, _ in tool_calls:
+        if tname == "write_stdin":
+            return "", "stdin"
+    mcp_calls = []
+    for tname, arg_pos in tool_calls:
+        if tname.startswith("mcp__") and tname.count("__") >= 2:
+            _, srv, mtool = tname.split("__", 2)
+            mcp_calls.append((srv, mtool))
+    if mcp_calls:
+        return "%s.%s" % mcp_calls[0], "mcp"
+    if has_all_tools:
+        qm = _JS_ALL_TOOLS_QUERY_RE.search(raw)
+        kw = (qm.group(1) or qm.group(2) or "").strip() if qm else ""
+        return kw, "tool_search"
+    first = next((ln.strip() for ln in raw.splitlines() if ln.strip() and not ln.strip().startswith("//")), raw)
+    return first, "exec"
+
+
+def codex_row(tool, a, out=""):
+    """(icon, act, detail) for Codex CLI built-in tools; None when `tool` is not one."""
+    base = tool.split(".", 1)[1] if tool.startswith(("collaboration.", "clock.")) else tool
+    if base in ("exec", "exec_command", "shell_command", "shell", "container_exec"):
+        extracted, kind = extract_codex_exec(a)
+        if kind == "patch":
+            return "edit", A("edit"), extracted
+        if kind == "stdin":
+            return "terminal", A("send", "input"), ""
+        if kind == "mcp":
+            raw = str(a.get("input") or a.get("code") or a.get("script") or "")
+            calls = _extract_codex_exec_mcp(raw)
+            if calls:
+                # Prefer a non-progress business call when an exec script batches multiple MCP calls.
+                chosen = next((c for c in calls if c[1] not in ("progress_step", "progress")), calls[0])
+                icon, act, detail = mcp_row(chosen[0], chosen[1], chosen[2], out)
+                if len(calls) > 1:
+                    suffix = "+%d" % (len(calls) - 1)
+                    detail = J(detail, suffix)
+                return icon, act, detail
+        if kind == "tool_search":
+            return "extension", A("search", "tools"), q(extracted) if extracted else ""
+        return "terminal", A("run", "a command"), cmd(extracted)
+    if base in ("write_stdin", "wait"):
+        chars = a.get("chars")
+        if base == "wait":
+            return "hourglass_empty", A("wait", "for command"), q(a.get("session_id") or a.get("id") or "")
+        return ("terminal", A("send", "input"), q(chars, 40)) if chars else ("terminal", A("check", "command output"), "")
+    if base == "sleep":
+        secs = a.get("seconds") or a.get("duration") or a.get("ms")
+        return "timer", A("wait"), ("%ss" % secs) if secs else ""
+    if base == "apply_patch":
+        patch = str(a.get("patch") or a.get("input") or "")
+        files = re.findall(r"^\*\*\* (?:Update|Add|Delete) File: (.+)$", patch, re.M)
+        detail = ", ".join(fname(p.strip()) for p in files[:3])
+        return "edit", A("edit"), detail
+    if base == "update_plan":
+        steps = [x for x in (a.get("plan") or []) if isinstance(x, dict)] if isinstance(a.get("plan"), list) else []
+        done = sum(1 for x in steps if x.get("status") == "completed")
+        now_ = next((str(x.get("step") or "") for x in steps if x.get("status") == "in_progress"), "")
+        detail = J("%d of %d done" % (done, len(steps)) if steps else "", q(now_, 60) if now_ else "")
+        return "checklist", A("update", "steps"), detail
+    if base in ("request_user_input", "request_user_input_async"):
+        qs = a.get("questions") if isinstance(a.get("questions"), list) else []
+        first = qs[0].get("question") if qs and isinstance(qs[0], dict) else a.get("question")
+        return "help", A("ask"), q(first, 60)
+    if base == "send_message_to_user_async":
+        return "chat_bubble", A("update", "status"), q(a.get("message"), 80)
+    if base in ("web_search", "web_search_call"):
+        return "travel_explore", A("search", "the web"), q(a.get("query") or a.get("q"))
+    if base == "view_image":
+        return "image", A("view", "an image"), fname(a.get("path"))
+    if base in ("spawn_agent", "spawnAgent", "agent"):
+        task = str(a.get("task_name") or "").strip().rsplit("/", 1)[-1]
+        msg = str(a.get("message") or a.get("prompt") or "").strip()
+        if msg.startswith("gAAAAA"):
+            msg = ""
+        label = task or a.get("role") or a.get("description") or msg
+        return "robot_2", A("run", "subagent"), q(label)
+    if base in ("wait_agent", "list_agents"):
+        return "robot_2", A("check", "subagents") if base == "list_agents" else A("wait", "for subagent"), ""
+    if base in ("close_agent", "interrupt_agent"):
+        return "robot_2", A("stop", "subagent"), ""
+    if base in ("send_input", "send_message", "followup_task"):
+        msg = str(a.get("message") or a.get("prompt") or "").strip()
+        if msg.startswith("gAAAAA"):
+            msg = str(a.get("task_name") or a.get("target") or "").strip().rsplit("/", 1)[-1]
+        return "send", A("message", "subagent"), q(msg, 60)
+    if base in ("tool_search", "search_tool_bm25"):
+        return "extension", A("search", "tools"), q(a.get("query"))
+    return None
+
+
 # ---- entry point ------------------------------------------------------------
 
 def board_detail(posts):
@@ -420,13 +899,14 @@ def board_detail(posts):
     p = posts[-1]
     more = " and %d more" % (len(posts) - 1) if len(posts) > 1 else ""
     line = " ".join(str(p.get("title") or p.get("text") or "").split())
-    return clip("@%s%s: %s" % (str(p.get("agent") or "").lstrip("@"), more, line), DETAIL_MAX)
+    who = member(p.get("agent"))
+    return clip("%s%s: %s" % (who, more, line), DETAIL_MAX)
 
 
 def row(name, verb="", summary="", args=None, post="", out=""):
     a = args if isinstance(args, dict) else {}
     tool = str(name or "").split("/")[-1]
-    got = None if tool == "call_mcp_tool" else (builtin_row(tool, verb, summary, a, post, out) or claude_row(tool, a))
+    got = None if tool == "call_mcp_tool" else (builtin_row(tool, verb, summary, a, post, out) or claude_row(tool, a) or codex_row(tool, a, out))
     if tool == "call_mcp_tool":
         icon, act, detail = mcp_row(a.get("ServerName"), str(a.get("ToolName") or summary or "tool"), a.get("Arguments"), out)
         if act[0] == "Call tool":
@@ -451,6 +931,6 @@ def row(name, verb="", summary="", args=None, post="", out=""):
 
 
 def sentence(r, running=False):
-    """The row as one line ("Read app.js, lines 120–180"), for older app builds."""
+    """The row as one line ("Read chat 家庭群, last 40 messages"), for older app builds."""
     act = r["act"][0]
     return (act + " " + r["detail"]).strip() if r["detail"] else act

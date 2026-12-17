@@ -14,12 +14,11 @@ struct AgentSpan: View {
     var size: CGFloat = 14
     var height: CGFloat = 30
     var state: AgentState? = nil
-    var spinner = false
 
     var body: some View {
         let mark = (height * 0.68).rounded()
         HStack(spacing: (height * 0.2).rounded()) {
-            AgentIcon(look: look, size: mark, state: state, spinner: spinner)
+            AgentIcon(look: look, size: mark, state: state)
             Text(name)
                 .font(.ui(size: size, weight: .medium))
                 .foregroundStyle(Color.primary)

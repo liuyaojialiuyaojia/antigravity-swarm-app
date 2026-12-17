@@ -6,6 +6,7 @@ Antigravity keeps a conversation in ~/.gemini/antigravity-cli: conversations/<id
 annotations/<id>.pbtxt.
 """
 
+import datetime
 import io
 import json
 import os
@@ -149,3 +150,81 @@ def unpack_agy(blob, root, sid):
                 os.remove(stale)
         os.replace(db + ".moving", db)
     return meta
+
+
+def pack_codex(rollout_bytes, meta, rollout_rel=None):
+    """Archive one Codex conversation rollout JSONL + meta.json for R2 state persistence."""
+    out = io.BytesIO()
+    with tarfile.open(fileobj=out, mode="w:gz", compresslevel=6) as tar:
+        full_meta = dict(meta, engine="codex")
+        if rollout_rel:
+            full_meta["rollout_rel"] = rollout_rel
+        _add_bytes(tar, "meta.json", json.dumps(full_meta, ensure_ascii=False).encode())
+        _add_bytes(tar, "rollout.jsonl", rollout_bytes)
+    return out.getvalue()
+
+
+_CODEX_CANONICAL_REL_RE = re.compile(
+    r"^\d{4}/\d{2}/\d{2}/rollout-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-.+\.jsonl$"
+)
+
+
+def _canonical_codex_rollout_rel(sid, raw_bytes, meta, rel_hint=None):
+    """Ensure unpacked Codex rollouts always use Codex's canonical `YYYY/MM/DD/rollout-YYYY-MM-DDTHH-MM-SS-<sid>.jsonl`
+    layout. Empirically verified on Codex 0.177.3 + codex-acp 2.14.0: with a canonical path, `session/resume` natively
+    discovers the rollout and backfills `state_5.sqlite` (even on an empty DB or changed cwd), whereas a flat
+    `rollout-<sid>.jsonl` path is rejected with `does not have a canonical rollout filename`."""
+    if rel_hint:
+        norm = os.path.normpath(str(rel_hint).lstrip("/")).replace("\\", "/")
+        if norm.endswith(".zst"):
+            norm = norm[:-4]
+        if not norm.startswith("..") and not os.path.isabs(norm) and _CODEX_CANONICAL_REL_RE.match(norm):
+            return norm
+    dt = None
+    # Try line-0 session_meta timestamp from the rollout JSONL first.
+    if raw_bytes:
+        try:
+            first_line = raw_bytes.split(b"\n", 1)[0]
+            obj = json.loads(first_line)
+            ts = obj.get("timestamp") or (obj.get("payload") or {}).get("timestamp")
+            if isinstance(ts, str) and ts:
+                dt = datetime.datetime.fromisoformat(ts.replace("Z", "+00:00"))
+        except Exception:
+            dt = None
+    if dt is None and meta and meta.get("created"):
+        try:
+            dt = datetime.datetime.fromtimestamp(float(meta["created"]), tz=datetime.timezone.utc)
+        except Exception:
+            dt = None
+    if dt is None:
+        dt = datetime.datetime.now(datetime.timezone.utc)
+    dt = dt.astimezone(datetime.timezone.utc)
+    return "%04d/%02d/%02d/rollout-%04d-%02d-%02dT%02d-%02d-%02d-%s.jsonl" % (
+        dt.year, dt.month, dt.day,
+        dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second,
+        sid,
+    )
+
+
+def unpack_codex(blob, sessions_root, sid, new_cwd):
+    """Unpack a Codex conversation archive into `sessions_root` (rewriting `cwd` via `recwd`).
+    Always writes to a canonical dated rollout filename so Codex natively resumes and backfills
+    `state_5.sqlite` on demand. Returns (meta, written_rollout_path)."""
+    with tarfile.open(fileobj=io.BytesIO(blob), mode="r:gz") as tar:
+        members = {m.name: m for m in tar.getmembers() if m.isfile()}
+        if "meta.json" not in members or "rollout.jsonl" not in members:
+            raise ValueError("not a Codex conversation archive")
+        meta = json.loads(tar.extractfile(members["meta.json"]).read())
+        if meta.get("session_id") != sid:
+            raise ValueError("the archive is conversation %s, not %s" % (meta.get("session_id"), sid))
+        old = meta.get("cwd")
+        raw_orig = tar.extractfile(members["rollout.jsonl"]).read()
+        rel_norm = _canonical_codex_rollout_rel(sid, raw_orig, meta, rel_hint=meta.get("rollout_rel"))
+        target = os.path.join(sessions_root, rel_norm)
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        raw = recwd(raw_orig, old, new_cwd)
+        tmp = target + ".moving"
+        with open(tmp, "wb") as f:
+            f.write(raw)
+        os.replace(tmp, target)
+    return meta, target

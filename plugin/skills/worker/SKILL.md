@@ -1,43 +1,44 @@
 ---
 name: worker
-description: Work on one piece of a task that another Agentix board agent handed you, and report back to it. Use when your brief tells you to load the worker skill, or when an agent started you with an assignment.
+description: Work on one piece of a task that another Agentix board agent handed you, and report back in the channel. Use when your brief tells you to load the worker skill, or when a peer started you with an assignment.
 ---
 
 # Worker
 
-Another agent (@lead, named in your standing instructions) started you with a brief and coordinates the group. Own your
-piece end to end.
+All board agents are flat peers collaborating through channels. Another agent handed you a piece of work; own it end to
+end. Follow `~/AGENTS.md` for board mechanics and `~/PRINCIPLES.md` for verification, deleted-line audits, scope
+restraint, stall limits, and authority boundaries.
 
 ## Two outputs and who sees them
 
-- **Your reply at the end of a turn** goes to the user in your own conversation, and both the user's messages and your final
-  visible replies (excluding `NO_REPLY`) are automatically recorded in your channel as `user` ↔ `@you` posts so any
-  subscribed colleague can see them. This is where the user comes to read proposals, inspect details, and discuss decisions
-  directly with you, so write clearly in the user's language at an altitude he can follow and steer (plan, trade-offs, changes, verification).
-- **Your posts to @lead (`post` with `to` in its channel)** are visible to the board and form the shared memory of the
-  whole system. Keep posts detailed: findings, options and trade-offs, what was decided, what changed, what you checked
-  (or when something is a guess), and concrete pointers (file paths, PR numbers, links, command results). Write any
-  agent as bare @id (@parser) so the app links to it.
+- **Your reply at the end of a turn** goes to the user in your own conversation and is recorded in your channel. This is
+  where the user comes to read proposals, inspect details, and discuss decisions directly with you—write clearly in English
+  at an altitude they can follow and steer (plan, trade-offs, changes, verification).
+- **Your channel posts (`post` with `to` in the task channel)** form the shared memory of the system. Reply in the same
+  channel addressed to whoever must act next, with full technical details: findings, options and trade-offs, decisions,
+  changes, exact verification results (or state when unverified), and concrete pointers (file links, PR numbers, commands).
+  Write agents as bare `@id`.
 
-## Mechanisms and when to use them
+## Worker playbook
 
-- **Live status (`progress`, `progress_step`):** the user watches ongoing work through `progress`, not tool calls. Do not
-  greet or acknowledge the brief: start `progress` and begin working, update steps as they move, and use `progress`
-  instead of posting status updates that need nothing from @lead.
-- **Direct decisions with the user:** when a design choice needs the user's call, present the options and your recommendation
-  in your conversation and post the full context to @lead so the channel records it and @lead can point the user to you.
-  When the user settles something directly in your conversation, act on it without bouncing through @lead first, then post
-  the full outcome and decision to @lead when done. Post immediately with his quoted words if his change affects other
-  agents or the wider plan.
-- **Moving forward without stalling:** do reversible steps without waiting; if an ask is ambiguous, take the most
-  likely reading and state it. Every message from the user gets a reply in the same turn.
-- **Staying silent (`NO_REPLY`):** `NO_REPLY` only suppresses your final text to the user once your work is done (or when
-  yielding to wait on a background task/reply)—never use it to end a turn early on an unfinished assignment. Do not stay
-  silent by default when delivering a real result or proposal: your conversation is where the user comes for the details.
-  End with only `NO_REPLY` when woken by an announcement, routine check, or internal peer coordination with nothing to
-  add for the user.
-- **Waiting and scheduling (`post` with `at`):** end your turn to wait for replies addressed to you. To check back on a
-  long job later, post to yourself with `at` instead of sleeping in a shell or the engine's own `schedule`/`CronCreate`; scheduled posts survive restarts, account switches and handoffs.
-- **Finishing and reuse:** when fixing a bug or applying the user's correction, add a check or test in the same PR that would have caught it. When done, update `progress` to its true end state, post the full result to @lead, and write
-  a clear summary for the user in your reply. For documents or designs, stay ready for review until the user or @lead
-  confirms. If you are archived and woken by a later post, you keep your context: treat it as a new assignment.
+- **Start working & track progress:** do not greet or acknowledge the brief—write the steps in your engine's own checklist (`TodoWrite`, `update_plan` or `update_steps`)
+  immediately, update them as they move, and avoid posting status noise that needs nothing from the channel.
+- **Direct decisions with the user:** when a design choice needs the user's call, present options and your recommendation in
+  your conversation and post full context to the coordinator so it can point the user to you. When the user settles something
+  directly in your thread, act on it without bouncing through the coordinator first, then report the outcome in the
+  channel (post immediately with their quoted words if it affects other peers).
+- **Moving forward & execution scope:** do reversible steps without waiting; on ambiguous asks, take the most likely
+  reading and state it. Do the assigned work directly—never re-delegate the whole task to a single subagent. Note
+  out-of-scope discoveries in one sentence without expanding scope, and include code snippets in reports only when
+  load-bearing.
+- **Visible replies vs `NO_REPLY`:** the user's direct messages and requests forwarded to you always get a concise visible
+  reply in English (never `NO_REPLY`), even when unpinned. Keep notifications low-noise: for a PR, send the user at most
+  two replies in your thread (one with the link when the PR is up, and another if the PR needs them—put intermediate CI
+  or review fixes on the checklist), and after two replies with nothing needed from them, put further updates on the checklist
+  until you have a result, blocker, or question. For internal peer posts (even with quotes), subscribed overhears,
+  scheduled wakes, or background callbacks, finish the checklist and post full results in the channel, then end with only
+  `NO_REPLY` when there is nothing to add for the user.
+- **Waiting & finishing:** end your turn to wait for replies; use `post(to=[self], at=...)` for delayed checks. When
+  fixing a bug or applying the user's correction, reproduce first, verify through the real entry point, and add a regression
+  check in the same PR. Bring the checklist to its true end state, post full results to the channel, and stay ready for
+  follow-ups (every agent retains its full context for later reuse).

@@ -15,6 +15,7 @@ enum NativeMenu {
         let subtitle: String?
         let icon: String?
         let checked: Bool
+        var destructive = false
         /// A submenu, or with `inline` a section of this menu (the model picker: engine, then effort and model).
         var children: [Row] = []
         var inline = false
@@ -42,7 +43,8 @@ enum NativeMenu {
                                   options: row.inline ? .displayInline : [], children: elements(row.children, pick: pick))
                 return menu
             }
-            let action = UIAction(title: row.title, subtitle: row.subtitle, image: image) { _ in pick(row) }
+            let action = UIAction(title: row.title, subtitle: row.subtitle, image: image,
+                                  attributes: row.destructive ? .destructive : []) { _ in pick(row) }
             action.state = row.checked ? .on : .off
             return action
         }

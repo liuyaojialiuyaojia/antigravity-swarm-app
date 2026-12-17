@@ -75,6 +75,19 @@ struct WaitSpinner: View {
 }
 
 extension View {
+    /// Overlay rather than hide the WKWebViews: both must keep painting frames.
+    func splitCover(_ pending: String?) -> some View {
+        overlay {
+            if let pending {
+                Color.paper.ignoresSafeArea()
+                    .overlay { WaitSpinner() }
+                    .id(pending)
+                    .transition(.asymmetric(insertion: .identity, removal: .opacity))
+            }
+        }
+    }
+
+
     /// Fades the old content of this area out when `key` changes, over whatever the area shows
     /// next. For areas whose content SwiftUI swaps in one frame: the main column between a chat and
     /// a page, the pane between its pages.

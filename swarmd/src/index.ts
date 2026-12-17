@@ -1,17 +1,20 @@
 // swarmd, the cloud side of Agentix: every request goes to the one Hub object. Runners and the app carry a key, and so does the agentix plugin's MCP address.
 
 import { feedResponse } from "./feed";
+import { setPersonFrom } from "./text";
 import { fsPage } from "./fspage";
 import { state } from "./state";
 
 export { Hub } from "./hub";
 
-// APP_KEY authenticates the Agentix app (/api, /v1, /__fs).
-// PLUGIN_KEY is the path secret in the agentix MCP plugin's URL (/mcp/<PLUGIN_KEY>).
-interface Env { HUB: DurableObjectNamespace; STATE?: R2Bucket; RUNNER_KEY: string; HUB_KEY: string; APP_KEY: string; PLUGIN_KEY: string }
+// APP_KEY is the token the app holds for /api/* and /v1/*.
+// PLUGIN_KEY is the secret path token in the agentix plugin's MCP address (/mcp/<PLUGIN_KEY>).
+interface Env { HUB: DurableObjectNamespace; STATE: R2Bucket; RUNNER_KEY: string; HUB_KEY: string; APP_KEY: string; PLUGIN_KEY: string; PERSON?: string }
+// The Hub also reads APNS: the push key as JSON {key_id, team_id, key} (src/push.ts).
 
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
+    setPersonFrom(env.PERSON);  // the Worker's own notices (src/feed.ts) speak the person's language too
     const url = new URL(request.url);
     const path = url.pathname;
     const hub = env.HUB.get(env.HUB.idFromName("hub"), { locationHint: "apac" });
@@ -30,7 +33,7 @@ export default {
     if (keys === undefined) return new Response("agentix\n", { status: path === "/" ? 200 : 404 });
     const bearer = request.headers.get("Authorization")?.replace(/^Bearer /, "");
     if (!(bearer && keys.includes(bearer))) return new Response("unauthorized\n", { status: 401 });
-    // Runners' conversations and artifacts kept in R2 (src/state.ts).
+    // Runners' conversations and worktrees kept in R2 (src/state.ts).
     if (path.startsWith("/state/")) return state(request, env, path);
     // The app's stream of changes is held here, not in the Hub, which would stay awake for as long as it is open.
     if (request.method === "GET" && path === "/v1/events") {

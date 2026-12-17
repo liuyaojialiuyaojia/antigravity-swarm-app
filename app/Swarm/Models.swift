@@ -1,61 +1,52 @@
 import Foundation
 
-/// One conversation as the runner lists it.
-/// A worker pinned under its coordinator in the chat list; the name shows before the swarm loads.
-struct PinnedWorker: Codable, Hashable, Sendable {
-    var id: String
-    var name: String
-    /// Its own unread state: set when it rests after a board post or a reply (no push, no badge).
-    var unreadAt: Double? = nil
-    var readAt: Double? = nil
-    /// It asked a question that waits on you.
-    var asking: Bool? = nil
-}
-
+/// One conversation as swarmd / the runner lists it.
 struct SessionSummary: Codable, Identifiable, Hashable, Sendable {
     var id: String
     var title: String
-    var cwd: String?
-    var role: String
-    var source: String?
-    var swarm: String?
+    var cwd: String? = nil
+    var source: String? = nil
     var working: Bool
-    /// What the avatar shows: speaking, working, watching, parked or idle (`Session.pose` in the runner).
+    /// What the avatar shows: speaking, working or idle (`Session.pose` in the runner).
     var pose: String? = nil
     var waitingOnYou: Bool
-    var pinned: Bool?
-    /// When it was pinned: pinned chats keep this order, new messages never move them (0 for old pins).
-    var pinnedAt: Double? = nil
-    var section: String?
+    /// Flat pin state: `"none"`, `"toplevel"`, or `"<host_agent_name>"` (1-level nesting max).
+    var pin: String? = nil
+    /// Manual sibling order within the pin level (`pin_order ASC, name ASC`).
+    var pinOrder: Double? = nil
+    /// Server-synced fold state (meaningful only when `pin == "toplevel"`).
+    var pinFolded: Bool? = nil
+    /// Whether this agent holds active channel subscriptions.
+    var hasSubs: Bool? = nil
+    /// Earliest upcoming scheduled wake-up (unix seconds), if any.
+    var nextWake: Double? = nil
     var updated: Double
     var sortAt: Double? = nil
     var unreadAt: Double? = nil
     var readAt: Double? = nil
     var preview: String
-    var model: String?
-    var members: Int?
-    /// Subagents it started that are at work now. A chat leading no board has `members` 0, so this is
-    /// what tells the app to load its overview, where they show (2026-12-01).
+    var model: String? = nil
+    /// Subagents it started that are at work now.
     var subagents: Int? = nil
     /// The bloub mark picked by hand (shape, face, color); nil means the app picks (`Looks`).
-    var shape: String?
-    var face: String?
-    var color: String?
-    /// Workers pinned under this coordinator in the chat list, in pin order (the runner keeps them, so
-    /// every device shows the same).
-    var pinnedWorkers: [PinnedWorker]? = nil
-    /// Its workers waiting on a question, pinned or not, on every machine (`asking_workers`; swarmd adds
-    /// those on other machines). Nil from a runner that does not send it. Read through `AskingWorkers`.
-    var askingWorkers: [PinnedWorker]? = nil
-
-    /// Started inside another agent's tool call (agy's invoke_subagent): opened read-only, never pinned.
+    var shape: String? = nil
+    var face: String? = nil
+    var color: String? = nil
+    /// Started inside another agent's tool call (agy's invoke_subagent / Claude Agent): read-only, never pinned.
     var subagent: Bool? = nil
 
-    var isWorker: Bool { role == "worker" }
     var isSubagent: Bool { subagent == true }
-    var isPinned: Bool { pinned ?? false }
+    var pinValue: String { pin.flatMap { $0.isEmpty ? nil : $0 } ?? "none" }
+    var isPinned: Bool { pinValue != "none" }
+    var isPinnedTopLevel: Bool { pinValue == "toplevel" }
+    /// Host agent board name when pinned under a top-level host, nil otherwise.
+    var pinHostName: String? {
+        let p = pinValue
+        return (p == "none" || p == "toplevel") ? nil : p
+    }
+    var isFolded: Bool { pinFolded == true }
 
-    /// Stable sidebar sort/display timestamp; `updated` before the runner has one.
+    /// Stable sort/display timestamp; `updated` before the runner has one.
     var effectiveSortAt: Double {
         if let sortAt, sortAt > 0 { return sortAt }
         return updated
@@ -67,6 +58,14 @@ struct SessionSummary: Codable, Identifiable, Hashable, Sendable {
         guard let cwd, !cwd.isEmpty else { return nil }
         return (cwd as NSString).lastPathComponent
     }
+}
+
+/// One full-text message match returned by `GET /v1/search`.
+struct SearchHit: Codable, Identifiable, Hashable, Sendable {
+    var id: String
+    var title: String
+    var snippet: String
+    var ts: Double
 }
 
 struct ToolArtifact: Codable, Hashable, Sendable {
@@ -142,6 +141,8 @@ struct Item: Codable, Identifiable, Hashable, Sendable {
     var ts: Double?
     var live: Bool?
     var queued: Bool?
+    /// Codex task boundary on a user or inbox item. False for steers and additional posts.
+    var turnStart: Bool?
     var sender: String?
     /// On an inbox item: a subagent's report back to this agent (drawn as its hollow clone).
     var subagent: Bool?
@@ -152,8 +153,12 @@ struct Item: Codable, Identifiable, Hashable, Sendable {
     /// What started a turn that the user did not: on an inbox item "wake" (a post the agent wrote for later to itself);
     /// on a "wake" item "timer" or "task" (its own schedule fired, a background job of its own reported).
     var source: String?
-    /// On an inbox item: the brief a new agent was started with, shown as the bubble its conversation starts with.
+    /// On an inbox item: legacy first-turn brief flag (historical transcripts).
     var brief: Bool?
+    /// On an inbox item: the user's quoted words forwarded by another agent; renders as a user bubble.
+    var cite: String?
+    /// Optional source post reference (e.g. `agentix-lead#678`) when `cite` expanded a recorded post.
+    var citeRef: String?
     var attachments: [String]?
     var media: [MediaItem]?
     var tool: ToolInfo?
@@ -165,8 +170,25 @@ struct Item: Codable, Identifiable, Hashable, Sendable {
     /// agy made the model call.
     var pendingSecs: Double?
     var prepSecs: Double?
+    /// On your message the runner holds for a running turn: agy takes it only at its next step (behind),
+    /// Claude Code or Codex took it in but read it after the model call in flight (held). The page shows
+    /// it waiting behind that step, not as stuck (app-bugs#198, app-bugs#495).
+    var behind: Bool?
+    var held: Bool?
 
     var body: String { text ?? "" }
+
+    /// What the send card reads off your message (trackSend in app.js). A field the runner dropped is
+    /// left out, so the page sees it cleared.
+    var sendPhaseFields: [String: Any] {
+        var out: [String: Any] = [:]
+        if let v = ttft { out["ttft"] = v }
+        if let v = pendingSecs { out["pendingSecs"] = v }
+        if let v = prepSecs { out["prepSecs"] = v }
+        if behind == true { out["behind"] = true }
+        if held == true { out["held"] = true }
+        return out
+    }
     var isStep: Bool { kind == "tool" || kind == "thought" }
 }
 
@@ -199,123 +221,57 @@ struct ModelInfo: Codable, Identifiable, Hashable, Sendable {
     var label: String { name ?? prettyModel(id) }
 }
 
-struct PostControl: Codable, Hashable, Sendable {
-    var op: String?
-    var channel: String?
-    var topic: String?
-    var members: [String]?
-}
-
-struct Post: Codable, Identifiable, Hashable, Sendable {
-    var seq: Int
-    var agent: String
-    /// One line on what the post is, from the board's `post` (older posts and Antigravity's have none).
-    var title: String?
-    var text: String
-    var time: String?
-    var kind: String?
-    var channel: String?
-    var control: PostControl?
-
-    var id: Int { seq }}
-
-struct Member: Codable, Identifiable, Hashable, Sendable {
+/// An agent that interacted with a conversation (or a built-in running subagent),
+/// returned by `GET /v1/sessions/<id>/peers`.
+struct PeerAgent: Codable, Identifiable, Hashable, Sendable {
     var name: String
-    /// "worker" (a board member) or "subagent" (started inside its parent's tool call, listed only while
-    /// that call runs).
-    var kind: String? = nil
-    /// A subagent's parent: "coordinator" or a worker's name.
+    var displayName: String? = nil
+    var briefTitle: String? = nil
+    var session: String? = nil
+    var state: String
+    var pose: String? = nil
+    var shape: String? = nil
+    var face: String? = nil
+    var color: String? = nil
+    var lastTs: Double? = nil
+    var spawnedBy: String? = nil
+    var lastWork: Double? = nil
+    var direct: Bool? = nil
+    var subagent: Bool? = nil
+    /// For a built-in subagent: its parent conversation id, step count, start time, and current activity.
     var parent: String? = nil
     var parentConversation: String? = nil
-    /// A subagent's step count and when its call started.
     var steps: Int? = nil
     var since: Double? = nil
-    var role: String?
-    var conversation: String?
-    var state: String
-    /// What the avatar shows while it is live: speaking, working, watching, parked or idle.
-    var pose: String?
-    /// A name he gave it in the app; `name` stays the swarm's own id, which the board and agents use.
-    var title: String?
-    /// The name the board gave it, when it differs from the id.
-    var displayName: String?
-    /// One line on what it is doing, from the board (spawn's or update's `brief_title`).
-    var briefTitle: String?
-    var model: String?
-    var lastPost: Post?
-    var activity: String?
-    var updated: Double?
-    /// The bloub mark picked by hand (shape, face, color); nil means the app picks (`Looks`).
-    var shape: String?
-    var face: String?
-    var color: String?
+    var activity: String? = nil
 
-    var id: String { conversation ?? name }
-    var isSubagent: Bool { kind == "subagent" }
-    /// What the app shows for this member.
-    /// What the app calls this member everywhere (the user: never its id when anything better exists):
-    /// his rename, then the board's name, then its one-line brief title for agents spawned without a
-    /// name, and only then the id. Every native view and page shows this, through `label` here, the
-    /// serialized `label` on pages, and `AppModel.agentLabel` for an id alone.
-    var label: String { [title, displayName, brief].compactMap { $0 }.first { !$0.isEmpty } ?? name }
+    var id: String { session ?? name }
+    var isSubagent: Bool { subagent == true }
+    /// What the app calls this agent everywhere (never its raw id when a display name or brief exists).
+    var label: String { [displayName, brief].compactMap { $0 }.first { !$0.isEmpty } ?? name }
     var brief: String? { briefTitle.flatMap { $0.isEmpty ? nil : $0 } }
     /// The line under the name: the brief title, unless it already is the name.
     var subtitle: String? { brief == label ? nil : brief }
+    /// Activity timestamp for ordering and relative-time display.
+    var effectiveTs: Double {
+        if let lastTs, lastTs > 0 { return lastTs }
+        return since ?? 0
+    }
 }
 
 /// What an agent reports of its own work with the board's `progress` tool: groups of steps.
+/// A conversation's progress: its engine's latest checklist (agy's update_steps, Claude Code's TodoWrite,
+/// Codex's update_plan), read by the runner from the transcript.
 struct WorkProgress: Codable, Hashable, Sendable {
-    struct Count: Codable, Hashable, Sendable {
-        var current: Double
-        var total: Double
-        var unit: String?
-    }
-
     struct Step: Codable, Identifiable, Hashable, Sendable {
         var id: String
         var title: String
+        /// "pending", "working", "completed" or "cancelled".
         var status: String
-        var indent: Int?
-        var involved: [String]?
-        var count: Count?
-        var progress: Double?
-        /// Unix seconds.
-        var eta: Double?
-        var path: String?
-        var updated: Double?
-
-        var isActive: Bool { status == "working" || status == "pending" }
-        /// 0...1 from the count or the plain progress; nil when the step has neither.
-        var fraction: Double? {
-            if let count, count.total > 0 { return min(1, max(0, count.current / count.total)) }
-            return progress.map { min(1, max(0, $0)) }
-        }
-        var indicatorText: String? {
-            if let count {
-                let n: (Double) -> String = { $0 == $0.rounded() ? String(Int($0)) : String($0) }
-                return ["\(n(count.current))/\(n(count.total))", count.unit ?? ""].filter { !$0.isEmpty }.joined(separator: " ")
-            }
-            if let progress { return "\(Int((min(1, max(0, progress)) * 100).rounded()))%" }
-            return nil
-        }
-        var etaText: String? {
-            guard isActive, let eta, eta > 0 else { return nil }
-            let date = Date(timeIntervalSince1970: eta)
-            let f = DateFormatter()
-            f.dateFormat = Calendar.current.isDateInToday(date) ? "HH:mm" : "M/d HH:mm"
-            return f.string(from: date)
-        }
     }
 
     struct Group: Codable, Hashable, Sendable {
-        var title: String?
         var steps: [Step]
-
-        /// Done and total of the top-level steps that were not cancelled.
-        var tally: (done: Int, total: Int) {
-            let top = steps.filter { ($0.indent ?? 0) == 0 && $0.status != "cancelled" }
-            return (top.filter { $0.status == "completed" }.count, top.count)
-        }
     }
 
     var updated: Double?
@@ -323,20 +279,13 @@ struct WorkProgress: Codable, Hashable, Sendable {
 
     var isEmpty: Bool { groups.allSatisfy { $0.steps.isEmpty } }
 
-    /// Non-empty groups in display order.
-    var nonEmptyGroups: [Group] { groups.filter { !$0.steps.isEmpty } }
-
-    /// The Overview hides the group's title and done/total row when there is only one non-empty group
-    /// (the user, 2026-12-07, app-bugs#248).
-    var showsGroupHeaders: Bool { nonEmptyGroups.count > 1 }
-
     /// The same shape as JSON values, for the web transcript.
     var json: Any {
         (try? JSONSerialization.jsonObject(with: JSONEncoder().encode(self))) ?? NSNull()
     }
 }
 
-/// Incremental Chinese live summaries beside the working avatar (runner/live_summary.py).
+/// Notices beside the working avatar that the engine itself reported (Codex's retry backoff; runner `Store.notices`).
 struct LiveSummary: Codable, Hashable, Sendable {
     struct Entry: Codable, Hashable, Sendable {
         var seq: Int
@@ -350,46 +299,6 @@ struct LiveSummary: Codable, Hashable, Sendable {
     var json: Any {
         (try? JSONSerialization.jsonObject(with: JSONEncoder().encode(self))) ?? NSNull()
     }
-}
-
-struct SwarmChannel: Codable, Identifiable, Hashable, Sendable {
-    var name: String
-    var topic: String?
-    var archived: Bool?
-    var createdBy: String?
-
-    var id: String { name }
-}
-
-struct SwarmFrame: Codable, Identifiable, Hashable, Sendable {
-    var id: String
-    var seq: Int?
-    var agent: String?
-    var caption: String?
-    var time: String?
-    var url: String
-    var thumbUrl: String?
-}
-
-struct SwarmAttention: Codable, Identifiable, Hashable, Sendable {
-    var id: String
-    var kind: String
-    var severity: String?
-    var title: String
-    var detail: String?
-    var agent: String?
-    var seq: Int?
-}
-
-struct SwarmDetail: Codable, Identifiable, Hashable, Sendable {
-    var id: String
-    var title: String?
-    var members: [Member]
-    var board: [Post]
-    var progress: WorkProgress? = nil
-    var channels: [SwarmChannel]? = nil
-    var frames: [SwarmFrame]? = nil
-    var attention: [SwarmAttention]? = nil
 }
 
 struct ArtifactSummary: Codable, Identifiable, Hashable, Sendable {
@@ -406,16 +315,20 @@ struct ArtifactSummary: Codable, Identifiable, Hashable, Sendable {
     var approved: Bool?
     var approvedAt: Double?
     var url: String?
+    /// Absolute filesystem path for non-`~/artifacts/` workspace/repo outputs (opens in `FileViewer`).
+    var path: String? = nil
+    /// Machine holding `path`, if known.
+    var machine: String? = nil
 
     private enum CodingKeys: String, CodingKey {
         case id, name, relPath, kind, summary, updatedAt, mtime, size
-        case userFacing, requestFeedback, approved, approvedAt, url
+        case userFacing, requestFeedback, approved, approvedAt, url, path, machine
     }
 
     init(id: String, name: String, relPath: String, kind: String, summary: String? = nil,
          updatedAt: String? = nil, mtime: Double? = nil, size: Int? = nil,
          userFacing: Bool? = nil, requestFeedback: Bool? = nil, approved: Bool? = nil,
-         approvedAt: Double? = nil, url: String? = nil) {
+         approvedAt: Double? = nil, url: String? = nil, path: String? = nil, machine: String? = nil) {
         self.id = id
         self.name = name
         self.relPath = relPath
@@ -429,12 +342,17 @@ struct ArtifactSummary: Codable, Identifiable, Hashable, Sendable {
         self.approved = approved
         self.approvedAt = approvedAt
         self.url = url
+        self.path = path
+        self.machine = machine
     }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        path = try c.decodeIfPresent(String.self, forKey: .path)
+        machine = try c.decodeIfPresent(String.self, forKey: .machine)
         relPath = try c.decodeIfPresent(String.self, forKey: .relPath)
             ?? (try c.decodeIfPresent(String.self, forKey: .id))
+            ?? path
             ?? (try c.decode(String.self, forKey: .name))
         id = try c.decodeIfPresent(String.self, forKey: .id) ?? relPath
         name = try c.decodeIfPresent(String.self, forKey: .name) ?? (relPath as NSString).lastPathComponent
@@ -458,6 +376,14 @@ struct ArtifactSummary: Codable, Identifiable, Hashable, Sendable {
             approvedAt = nil
         }
         url = try c.decodeIfPresent(String.self, forKey: .url)
+    }
+
+    /// True when this output points to a local workspace/repo file outside `~/artifacts/` and should
+    /// open directly in `FileViewer` rather than `ArtifactPaneView`.
+    var opensAsFile: Bool {
+        guard let path, !path.isEmpty else { return false }
+        if let url, url.contains("/artifacts/") { return false }
+        return true
     }
 
     var needsReview: Bool { (requestFeedback ?? false) && !(approved ?? false) }
@@ -516,34 +442,34 @@ struct BackgroundTask: Codable, Identifiable, Hashable, Sendable {
 struct SessionState: Codable, Hashable, Sendable {
     var id: String
     var title: String
-    var cwd: String?
-    var role: String
-    var source: String?
-    var swarm: String?
+    var cwd: String? = nil
+    var source: String? = nil
+    /// For a built-in subagent, the parent conversation id.
+    var swarm: String? = nil
     var working: Bool
     var pose: String? = nil
     var waitingOnYou: Bool
-    var pinned: Bool?
-    var pinnedAt: Double? = nil
-    var pinnedWorkers: [PinnedWorker]? = nil
-    var askingWorkers: [PinnedWorker]? = nil
-    var section: String?
+    var pin: String? = nil
+    var pinOrder: Double? = nil
+    var pinFolded: Bool? = nil
+    var hasSubs: Bool? = nil
     var updated: Double
     var sortAt: Double? = nil
     var unreadAt: Double? = nil
     var readAt: Double? = nil
     var preview: String
-    var model: String?
-    var members: Int?
+    var model: String? = nil
     var subagents: Int? = nil
-    var shape: String?
-    var face: String?
-    var color: String?
-    var models: [ModelInfo]?
-    var question: Question?
-    var canSend: Bool?
+    var shape: String? = nil
+    var face: String? = nil
+    var color: String? = nil
+    var models: [ModelInfo]? = nil
+    /// The engine slot (account) the conversation runs on: `claude-code-2`, `antigravity`, `codex`.
+    var account: String? = nil
+    var question: Question? = nil
+    var canSend: Bool? = nil
     /// Set by the hub when it answers from its own copy because the conversation's machine is off.
-    var offline: Bool?
+    var offline: Bool? = nil
     var subagent: Bool? = nil
     /// Earliest upcoming scheduled wake-up (unix seconds), from board post(at) or agy schedule.
     var nextWake: Double? = nil
@@ -552,15 +478,15 @@ struct SessionState: Codable, Hashable, Sendable {
     /// Background subagents, commands, or workflows this conversation is waiting on.
     var backgroundTasks: [BackgroundTask]? = nil
 
-    var isWorker: Bool { role == "worker" }
     var isSubagent: Bool { subagent == true }
 
     var summary: SessionSummary {
-        SessionSummary(id: id, title: title, cwd: cwd, role: role, source: source, swarm: swarm, working: working,
-                       pose: pose, waitingOnYou: waitingOnYou, pinned: pinned, pinnedAt: pinnedAt, section: section, updated: updated,
+        SessionSummary(id: id, title: title, cwd: cwd, source: source, working: working,
+                       pose: pose, waitingOnYou: waitingOnYou, pin: pin, pinOrder: pinOrder, pinFolded: pinFolded,
+                       hasSubs: hasSubs, nextWake: nextWake, updated: updated,
                        sortAt: sortAt, unreadAt: unreadAt, readAt: readAt,
-                       preview: preview, model: model, members: members, subagents: subagents, shape: shape, face: face, color: color,
-                       pinnedWorkers: pinnedWorkers, askingWorkers: askingWorkers, subagent: subagent)
+                       preview: preview, model: model, subagents: subagents, shape: shape, face: face, color: color,
+                       subagent: subagent)
     }
 }
 
@@ -574,6 +500,35 @@ struct SessionDetail: Sendable, Equatable {
     /// Server-side pagination state (false when talking to an older runner that returns all items).
     var hasOlder: Bool = false
     var oldestId: String?
+
+    /// State can survive a gap in the item stream. Check the actual reply, since an
+    /// unrelated tool delta cannot account for a new preview, and unread can lag idle.
+    func missingUpdate(_ next: SessionState, receivedItems: Bool, progress: WorkProgress?) -> Bool {
+        let ended = state.working && !next.working
+        let unread = (next.unreadAt ?? 0) > (state.unreadAt ?? 0)
+        let changed = next.preview != state.preview
+        if receivedItems || ended || unread || changed {
+            if let checklist = items.last(where: {
+                $0.kind == "tool" && $0.live != true &&
+                    ($0.tool?.name == "update_steps" || $0.tool?.name == "TodoWrite" || $0.tool?.name == "update_plan")
+            }), let ts = checklist.ts, ts > (progress?.updated ?? 0) { return true }
+        }
+        guard changed || ((ended || unread) && !receivedItems) else { return false }
+        guard let last = items.last(where: {
+            $0.local == nil && ($0.kind == "user" || $0.kind == "agent" ||
+                ($0.kind == "inbox" && $0.cite?.isEmpty == false))
+        }) else { return true }
+        if !changed && last.kind != "agent" { return true }
+        let text = (last.kind == "inbox" ? last.cite : last.text) ?? ""
+        if text.isEmpty && (last.media?.isEmpty == false || last.attachments?.isEmpty == false) {
+            return !receivedItems
+        }
+        // Match the runner's whitespace folding and 140-code-point short preview.
+        let flat = text.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+        let scalars = flat.unicodeScalars
+        let preview = scalars.count > 140 ? String(scalars.prefix(139)) + "…" : flat
+        return preview != next.preview
+    }
 
     mutating func apply(upsert: [Item], remove: [String]) {
         if !remove.isEmpty {
@@ -676,40 +631,106 @@ struct SessionDetail: Sendable, Equatable {
 }
 
 /// One account of an engine (a Claude Code login slot, an Antigravity Google account) and its models.
-struct ClaudeEngine: Codable, Identifiable, Hashable, Sendable {
+struct EngineAccount: Codable, Identifiable, Hashable, Sendable {
     var id: String
+    var family: String?
+    var accountId: String?
     var name: String
+    var email: String?
     var models: [ModelInfo]
     var model: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id, family
+        case accountId = "account_id"
+        case name, email, models, model
+    }
+
+    var isClaude: Bool {
+        if let f = family?.lowercased() { return f == "claude-code" || f == "claude" || f.hasPrefix("claude-") }
+        return id == "claude" || id.hasPrefix("claude-")
+    }
+
+    /// A Claude Code account on another provider's model through the gateway (Kimi, GLM): its own family, no plan.
+    var isGateway: Bool {
+        guard let f = family?.lowercased() else { return false }
+        return f.hasPrefix("claude-") && f != "claude-code"
+    }
+
+    var isAntigravity: Bool {
+        if let f = family?.lowercased() { return f == "antigravity" || f == "agy" }
+        return id == "antigravity" || id.hasPrefix("antigravity-")
+    }
+
+    var isCodex: Bool {
+        if let f = family?.lowercased() { return f == "codex" || f == "openai" }
+        return id == "codex" || id.hasPrefix("codex-")
+    }
 }
+
+typealias ClaudeEngine = EngineAccount
 
 struct Meta: Codable, Sendable {
     var models: [ModelInfo]
     var model: String?
+    /// Unified list of every configured engine-account across all engine families.
+    var engines: [EngineAccount]?
     /// Every Claude Code account the runner serves (one per login slot).
-    var claudeEngines: [ClaudeEngine]?
-    /// Every Antigravity account the runner serves (one per Google login); absent on an older runner,
-    /// where `models` is the only Antigravity account.
-    var agyEngines: [ClaudeEngine]?
+    var claudeEngines: [EngineAccount]?
+    /// Every Antigravity account the runner serves (one per Google login).
+    var agyEngines: [EngineAccount]?
+    /// Every Codex (ChatGPT subscription) account the runner serves.
+    var codexEngines: [EngineAccount]?
     /// The main machine's name.
     var machine: String?
     /// Whether "Message While Working" steers by default (false = queue; defaults true).
     var steering: Bool?
+
+    // A session can omit its catalog in a state update. Stay within its engine family.
+    func fallbackModels(for source: String?) -> [ModelInfo]? {
+        switch source {
+        case "codex": resolvedCodexEngines.first?.models
+        case "claude": resolvedClaudeEngines.first?.models
+        default: models
+        }
+    }
+
+    var resolvedAgyEngines: [EngineAccount] {
+        if let unified = engines, !unified.isEmpty {
+            let list = unified.filter(\.isAntigravity)
+            if !list.isEmpty { return list }
+        }
+        return agyEngines ?? []
+    }
+
+    var resolvedClaudeEngines: [EngineAccount] {
+        if let unified = engines, !unified.isEmpty {
+            let list = unified.filter(\.isClaude)
+            if !list.isEmpty { return list }
+        }
+        return claudeEngines ?? []
+    }
+
+    var resolvedCodexEngines: [EngineAccount] {
+        if let unified = engines, !unified.isEmpty {
+            let list = unified.filter(\.isCodex)
+            if !list.isEmpty { return list }
+        }
+        return codexEngines ?? []
+    }
 }
 
 struct SessionList: Codable, Sendable {
     var boot: String
     var seq: Int
+    /// All pinned sessions (both `toplevel` and 1-level children), returned by `GET /v1/sessions?v=2`.
     var sessions: [SessionSummary]
-    /// Archived top-level conversations, newest first (absent on older runner).
-    var archived: [SessionSummary]?
-    var sections: [String]?
     /// Board id by conversation id, for conversations that are board agents (added by swarmd).
     var agents: [String: String]?
     /// The app's shared settings (Settings > General and Display) as swarmd keeps them; only keys someone set.
     var prefs: [String: PrefValue]?
 
-    enum CodingKeys: String, CodingKey { case boot, seq, sessions, archived, sections, agents, appPrefs }
+    enum CodingKeys: String, CodingKey { case boot, seq, sessions, agents, appPrefs }
 
     /// Only the rows are required: an extra the app cannot read is dropped, so one odd field never takes the list down.
     init(from decoder: Decoder) throws {
@@ -717,8 +738,6 @@ struct SessionList: Codable, Sendable {
         boot = (try? c.decode(String.self, forKey: .boot)) ?? ""
         seq = (try? c.decode(Int.self, forKey: .seq)) ?? 0
         sessions = try c.decode(Lossy<SessionSummary>.self, forKey: .sessions).items
-        archived = (try? c.decodeIfPresent(Lossy<SessionSummary>.self, forKey: .archived))?.items
-        sections = try? c.decodeIfPresent([String].self, forKey: .sections)
         agents = try? c.decodeIfPresent([String: String].self, forKey: .agents)
         prefs = (try? c.decodeIfPresent(LossyDict<PrefValue>.self, forKey: .appPrefs))?.items
     }
@@ -728,8 +747,6 @@ struct SessionList: Codable, Sendable {
         try c.encode(boot, forKey: .boot)
         try c.encode(seq, forKey: .seq)
         try c.encode(sessions, forKey: .sessions)
-        try c.encodeIfPresent(archived, forKey: .archived)
-        try c.encodeIfPresent(sections, forKey: .sections)
         try c.encodeIfPresent(agents, forKey: .agents)
         try c.encodeIfPresent(prefs, forKey: .appPrefs)
     }
@@ -800,15 +817,15 @@ struct DetailResponse: Decodable, Sendable {
     var boot: String
     var seq: Int
     var detail: SessionDetail
-    var swarm: SwarmDetail?
+    var peers: [PeerAgent]?
 
-    private enum Keys: String, CodingKey { case boot, seq, session, hasOlder, oldestId }
+    private enum Keys: String, CodingKey { case boot, seq, session, hasOlder, oldestId, peers }
     private struct Extra: Decodable {
         var items: [Item]
         var artifacts: [ArtifactSummary]?
         var progress: WorkProgress?
         var liveSummary: LiveSummary?
-        var swarmDetail: SwarmDetail?
+        var peers: [PeerAgent]?
     }
 
     init(from decoder: Decoder) throws {
@@ -829,7 +846,7 @@ struct DetailResponse: Decodable, Sendable {
             hasOlder: topHasOlder ?? false,
             oldestId: topOldestId ?? sorted.first?.id
         )
-        swarm = extra.swarmDetail
+        peers = (try? c.decodeIfPresent([PeerAgent].self, forKey: .peers)) ?? extra.peers
     }
 }
 
@@ -842,20 +859,12 @@ struct ServerEvent: Decodable, Sendable {
     var upsert: [Item]?
     var remove: [String]?
     var state: SessionState?
-    var swarm: SwarmDetail?
-    // v=2 incremental swarm & artifact delta fields:
     var id: String?
     var title: String?
-    var members: [Member]?
-    /// `swarm_members_delta` (v=3): every member's name in order; `members` holds only the changed ones.
-    var names: [String]?
-    var append: [Post]?
+    var peers: [PeerAgent]?
     var artifacts: [ArtifactSummary]?
     var progress: WorkProgress?
     var liveSummary: LiveSummary?
-    var channels: [SwarmChannel]?
-    var frames: [SwarmFrame]?
-    var attention: [SwarmAttention]?
 }
 
 /// A photo or file waiting in the composer.
@@ -885,7 +894,7 @@ struct ModelFamily: Hashable {
         var value: String
     }
 
-    static let efforts = ["minimal", "low", "medium", "high", "xhigh"]
+    static let efforts = ["minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"]
     static func effortLabel(_ key: String?) -> String {
         switch key {
         case "xhigh": "Extra"
@@ -903,7 +912,7 @@ struct ModelFamily: Hashable {
         for m in models {
             var name = m.label
             var effort: String?
-            if let r = m.label.range(of: #"\s*\((Minimal|Low|Medium|High|XHigh)\)$"#, options: [.regularExpression, .caseInsensitive]) {
+            if let r = m.label.range(of: #"\s*\((Minimal|Low|Medium|High|XHigh|Max|Ultra|Persistent)\)$"#, options: [.regularExpression, .caseInsensitive]) {
                 effort = m.label[r].trimmingCharacters(in: CharacterSet(charactersIn: " ()")).lowercased()
                 name = String(m.label[..<r.lowerBound])
             }
@@ -966,6 +975,8 @@ struct UsageLimit: Codable, Identifiable, Hashable, Sendable {
     var remaining: Double
     var reset: Double?
     var key: Bool
+    /// agy reports a window that does not apply to the plan (it never runs out).
+    var disabled: Bool? = nil
 }
 
 /// One account's limits (Claude Code, Antigravity), key limits first.
@@ -975,10 +986,29 @@ struct UsageAccount: Codable, Identifiable, Hashable, Sendable {
     var limits: [UsageLimit]
     var note: String?
     var error: String?
-    var id: String { name }
+    /// The engine slot the account serves (`claude-code-2`): how the model picker finds its quota.
+    var slot: String? = nil
+    var email: String? = nil
+    var kind: String? = nil
+    var accountId: String? = nil
+    /// One row per real account, the same key the hub merges accounts by (`accountKey` in swarmd's
+    /// src/usage.ts): two machines can each have a "Claude 1", and the hub keeps a sleeping machine's
+    /// account next to a live one of the same name. Keyed by name alone, SwiftUI drew the first of two
+    /// "Codex" accounts twice (app-bugs#391).
+    var id: String {
+        func low(_ s: String?) -> String? {
+            let t = (s ?? "").trimmingCharacters(in: .whitespaces).lowercased()
+            return t.isEmpty ? nil : t
+        }
+        let who = low(email) ?? low(accountId)
+        if let kind, kind == "antigravity" || kind == "codex" { return "\(kind):\(who ?? low(name) ?? "")" }
+        if let who { return "claude:\(who)" }
+        if let note = low(note), note.contains("@") { return "claude:\(note)" }
+        return "other:\(low(name) ?? "")"
+    }
 }
 
-struct Usage: Codable, Sendable {
+struct Usage: Codable, Hashable, Sendable {
     var accounts: [UsageAccount]
 }
 
@@ -1116,7 +1146,31 @@ struct SessionInfo: Codable, Sendable {
         var groups: [Group]
     }
 
+    /// Binary working vs idle intervals over the past 48 hours (`activity_48h` in runner.py).
+    struct Activity48h: Codable, Hashable, Sendable {
+        var start: Double
+        var end: Double
+        var workingSeconds: Double
+        /// Each element is `[startUnix, endUnix]`.
+        var intervals: [[Double]]
+    }
+
+    /// Latency and throughput summary across model calls (`perf_summary` in runner.py).
+    struct Perf: Codable, Hashable, Sendable {
+        var sampleCalls: Int
+        var ttftP50: Double?
+        var ttftAvg: Double?
+        var ttftP95: Double?
+        var decode: Int?
+        var decodeP50: Int?
+        var prefill: Int?
+        var avgInput: Int?
+        var avgNew: Int?
+        var avgOutput: Int?
+    }
+
     var id: String
+    var title: String? = nil
     var cwd: String?
     var source: String?
     var model: String?
@@ -1130,6 +1184,8 @@ struct SessionInfo: Codable, Sendable {
     var context: Context?
     var time: Time?
     var cost: Cost?
+    var activity48h: Activity48h?
+    var perf: Perf?
 }
 
 /// "8.2K", "160K", "5.4M", "85M": a token count in at most three digits.

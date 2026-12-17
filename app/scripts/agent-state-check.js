@@ -18,10 +18,10 @@ const dir = path.resolve(__dirname, "../Swarm");
 // (a member that is gone: archived in the menu, laid out gray in Looks).
 const ALLOWED = new Set(["AgentStates.swift", "AppModel.swift", "Models.swift", "API.swift"]);
 const RULES = [
-  [/AgentState\((member|session):/, "build AgentState from a row: ask model.agentState"],
+  [/AgentState\((member|peer|session):/, "build AgentState from a row: ask model.agentState"],
   [/AgentState\.live\(/, "derive a live state: ask model.agentState"],
-  [/\.state\s*[!=]=\s*"(working|asking|waiting)"/, "compare a member's raw state: ask model.agentState"],
-  [/"state":\s*(m|member)\.state\b/, "send a member's raw state to a page: use serializeMember(state:)"],
+  [/\.state\s*[!=]=\s*"(working|asking|waiting)"/, "compare a peer's raw state: ask model.agentState"],
+  [/"state":\s*(m|member|p|peer)\.state\b/, "send a peer's raw state to a page: use serializePeer(state:)"],
   [/(\bsummary|\bcoord|\bs|\$0)\??\.(working|waitingOnYou)\s*(==|\?|\|\||&&|\))/, "read a session's working flag for a mark: ask model.agentState"],
   [/state:\s*nil\b/, "draw an agent without its state"],
 ];
@@ -96,10 +96,9 @@ console.log("agent name lint: PASSED");
     goToAgent: '.command:"o"',
     searchChats: '.command:"f"',
     members: '.command:"i"',
-    details: '.command+.shift:"i"',
-    archive: '.command+.shift:"a"',
+    pin: '.command+.option:"p"',
     rename: '.command+.shift:"r"',
-    move: '.command+.shift:"s"',
+    archive: '.command+.shift:"a"',
     copyID: '.command+.shift:"c"',
     closeTab: '.command:"w"',
   };
@@ -125,15 +124,20 @@ for (const f of fs.readdirSync(dir).filter((f) => f.endsWith(".swift"))) {
 }
 if (bad) process.exit(1);
 
-// What folds in the chat list (app-bugs#212, the user 2026-12-06): Pinned, the sections and Recent are
-// plain titles, Archived folds from its header, a chat with workers folds them from its row.
+// Pure 2-level Pin tree sidebar (flat-agent-model RFC): no Pinned/Recent/Section/Archived headers,
+// and top-level pinned hosts with children fold from their row via RowFold / FoldControl.
 {
   const tv = fs.readFileSync(path.join(dir, "ThreadsView.swift"), "utf8");
   const foldProblems = [];
-  const foldable = [...tv.matchAll(/\bfoldable\(\s*"([^"]*)"/g)].map((m) => m[1]);
-  if (foldable.join() !== "Archived") foldProblems.push(`only Archived's header folds, found foldable(${foldable.join(", ")})`);
-  for (const t of ["Pinned", "Recent"]) if (!new RegExp(`titled\\("${t}"`).test(tv)) foldProblems.push(`${t} is not a plain titled() section`);
-  if (!/fold:[^\n]*RowFold\(/.test(tv)) foldProblems.push("a chat row with workers lost its RowFold");
+  if (/\bfoldable\(\s*"Archived"/.test(tv)) foldProblems.push("Archived foldable section must not exist in flat pin sidebar");
+  for (const t of ["Pinned", "Recent"]) if (new RegExp(`titled\\("${t}"`).test(tv)) foldProblems.push(`${t} section header must not exist in flat pin sidebar`);
+  if (!/fold:[^\n]*RowFold\(/.test(tv)) foldProblems.push("a top-level pinned host with children lost its RowFold");
+  for (const file of ["AgentMenu.swift", "Shortcuts.swift"]) {
+    const src = fs.readFileSync(path.join(dir, file), "utf8");
+    if (!src.includes("model.togglePin(id, pinned:")) foldProblems.push(file + ": Pin must use the shared default placement");
+  }
+  const api = fs.readFileSync(path.join(dir, "API.swift"), "utf8");
+  if (!api.includes('["pin_default": true]')) foldProblems.push("Pin must request the current creator group from the hub");
   if (foldProblems.length) {
     console.error("sidebar fold check FAILED:\n  " + foldProblems.join("\n  "));
     process.exit(1);
@@ -141,47 +145,289 @@ if (bad) process.exit(1);
   console.log("sidebar fold check: PASSED");
 }
 
-// Caret hiding during scroll & editingState must stay enabled on Mac Catalyst (app-bugs#256).
+// WKWebView scroll-indicator left-flash guards (app-bugs#290): pin LTR semantics, disable automatic
+// scroll-indicator insets, skip zero-width adoption frames, and suppress vertical indicators during swaps.
 {
   const hostSrc = fs.readFileSync(path.join(dir, "ChatWebHost.swift"), "utf8");
-  const caretProblems = [];
-  const stack = [];
-  const caretRe = /\b(caretShowTask|caretScrollPolicy|hideCaretWhileScrolling|setCaret)\b/;
-  hostSrc.split("\n").forEach((line, i) => {
-    const trimmed = line.trim();
-    if (/^#if\b/.test(trimmed)) {
-      stack.push({
-        nonCatalyst: /^#if\s+!targetEnvironment\(macCatalyst\)\b/.test(trimmed),
-        catalystOnly: /^#if\s+targetEnvironment\(macCatalyst\)\b/.test(trimmed),
-      });
-      return;
-    }
-    if (/^#else\b/.test(trimmed) && stack.length) {
-      const top = stack[stack.length - 1];
-      top.nonCatalyst = top.catalystOnly;
-      top.catalystOnly = false;
-      return;
-    }
-    if (/^#endif\b/.test(trimmed) && stack.length) {
-      stack.pop();
-      return;
-    }
-    if (/^\/\//.test(trimmed)) return;
-    if (stack.some((f) => f.nonCatalyst) && caretRe.test(trimmed)) {
-      caretProblems.push(`ChatWebHost.swift:${i + 1}: caret handling must not be excluded from Mac Catalyst:\n    ${trimmed}`);
-    }
-  });
-  if (!/observe\(\\\.contentOffset,\s*options:\s*\[\.old,\s*\.new\]\)/.test(hostSrc)) {
-    caretProblems.push("ChatWebHost.swift: scrollOffsetObservation must observe [.old, .new] so Mac Catalyst wheel/bounce scrolls hide the caret");
+  const pagesSrc = fs.readFileSync(path.join(dir, "PagesWeb.swift"), "utf8");
+  const indexHtml = fs.readFileSync(path.join(dir, "Web", "index.html"), "utf8");
+  const scrollProblems = [];
+  if (!/scroll\.semanticContentAttribute\s*=\s*\.forceLeftToRight/.test(hostSrc)) {
+    scrollProblems.push("ChatWebHost.swift: must pin scroll.semanticContentAttribute = .forceLeftToRight");
   }
-  if (!/\bis\s+(?:any\s+)?UITextCursorView\b/.test(hostSrc)) {
-    caretProblems.push("ChatWebHost.swift: setCaret must match UITextCursorView");
+  if (!/scroll\.automaticallyAdjustsScrollIndicatorInsets\s*=\s*false/.test(hostSrc)) {
+    scrollProblems.push("ChatWebHost.swift: must set scroll.automaticallyAdjustsScrollIndicatorInsets = false");
   }
-  if (caretProblems.length) {
-    console.error("caret scroll check FAILED:\n  " + caretProblems.join("\n  "));
+  if (!/ScrollIndicatorPolicy\.canAdoptFrame\(target\)/.test(hostSrc)) {
+    scrollProblems.push("ChatWebHost.swift: HostContainerView.adopt() must guard with ScrollIndicatorPolicy.canAdoptFrame(target)");
+  }
+  if (!/scrollIndicatorPolicy\.beginSwap\(\)/.test(hostSrc) || !/scrollIndicatorPolicy\.endSwap\(/.test(hostSrc)) {
+    scrollProblems.push("ChatWebHost.swift: swap(to:) / endSwap() must suppress vertical scroll indicator via ScrollIndicatorPolicy");
+  }
+  if (!/showsVerticalScrollIndicator\s*=\s*false/.test(pagesSrc) || !/automaticallyAdjustsScrollIndicatorInsets\s*=\s*false/.test(pagesSrc)) {
+    scrollProblems.push("PagesWeb.swift: PageWebHost must disable vertical scroll indicators and automatic indicator insets");
+  }
+  if (!/<html\b[^>]*\bdir="ltr"/.test(indexHtml)) {
+    scrollProblems.push('Web/index.html: must declare dir="ltr" on <html>');
+  }
+  if (scrollProblems.length) {
+    console.error("scroll indicator check FAILED:\n  " + scrollProblems.join("\n  "));
     process.exit(1);
   }
-  console.log("caret scroll lint: PASSED");
+  console.log("scroll indicator lint: PASSED");
+}
+
+// iPhone right-drawer top-edge blur & horizontal-only clip guards (app-bugs#298):
+// 1. MembersView must never re-introduce all-edges `.clipped()`, which hard-slices scrolled content
+//    and TopEdgeBlur at the status bar bottom (y ~= 62pt); use HorizontalBoundsClip instead.
+// 2. MembersView.topBar and the standalone floating-bar phone pages (PhoneArtifactPage, PhoneFilePage,
+//    PhoneReelPage) must render TopEdgeBlur behind their floating bars, and scrollable web pages in
+//    the drawer must pass minTopClearance while extending into the top safe area (app-bugs#130).
+{
+  const stripComments = (src) =>
+    src
+      .split("\n")
+      .filter((line) => !/^\s*\/\//.test(line))
+      .map((line) => line.replace(/(^|[^:\\])\/\/.*$/, "$1"))
+      .join("\n");
+  const membersSrc = stripComments(fs.readFileSync(path.join(dir, "MembersView.swift"), "utf8"));
+  const artifactSrc = stripComments(fs.readFileSync(path.join(dir, "ArtifactPaneView.swift"), "utf8"));
+  const fileSrc = stripComments(fs.readFileSync(path.join(dir, "FileViewer.swift"), "utf8"));
+  const drawerProblems = [];
+
+  if (/\.clipped\s*\(\s*\)/.test(membersSrc)) {
+    drawerProblems.push("MembersView.swift: must not use all-edges .clipped() (hard-clips status bar & TopEdgeBlur at y ~= 62pt); use .clipShape(HorizontalBoundsClip())");
+  }
+  if (!/\.clipShape\(\s*HorizontalBoundsClip\s*\(\s*\)\s*\)/.test(membersSrc) || !/struct\s+HorizontalBoundsClip\s*:\s*Shape\b/.test(membersSrc)) {
+    drawerProblems.push("MembersView.swift: must clip push-stack layers horizontally with HorizontalBoundsClip");
+  }
+  const topBarStart = membersSrc.indexOf("private func topBar");
+  const topBarSlice = topBarStart >= 0 ? membersSrc.slice(topBarStart, topBarStart + 1800) : "";
+  if (!/TopEdgeBlur\s*\(/.test(topBarSlice)) {
+    drawerProblems.push("MembersView.swift: topBar must render TopEdgeBlur behind its floating controls");
+  }
+  if (!/paneHost\.minTopClearance\s*=\s*Double\(\s*windowTopInset\s*\+\s*MembersView\.topBarHeight/.test(membersSrc)) {
+    drawerProblems.push("MembersView.swift: PhoneMemberPane must keep minTopClearance = windowTopInset + MembersView.topBarHeight + ... (app-bugs#130)");
+  }
+
+  const checkPhonePage = (file, src, marker, needsMinTop) => {
+    const idx = src.indexOf(marker);
+    if (idx < 0) {
+      drawerProblems.push(`${file}: missing ${marker}`);
+      return;
+    }
+    const slice = src.slice(idx);
+    if (!/TopEdgeBlur\s*\(/.test(slice)) {
+      drawerProblems.push(`${file}: ${marker} must render TopEdgeBlur behind its floating top bar`);
+    }
+    if (needsMinTop && !/minTopClearance:/.test(slice)) {
+      drawerProblems.push(`${file}: ${marker} must pass minTopClearance so web content scrolls under the status bar without hiding under the top bar`);
+    }
+  };
+  checkPhonePage("ArtifactPaneView.swift", artifactSrc, "struct PhoneArtifactPage", true);
+  checkPhonePage("FileViewer.swift", fileSrc, "struct PhoneFilePage", true);
+
+  if (drawerProblems.length) {
+    console.error("phone drawer top-edge blur check FAILED:\n  " + drawerProblems.join("\n  "));
+    process.exit(1);
+  }
+  console.log("phone drawer top-edge blur lint: PASSED");
+}
+
+// BugReportSheet must present above any active modal/fullScreenCover via BugReportPresenter,
+// never via a RootView SwiftUI `.sheet(item: $model.bugDraft)` (app-bugs#322), and Help > Report a Bug
+// must stay enabled even when no chat window Nav is focused (e.g. MacSettingsWindow).
+{
+  const bugSrc = fs.readFileSync(path.join(dir, "BugReport.swift"), "utf8");
+  const shortcutsSrc = fs.readFileSync(path.join(dir, "Shortcuts.swift"), "utf8");
+  const bugProblems = [];
+
+  if (/\.sheet\s*\(\s*item:\s*\$model\.bugDraft\b/.test(bugSrc)) {
+    bugProblems.push("BugReport.swift: BugReportSheetHost must not use `.sheet(item: $model.bugDraft)` on RootView (blocked by active modals, app-bugs#322); present via BugReportPresenter");
+  }
+  if (!/final\s+class\s+BugReportPresenter\b/.test(bugSrc) || !/UIAdaptivePresentationControllerDelegate/.test(bugSrc)) {
+    bugProblems.push("BugReport.swift: must present via BugReportPresenter conforming to UIAdaptivePresentationControllerDelegate");
+  }
+  if (!/BugReportPresentationPolicy\.shouldCaptureWebView/.test(bugSrc)) {
+    bugProblems.push("BugReport.swift: fillBlankPages must guard occluded background webviews via BugReportPresentationPolicy.shouldCaptureWebView");
+  }
+  if (/CommandGroup\s*\(\s*replacing:\s*\.help\s*\)\s*\{\s*item\s*\(\s*Cmd\.reportBug\s*\)/.test(shortcutsSrc)) {
+    bugProblems.push("Shortcuts.swift: Help > Report a Bug must not go through `item(Cmd.reportBug)` (disabled when Settings window has focus and nav == nil)");
+  }
+
+  if (bugProblems.length) {
+    console.error("bug report presenter check FAILED:\n  " + bugProblems.join("\n  "));
+    process.exit(1);
+  }
+  console.log("bug report presenter lint: PASSED");
+}
+
+// New-chat avatar stability guards (app-bugs#342):
+// 1. API.create decodes the adopted board `agent` id from POST /v1/sessions.
+// 2. AppModel.runCreate writes boardIDs[s.id] from created.agent before appending/opening the real session.
+// 3. ChatView sends ChatWebHost.pendingLook (not a hashed new-* Bloub) while AppModel.isPendingNew(sessionID).
+{
+  const apiSrc = fs.readFileSync(path.join(dir, "API.swift"), "utf8");
+  const modelSrc = fs.readFileSync(path.join(dir, "AppModel.swift"), "utf8");
+  const chatSrc = fs.readFileSync(path.join(dir, "ChatView.swift"), "utf8");
+  const avatarProblems = [];
+  if (!/struct\s+CreatedSession\s*:\s*Decodable/.test(apiSrc) || !/var\s+agent\s*:\s*String\?/.test(apiSrc)) {
+    avatarProblems.push("API.swift: create() must decode CreatedSession with optional `agent` board id");
+  }
+  const runCreateSlice = modelSrc.slice(modelSrc.indexOf("private func runCreate"), modelSrc.indexOf("func organize("));
+  const boardWriteIdx = runCreateSlice.indexOf("self.boardIDs[s.id] = agent");
+  const appendIdx = runCreateSlice.indexOf("self.sessions.append(s)");
+  if (boardWriteIdx < 0 || appendIdx < 0 || boardWriteIdx > appendIdx) {
+    avatarProblems.push("AppModel.swift: runCreate must write boardIDs[s.id] = agent before appending s to sessions");
+  }
+  if (!/AppModel\.isPendingNew\(sessionID\)\s*\?\s*nil/.test(chatSrc) || !/ChatWebHost\.pendingLook/.test(chatSrc)) {
+    avatarProblems.push("ChatView.swift: pending new-* sessions must pass ChatWebHost.pendingLook instead of hashing new-UUID");
+  }
+  if (avatarProblems.length) {
+    console.error("new-chat avatar check FAILED:\n  " + avatarProblems.join("\n  "));
+    process.exit(1);
+  }
+  console.log("new-chat avatar lint: PASSED");
+}
+
+// Agent navigation depends on where the user tapped, never on peer membership.
+{
+  const source = name => fs.readFileSync(path.join(dir, name + ".swift"), "utf8");
+  const problems = [];
+  for (const file of ["CommandCenter", "Shortcuts", "PagesWeb", "ThreadsView"]) {
+    if (/\b(?:openMember|openBeside)\(/.test(source(file))) problems.push(file + " opens a global result in the pane");
+  }
+  const mention = source("ChatView").split("case .openMember(let sid):")[1]?.split("case .")[0] || "";
+  if (!mention.includes("inPane") || !mention.includes("nav.open(sid)") || !mention.includes("nav.openBeside(sid)")) {
+    problems.push("ChatView must distinguish main and pane mentions");
+  }
+  if (problems.length) throw Error(problems.join("\n"));
+  console.log("agent navigation lint: PASSED");
+}
+
+// SwiftUI can deliver the transcript watch before the parent changes session.
+{
+  const chat = fs.readFileSync(path.join(dir, "ChatView.swift"), "utf8");
+  const sync = chat.slice(chat.indexOf("private func syncHost"), chat.indexOf("private func runSyncHost"));
+  if (!sync.includes("guard trackedVisibleID == sessionID") || chat.includes("model.shownItems") ||
+      chat.includes("|| prependedOlder")) {
+    throw Error("Only sync the bound session, open at the tail and prepend via patches");
+  }
+  console.log("chat window lint: PASSED");
+}
+
+// Command Center typing stays light with ~1,000 board agents (app-bugs#457): the agent rows are built
+// in `buildIndex` only (never per key in `rows`/`body`), the caret's `selection` lives in
+// `PaletteField` (not on the list's view), and agent state is read per row in `RowView`.
+{
+  const cc = fs.readFileSync(path.join(dir, "CommandCenter.swift"), "utf8")
+    .split("\n")
+    .filter((line) => !/^\s*\/\//.test(line))
+    .map((line) => line.replace(/(^|[^:\\])\/\/.*$/, "$1"))
+    .join("\n");
+  const problems = [];
+  const between = (from, to) => {
+    const a = cc.indexOf(from);
+    const b = to ? cc.indexOf(to, a + from.length) : cc.length;
+    return a < 0 || b < 0 ? "" : cc.slice(a, b);
+  };
+  const calls = (src, re) => (src.match(re) || []).length;
+  const build = between("private func buildIndex()", "\n    }\n");
+  if (calls(cc, /\bagentRows\(place\)/g) !== 1 || calls(build, /\bagentRows\(place\)/g) !== 1) {
+    problems.push("CommandCenter.swift: agentRows(...) must be called from buildIndex() only, never per key");
+  }
+  const rowsVar = between("private var rows: [Row] {", "private func item(");
+  if (!rowsVar || /model\.|agentRows|Mentions\.Ranking/.test(rowsVar)) {
+    problems.push("CommandCenter.swift: `rows` must rank the cached index without reading AppModel");
+  }
+  const field = between("private struct PaletteField", "#if targetEnvironment(macCatalyst)");
+  const outsideField = cc.replace(field, "");
+  if (!/selection:\s*\$selection/.test(field) || /\bselection\b/.test(outsideField)) {
+    problems.push("CommandCenter.swift: the TextField's selection must live in PaletteField only");
+  }
+  const rowView = between("private struct RowView", "private var isInput");
+  if (calls(cc, /model\.agentState\(/g) !== calls(rowView, /model\.agentState\(/g)) {
+    problems.push("CommandCenter.swift: agent state must be read in RowView only");
+  }
+  if (problems.length) {
+    console.error("command center typing check FAILED:\n  " + problems.join("\n  "));
+    process.exit(1);
+  }
+  console.log("command center typing lint: PASSED");
+}
+
+// Composer (app-bugs#464): the progress capsule lays out its checklist and tally by hand (a
+// UIButton.Configuration in the fixed 68×38 frame drew the "1" over the checklist), and the field
+// keeps its own fill apart from the panel on every device (the user, agentix-lead#1213).
+{
+  const src = fs.readFileSync(path.join(dir, "Composer.swift"), "utf8");
+  const problems = [];
+  if (!/private let progressButton = ProgressCapsule\(\)/.test(src) || !/final class ProgressCapsule: UIControl/.test(src)) {
+    problems.push("Composer.swift: progressButton must be the hand-laid ProgressCapsule, not a configured UIButton");
+  }
+  // Catalyst's default viewport layout re-typesets the active paragraph when revealing the caret.
+  if (!/#if targetEnvironment\(macCatalyst\)\s+private let textView = ComposerTextView\(usingTextLayoutManager: false\)\s+#else\s+private let textView = ComposerTextView\(\)\s+#endif/.test(src)) {
+    problems.push("Composer.swift: use incremental TextKit 1 layout on Catalyst and keep the default editor on iOS");
+  }
+  const tokenizer = src.slice(src.indexOf("class ComposerTokenizer:"), src.indexOf("final class ComposerTextView:"));
+  if (!src.includes("override var tokenizer: UITextInputTokenizer") ||
+      !tokenizer.includes("unit == .word") || !tokenizer.includes("system.position(from:") ||
+      !tokenizer.includes("NSTextStorage.willProcessEditingNotification") ||
+      !/DispatchQueue\.main\.async[^\n]*invalidateWords/.test(tokenizer)) {
+    problems.push("Composer.swift: reuse system word boundaries only until the next edit or main-loop turn");
+  }
+  const fills = src.match(/field\.backgroundColor = [^\n]*/g) || [];
+  if (fills.length !== 1 || !/= ComposerFill\.field$/.test(fills[0])) {
+    problems.push("Composer.swift: the field keeps one ComposerFill.field on every device, at rest and recording (the user, agentix-lead#1213)");
+  }
+  // Neutral light grays (the user picked option B, 2026-12-16): no system fills on the composer's chrome.
+  if (/\.(tertiary|quaternary|secondary)?[sS]ystemFill\b/.test(src.replace(/\/\/[^\n]*/g, "")) ||
+      !/static let field = UIColor \{ \$0\.userInterfaceStyle == \.dark \? UIColor\.white\.withAlphaComponent\(0\.07\) : UIColor\.black\.withAlphaComponent\(0\.035\) \}/.test(src) ||
+      !/static let control = UIColor \{ \$0\.userInterfaceStyle == \.dark \? UIColor\.white\.withAlphaComponent\(0\.1\) : UIColor\.black\.withAlphaComponent\(0\.05\) \}/.test(src)) {
+    problems.push("Composer.swift: the composer's grays are ComposerFill (neutral 3.5%/5% black, 7%/10% white), never a system fill (the user, 2026-12-16)");
+  }
+  if (!/glass\.isInteractive = interactive/.test(src) || !/updateGlassPress\(\)/.test(src.slice(src.indexOf("func textViewDidBeginEditing"), src.indexOf("func textViewDidBeginEditing") + 200))) {
+    problems.push("Composer.swift: the panel's glass must be interactive while the text has no focus (the user, agentix-lead#1228)");
+  }
+  if (/\.systemBackground\b/.test(src.replace(/\/\/[^\n]*/g, ""))) {
+    problems.push("Composer.swift: no .systemBackground glyphs on the glass (it drew Stop as an empty circle); use ComposerActionButton.onLabel");
+  }
+  // One text style for the draft (the user, agentix-lead#1239: dictating changed the text's size and
+  // weight): the preview draws with the field's bodyAttributes, and Text Size restyles both.
+  const preview = src.slice(src.indexOf("private func renderVoicePreview"), src.indexOf("private func splitVoicePreview"));
+  if ((src.match(/ComposerMetrics\.bodyFont/g) || []).length !== 1 || !/let base = bodyAttributes/.test(preview) ||
+      /UIFont|NSMutableParagraphStyle|ComposerMetrics\.|foregroundColor|UIColor/.test(preview)) {
+    problems.push("Composer.swift: the voice preview must draw with the field's bodyAttributes, built once in applyTextStyle (agentix-lead#1239)");
+  }
+  if (!/UserDefaults\.didChangeNotification/.test(src) || !/storage\.setAttributes\(bodyAttributes/.test(src)) {
+    problems.push("Composer.swift: a Text Size change must restyle the draft and the preview together (agentix-lead#1239)");
+  }
+  if (/voiceSend\.fill = \.tintColor/.test(src)) {
+    problems.push("Composer.swift: voiceSend.fill = .tintColor resolves to the button's white tint; use the accent itself");
+  }
+  if (problems.length) {
+    console.error("composer chrome check FAILED:\n  " + problems.join("\n  "));
+    process.exit(1);
+  }
+  console.log("composer chrome lint: PASSED");
+}
+
+// The page reads behind/held and the send times off your message: serializeItem must pass them on
+// (app-bugs#495: Item dropped behind and held, so the page timed a queued message out at 90 s).
+{
+  const host = fs.readFileSync(path.join(dir, "ChatWebHost.swift"), "utf8");
+  const models = fs.readFileSync(path.join(dir, "Models.swift"), "utf8");
+  const problems = [];
+  if (!/out\.merge\(item\.sendPhaseFields\)/.test(host)) problems.push("ChatWebHost.serializeItem must merge item.sendPhaseFields");
+  for (const k of ["behind", "held"]) {
+    if (!new RegExp(`var ${k}: Bool\\?`).test(models)) problems.push(`Models.swift: Item needs var ${k}: Bool?`);
+    if (!new RegExp(`out\\["${k}"\\] = true`).test(models)) problems.push(`Models.swift: sendPhaseFields must pass ${k}`);
+  }
+  if (problems.length) {
+    console.error("send phase bridge check FAILED:\n  " + problems.join("\n  "));
+    process.exit(1);
+  }
+  console.log("send phase bridge lint: PASSED");
 }
 
 let swiftc = null;
@@ -197,7 +443,7 @@ execFileSync(bin, { stdio: "inherit" });
 const rankTmp = fs.mkdtempSync(path.join(os.tmpdir(), "palette-rank-"));
 fs.copyFileSync(path.join(__dirname, "palette-rank-tests.swift"), path.join(rankTmp, "main.swift"));
 const rankBin = path.join(rankTmp, "t");
-execFileSync(swiftc, ["-o", rankBin, path.join(dir, "PaletteRank.swift"), path.join(dir, "Fuzzy.swift"), path.join(rankTmp, "main.swift")], { stdio: "inherit" });
+execFileSync(swiftc, ["-o", rankBin, path.join(dir, "PaletteRank.swift"), path.join(dir, "Fuzzy.swift"), path.join(dir, "AgentOrder.swift"), path.join(dir, "Models.swift"), path.join(dir, "RecentUse.swift"), path.join(rankTmp, "main.swift")], { stdio: "inherit" });
 execFileSync(rankBin, { stdio: "inherit" });
 
 // Your message never shows twice once its saved copy lands (SessionDetail.dropEchoes).
@@ -206,6 +452,13 @@ fs.copyFileSync(path.join(__dirname, "echo-tests.swift"), path.join(echoTmp, "ma
 const echoBin = path.join(echoTmp, "t");
 execFileSync(swiftc, ["-o", echoBin, path.join(dir, "Models.swift"), path.join(echoTmp, "main.swift")], { stdio: "inherit" });
 execFileSync(echoBin, { stdio: "inherit" });
+
+// What the send card reads off your message reaches the page (Item.sendPhaseFields, app-bugs#495).
+const phaseTmp = fs.mkdtempSync(path.join(os.tmpdir(), "send-phase-"));
+fs.copyFileSync(path.join(__dirname, "send-phase-tests.swift"), path.join(phaseTmp, "main.swift"));
+const phaseBin = path.join(phaseTmp, "t");
+execFileSync(swiftc, ["-o", phaseBin, path.join(dir, "Models.swift"), path.join(phaseTmp, "main.swift")], { stdio: "inherit" });
+execFileSync(phaseBin, { stdio: "inherit" });
 
 // What Copy ID copies: the board id as a mention, never "@@" (Swarm/BoardID.swift).
 const boardIdTmp = fs.mkdtempSync(path.join(os.tmpdir(), "board-id-"));
@@ -266,6 +519,13 @@ const shakeBin = path.join(shakeTmp, "t");
 execFileSync(swiftc, ["-swift-version", "6", "-o", shakeBin, path.join(dir, "ShakeDetector.swift"), path.join(shakeTmp, "main.swift")], { stdio: "inherit" });
 execFileSync(shakeBin, { stdio: "inherit" });
 
+// Hold to talk: the three targets of a held finger, with hysteresis (Swarm/VoiceZone.swift).
+const voiceZoneTmp = fs.mkdtempSync(path.join(os.tmpdir(), "voice-zone-"));
+fs.copyFileSync(path.join(__dirname, "voice-zone-tests.swift"), path.join(voiceZoneTmp, "main.swift"));
+const voiceZoneBin = path.join(voiceZoneTmp, "t");
+execFileSync(swiftc, ["-swift-version", "6", "-o", voiceZoneBin, path.join(dir, "VoiceZone.swift"), path.join(voiceZoneTmp, "main.swift")], { stdio: "inherit" });
+execFileSync(voiceZoneBin, { stdio: "inherit" });
+
 // What folds in the chat list and where the highlight goes (Swarm/SidebarFolds.swift, app-bugs#212).
 const foldsTmp = fs.mkdtempSync(path.join(os.tmpdir(), "sidebar-folds-"));
 fs.copyFileSync(path.join(__dirname, "sidebar-folds-tests.swift"), path.join(foldsTmp, "main.swift"));
@@ -273,16 +533,24 @@ const foldsBin = path.join(foldsTmp, "t");
 execFileSync(swiftc, ["-o", foldsBin, path.join(dir, "SidebarFolds.swift"), path.join(foldsTmp, "main.swift")], { stdio: "inherit" });
 execFileSync(foldsBin, { stdio: "inherit" });
 
-// Overview Progress hides group title and done/total when there is only one non-empty group (app-bugs#248).
-const progressHeaderTmp = fs.mkdtempSync(path.join(os.tmpdir(), "progress-header-"));
-fs.copyFileSync(path.join(__dirname, "progress-header-tests.swift"), path.join(progressHeaderTmp, "main.swift"));
-const progressHeaderBin = path.join(progressHeaderTmp, "t");
-execFileSync(swiftc, ["-o", progressHeaderBin, path.join(dir, "Models.swift"), path.join(progressHeaderTmp, "main.swift")], { stdio: "inherit" });
-execFileSync(progressHeaderBin, { stdio: "inherit" });
 
-// Caret hiding during scroll & giant-caret protection must compile on Mac Catalyst too (app-bugs#256).
-const caretTmp = fs.mkdtempSync(path.join(os.tmpdir(), "caret-scroll-"));
-fs.copyFileSync(path.join(__dirname, "caret-scroll-tests.swift"), path.join(caretTmp, "main.swift"));
-const caretBin = path.join(caretTmp, "t");
-execFileSync(swiftc, ["-swift-version", "6", "-o", caretBin, path.join(dir, "CaretScrollPolicy.swift"), path.join(caretTmp, "main.swift")], { stdio: "inherit" });
-execFileSync(caretBin, { stdio: "inherit" });
+// WKWebView scroll-indicator suppression across zero-width mounts, page swaps, and drawer slides (app-bugs#290).
+const scrollIndTmp = fs.mkdtempSync(path.join(os.tmpdir(), "scroll-indicator-"));
+fs.copyFileSync(path.join(__dirname, "scroll-indicator-tests.swift"), path.join(scrollIndTmp, "main.swift"));
+const scrollIndBin = path.join(scrollIndTmp, "t");
+execFileSync(swiftc, ["-swift-version", "6", "-o", scrollIndBin, path.join(dir, "ScrollIndicatorPolicy.swift"), path.join(scrollIndTmp, "main.swift")], { stdio: "inherit" });
+execFileSync(scrollIndBin, { stdio: "inherit" });
+
+// Top-level BugReportPresenter policy, controller-chain resolution, and anti-stuck state machine (app-bugs#322).
+const bugPresTmp = fs.mkdtempSync(path.join(os.tmpdir(), "bug-report-presentation-"));
+fs.copyFileSync(path.join(__dirname, "bug-report-presentation-tests.swift"), path.join(bugPresTmp, "main.swift"));
+const bugPresBin = path.join(bugPresTmp, "t");
+execFileSync(swiftc, ["-swift-version", "6", "-o", bugPresBin, path.join(dir, "BugReportPresentation.swift"), path.join(bugPresTmp, "main.swift")], { stdio: "inherit" });
+execFileSync(bugPresBin, { stdio: "inherit" });
+
+// Settings > Usage draws one row per real account: same-named accounts never share an id (app-bugs#391).
+const usageAccTmp = fs.mkdtempSync(path.join(os.tmpdir(), "usage-account-"));
+fs.copyFileSync(path.join(__dirname, "usage-account-tests.swift"), path.join(usageAccTmp, "main.swift"));
+const usageAccBin = path.join(usageAccTmp, "t");
+execFileSync(swiftc, ["-o", usageAccBin, path.join(dir, "Models.swift"), path.join(usageAccTmp, "main.swift")], { stdio: "inherit" });
+execFileSync(usageAccBin, { stdio: "inherit" });

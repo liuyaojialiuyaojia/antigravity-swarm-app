@@ -7,7 +7,7 @@ global.window = {};
 global.document = {};
 require(path.join(__dirname, "../Swarm/Web/markdown.js"));
 const md = window.SwarmMarkdown;
-const html = (s) => md.render(s).replace(/^<p>|<\/p>$/g, "").replace(/ rel="noopener noreferrer"/g, "");
+const html = (s) => md.render(s).replace(/^<p>|<\/p>$/g, "").replace(/ rel="noopener noreferrer"/g, "").replace(/ data-link-ico="[a-z]+"/g, "");
 const a = (u) => `<a href="${u}">${u}</a>`;
 
 const cases = [
@@ -35,6 +35,9 @@ const cases = [
   ["[b](file://cloud-host/home/w/b.png)", '<a class="md-link-file" href="file://cloud-host/home/w/b.png" data-open-file-path="cloud-host:/home/w/b.png">b</a>'],
   ["[c](cloud-host:/home/w/c.py#L3-L5)", '<a class="md-link-file" href="cloud-host:/home/w/c.py#L3-L5" data-open-file-path="cloud-host:/home/w/c.py" data-line-start="3" data-line-end="5">c</a>'],
   ["[d](file://localhost/tmp/d.txt)", '<a class="md-link-file" href="file://localhost/tmp/d.txt" data-open-file-path="/tmp/d.txt">d</a>'],
+  // Chinese typographic quotes, ellipsis and em-dash stop bare URLs cleanly.
+  ["见“https://a.com/x”和‘https://b.com/y’", `见“${a("https://a.com/x")}”和‘${a("https://b.com/y")}’`],
+  ["参考 https://a.com/z……或者 https://b.com/w——说明", `参考 ${a("https://a.com/z")}……或者 ${a("https://b.com/w")}——说明`],
 ];
 let failed = 0;
 for (const [src, want] of cases) {
@@ -91,11 +94,44 @@ assert.strictEqual(pyLines[0], 'x = <span class="tok-str">&quot;&quot;&quot;hell
 assert.strictEqual(pyLines[1], '<span class="tok-str">world&quot;&quot;&quot;</span>');
 assert.ok(pyLines[2].includes('<span class="tok-kw">return</span>'));
 // Local Markdown relative images and file links resolve against fileBaseDir.
-md.fileBaseDir = "/home/user/artifacts/demo";
+md.fileBaseDir = "/home/alice/artifacts/demo";
 md.fileMachine = "cloud";
-assert.ok(md.render("![fig](./figs/a.png)").includes('src="swarm://api/v1/fs/home/user/artifacts/demo/figs/a.png?machine=cloud"'));
-assert.ok(md.render("[next](../other/b.md#L4-L8)").includes('data-open-file-path="cloud:/home/user/artifacts/other/b.md" data-line-start="4" data-line-end="8"'));
+assert.ok(md.render("![fig](./figs/a.png)").includes('src="swarm://api/v1/fs/home/alice/artifacts/demo/figs/a.png?machine=cloud"'));
+assert.ok(md.render("[next](../other/b.md#L4-L8)").includes('data-open-file-path="cloud:/home/alice/artifacts/other/b.md" data-line-start="4" data-line-end="8"'));
 md.fileBaseDir = "";
 md.fileMachine = "";
+
+// Leading link icons: known sites, file types, generic web, and omitted on anchors/image links.
+const iconCases = [
+  ["[repo](https://github.com/example/infra)", 'data-link-ico="github"'],
+  ["[paper](https://arxiv.org/abs/2501.00001)", 'data-link-ico="arxiv"'],
+  ["[wiki](https://en.wikipedia.org/wiki/Swift)", 'data-link-ico="wiki"'],
+  ["[talk](https://youtu.be/dQw4w9WgXcQ)", 'data-link-ico="video"'],
+  ["[post](https://x.com/deepseek_ai/status/1)", 'data-link-ico="x"'],
+  ["[home](https://example.com/)", 'data-link-ico="web"'],
+  ["[file](file:///tmp/app.swift)", 'data-link-ico="code"'],
+  ["[doc](file:///tmp/readme.md)", 'data-link-ico="doc"'],
+  ["[pic](file:///tmp/shot.png)", 'data-link-ico="image"'],
+  ["[dir](file:///tmp/work/)", 'data-link-ico="folder"'],
+];
+for (const [src, want] of iconCases) {
+  assert.ok(md.render(src).includes(want), `expected ${want} in ${md.render(src)}`);
+}
+assert.ok(!md.render("[sec](#intro)").includes("data-link-ico"), "anchor link should not have icon");
+assert.ok(!md.render("[![alt](https://a.com/x.png)](https://a.com)").includes("data-link-ico"), "image-only link should not have icon");
+
+// Diff code blocks overlay source-language syntax highlighting and preserve newlines for Copy.
+const diffMd = "```diff\ndiff --git a/Foo.swift b/Foo.swift\n--- a/Foo.swift\n+++ b/Foo.swift\n@@ -1,2 +1,2 @@\n-let oldVal = 1\n+let newVal = \"ok\"\n```";
+const diffHtml = md.render(diffMd);
+assert.ok(diffHtml.includes('class="md-diff-line is-del"'), "diff should mark deleted line");
+assert.ok(diffHtml.includes('class="md-diff-line is-add"'), "diff should mark added line");
+assert.ok(diffHtml.includes('<span class="tok-kw">let</span>'), "diff should highlight Swift keywords");
+assert.ok(diffHtml.includes('<span class="tok-str">&quot;ok&quot;</span>'), "diff should highlight Swift strings");
+const diffCodeText = textOf(diffHtml.match(/<pre><code>([\s\S]*?)<\/code><\/pre>/)[1]);
+assert.strictEqual(diffCodeText.split("\n").length, 6, "diff copy text should keep all newlines");
+
+const hintDiffHtml = md.render("```diff-ts\n+const ready = true\n```");
+assert.ok(hintDiffHtml.includes('<span class="tok-kw">const</span>'), "diff-ts fence hint should highlight TS");
+
 if (failed) process.exit(1);
-console.log(`markdown cases: ${cases.length + sourceCases.length + 7} passed`);
+console.log(`markdown cases: ${cases.length + sourceCases.length + iconCases.length + 14} passed`);

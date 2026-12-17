@@ -1,21 +1,24 @@
 // The Hub Durable Object: one SQLite database, the runners' WebSockets, the MCP endpoint and the app's API.
 
-import { Board, Refusal, type Row } from "./board";
-import { Mirror, attachAskingWorkers, mergeSessionLists } from "./mirror";
+import { Board, Refusal, type PeerAgent, type Row } from "./board";
+import { Mirror } from "./mirror";
 import { Shared } from "./shared";
 import { AppState } from "./appstate";
+import { Pusher } from "./push";
 import { EventLog } from "./events";
 import { Configs, Conflict, type ConfigFile } from "./configs";
-import { instructions, TOOLS } from "./prompts";
-import { channelOf, retried } from "./text";
+import { instructions, tools } from "./prompts";
+import { channelOf, person, retried, say, setPersonFrom } from "./text";
 import { Telemetry, limitOf, mergeEvents, mergeSummaries } from "./telemetry";
-import { keepersFirst, mergeCalls, mergeDetail, mergeOverview } from "./plugins";
-import { mergeUsage, USAGE_CACHE_MS, type UsagePayload } from "./usage";
+import { keepersFirst, mergeDetail, mergeOverview } from "./plugins";
+import { mergeAgents, mergeUsage, USAGE_CACHE_MS, type UsagePayload } from "./usage";
 import { Artifacts } from "./artifacts";
 import { artifactDirPrefixes, artifactKeys, mimeOf } from "./fspage";
 
 
 const json = (body: unknown, status = 200) => Response.json(body, { status });
+/** The channels page asks to show the person's own posts with ?person=1 (the app still sends ?<person id>=1). */
+const showsPerson = (url: URL) => url.searchParams.get("person") === "1" || url.searchParams.get(person.id) === "1";
 
 /** The tag of the sockets the Worker opens for the app's streams of changes (src/feed.ts). */
 const FEED = "feed";
@@ -28,6 +31,8 @@ const SILENT_MS = 70_000;
 /** What a runner's socket carries across hibernation: whether the machine stays on, and the id of the runner request
  *  whose stream of changes this object follows (src/events.ts). */
 interface RunnerState {
+  /** False after WebSocket upgrade until `hello` + `follow(ws)` finish; undefined on legacy pre-deploy sockets. */
+  ready?: boolean;
   always_on?: boolean;
   events?: number;
   /** The machine new conversations start on (the cloud runtime's hello says so; its name is its own config). */
@@ -43,6 +48,10 @@ const HANDOFF_MS = 15 * 60_000;
 
 /** How long the default machine may be gone before swarmd starts it on demand. */
 const FALLBACK_MS = 3 * 60_000;
+/** Live `/v1/board` snapshot freshness, bounded wait for `/peers`, and max stale fallback age on timeout. */
+const BOARD_LIVE_FRESH_MS = 1_500;
+const BOARD_LIVE_WAIT_MS = 1_500;
+const BOARD_LIVE_STALE_MAX_MS = 30_000;
 /** A runner's message about a request it answers; `z` marks a deflated answer (on its head and each piece of body). */
 type Tunneled = { type: string; id: number; status?: number; headers?: Record<string, string>; data?: string; error?: string; z?: number };
 
@@ -58,6 +67,16 @@ export class Hub implements DurableObject {
   private shared!: Shared;
   private appStateStore?: AppState;
 
+  private pusherStore?: Pusher;
+
+  /** The devices and the notifications sent to them (src/push.ts). */
+  private get pusher(): Pusher {
+    return (this.pusherStore ??= new Pusher(this.ctx.storage.sql as any, this.env.APNS, (kind, data) => {
+      this.trace(kind, data);
+      console.log(kind, JSON.stringify(data));
+    }, this.env.APNS_TOPIC));
+  }
+
   private telemetryStore?: Telemetry;
 
   /** The app's telemetry (src/telemetry.ts). */
@@ -72,15 +91,20 @@ export class Hub implements DurableObject {
     return (this.configsStore ??= new Configs(this.ctx.storage.sql as any));
   }
 
+  /** Emits a Hub-originated event into the unified stream and pushes it to all open app feeds. */
+  private broadcastEvent(event: Record<string, unknown>): void {
+    const text = this.events.emit(event);
+    for (const feed of this.ctx.getWebSockets(FEED)) {
+      try { feed.send(JSON.stringify({ e: text })); } catch { /* the Worker left */ }
+    }
+  }
+
   /** A config file changed: the runners re-read it, the app's open pages are told. */
   private configChanged(file: ConfigFile): void {
     for (const ws of this.runners()) {
       try { ws.send(JSON.stringify({ type: "config", name: file.name, version: file.version })); } catch { /* gone */ }
     }
-    const text = this.events.emit({ type: "config", name: file.name, version: file.version, by: file.by });
-    for (const feed of this.ctx.getWebSockets(FEED)) {
-      try { feed.send(JSON.stringify({ e: text })); } catch { /* the Worker left */ }
-    }
+    this.broadcastEvent({ type: "config", name: file.name, version: file.version, by: file.by });
   }
 
   private eventsStore?: EventLog;
@@ -130,7 +154,9 @@ export class Hub implements DurableObject {
     return out;
   }
 
-  constructor(private ctx: DurableObjectState, private env: { STATE?: R2Bucket } = {}) {
+  constructor(private ctx: DurableObjectState, private env: { APNS?: string; CLOUD?: DurableObjectNamespace; STATE?: R2Bucket; PERSON?: string; APNS_TOPIC?: string } = {}) {
+    // PERSON is "<id>/<name>/<pronoun>/<lang>", the person the board works for (src/text.ts).
+    setPersonFrom(env.PERSON);
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
     this.board = new Board(ctx.storage.sql as any, {
       connected: (machine) => this.taking(machine).length > 0,
@@ -149,6 +175,9 @@ export class Hub implements DurableObject {
       alarm: (at) => {
         ctx.storage.getAlarm().then((set) => (set === null || at < set ? ctx.storage.setAlarm(at) : undefined));
       },
+      onPinsChanged: () => {
+        this.broadcastEvent({ type: "pins" });
+      },
     });
   }
 
@@ -157,12 +186,17 @@ export class Hub implements DurableObject {
     return ws.readyState === undefined || ws.readyState === WS_OPEN;
   }
 
-  /** The runners' sockets; the app's feeds (tag FEED) are not machines. */
-  private runners(): WebSocket[] {
-    return this.ctx.getWebSockets().filter((ws) => this.isOpen(ws) && this.ctx.getTags(ws)[0] !== FEED);
+  /** True once a runner socket is open AND has completed `hello` + `follow` (legacy sockets without `ready` stay ready). */
+  private isReady(ws: WebSocket): boolean {
+    return this.isOpen(ws) && this.state(ws).ready !== false;
   }
 
-  /** A machine's runner socket, unless it is closing/closed or has gone silent: such a socket is ended here, so that nothing waits on it. */
+  /** The runners' sockets; the app's feeds (tag FEED) and pre-hello half-open sockets are excluded. */
+  private runners(): WebSocket[] {
+    return this.ctx.getWebSockets().filter((ws) => this.ctx.getTags(ws)[0] !== FEED && this.isReady(ws));
+  }
+
+  /** A machine's runner socket, unless it is closing/closed, still pre-hello, or has gone silent: closing/silent sockets are ended here. */
   private live(machine: string | undefined): WebSocket | undefined {
     if (!machine) return undefined;
     const sockets = this.ctx.getWebSockets(machine);
@@ -172,6 +206,7 @@ export class Hub implements DurableObject {
         this.ended(ws);
         continue;
       }
+      if (this.state(ws).ready === false) continue;
       const last = this.ctx.getWebSocketAutoResponseTimestamp(ws);
       if (last && Date.now() - last.getTime() > SILENT_MS) {
         this.trace("runner_silent", { machine, ms: Date.now() - last.getTime() });
@@ -218,6 +253,9 @@ export class Hub implements DurableObject {
   private recent: Record<string, unknown>[] = [];
   private usageCache?: { at: number; payload: UsagePayload };
   private usageInFlight?: Promise<Response>;
+  private boardLiveCache = new Map<string, { at: number; data: any }>();
+  private boardLiveAt = 0;
+  private boardLiveInFlight?: Promise<[string, any][]>;
 
   private trace(kind: string, data: Record<string, unknown> = {}): void {
     this.recent.push({ t: Date.now() / 1000, kind, ...data });
@@ -235,22 +273,29 @@ export class Hub implements DurableObject {
     if (next !== null) await this.ctx.storage.setAlarm(next);
   }
 
-  /** Optional fallback hook when the default machine has been offline for FALLBACK_MS. */
+  /** The default machine has been gone for FALLBACK_MS: the same runtime starts as a Cloudflare Container (the
+   *  CLOUD binding; it connects with `?on_demand=1` under the same name) and gives way when the usual one is back. */
   private async fallback(): Promise<void> {
     this.appState.setFallbackAt(undefined);
     const machine = this.appState.defaultMachine();
     if (!machine || this.live(machine)) return;
-    this.trace("fallback_unavailable", { machine });
+    if (!this.env.CLOUD) return this.trace("fallback_unavailable", { machine });
+    this.trace("fallback_start", { machine });
+    try {
+      await (this.env.CLOUD.get(this.env.CLOUD.idFromName(machine)) as unknown as { start(): Promise<unknown> }).start();
+    } catch (e) {
+      this.trace("fallback_failed", { machine, error: String(e) });
+    }
   }
 
   /** A runner socket's attachment. */
   private state(ws: WebSocket): RunnerState {
-    return (ws.deserializeAttachment() as RunnerState | null) ?? {};
+    return (ws.deserializeAttachment?.() as RunnerState | null) ?? {};
   }
 
-  /** A machine's sockets that take new work: open and not handing off. */
+  /** A machine's sockets that take new work: ready (post-hello), open, and not handing off. */
   private taking(machine: string): WebSocket[] {
-    return this.ctx.getWebSockets(machine).filter((ws) => this.isOpen(ws) && !this.state(ws).handoff);
+    return this.ctx.getWebSockets(machine).filter((ws) => this.isReady(ws) && !this.state(ws).handoff);
   }
 
   async fetch(request: Request): Promise<Response> {
@@ -313,6 +358,11 @@ export class Hub implements DurableObject {
     }
     const pair = new WebSocketPair();
     this.ctx.acceptWebSocket(pair[1], [machine]);
+    // Do not treat the newly accepted socket as routable (`live`/`taking`) until the runner sends `hello`
+    // and `follow(ws)` starts its event stream, avoiding tunneling app requests into a half-open socket.
+    try {
+      pair[1].serializeAttachment({ ready: false, on_demand: onDemand } satisfies RunnerState);
+    } catch { /* test mocks without serializeAttachment */ }
     return new Response(null, { status: 101, webSocket: pair[0] });
   }
 
@@ -334,12 +384,13 @@ export class Hub implements DurableObject {
       if (message.type === "hello") {
         this.trace("runner_hello", { machine, busy: (message.busy ?? []).length, always_on: Boolean(message.always_on), default: Boolean(message.default), on_demand: Boolean(message.on_demand) });
         this.usageCache = undefined;
-        ws.serializeAttachment({ always_on: Boolean(message.always_on), default: Boolean(message.default), on_demand: Boolean(message.on_demand) } satisfies RunnerState);
+        ws.serializeAttachment({ ready: false, always_on: Boolean(message.always_on), default: Boolean(message.default), on_demand: Boolean(message.on_demand) } satisfies RunnerState);
         if (message.default) this.appState.setDefaultMachine(machine);
         // A machine that was away while the settings or sections changed takes them again.
         this.ctx.waitUntil(this.giveShared(ws));
-        // Its changes are followed again from where they stopped.
+        // Its changes are followed again from where they stopped, then mark the socket ready for routing.
         this.follow(ws);
+        ws.serializeAttachment({ ...this.state(ws), ready: true } satisfies RunnerState);
       }
       this.board.receive(machine, message);
     }
@@ -363,7 +414,7 @@ export class Hub implements DurableObject {
     for (const [id, tunnel] of this.tunnels) {
       if (tunnel.socket !== ws) continue;
       this.tunnels.delete(id);
-      this.fail(tunnel, "机器离线", 503);
+      this.fail(tunnel, say("机器离线", "machine offline"), 503);
     }
   }
 
@@ -379,29 +430,261 @@ export class Hub implements DurableObject {
    *  request's answer (a cut 200 the app could not read, 2026-12-02). */
   private tunnelId = Date.now() * 1000 + Math.floor(Math.random() * 1000);
 
-  private async v1(request: Request, parts: string[], url: URL): Promise<Response> {
-    // The machine is off, or does not answer: what was copied here can still be read.
-    const filterWorkers = (list: any) => {
-      const workers = this.board.workerSessions();
-      if (!workers.size) return list;
-      const keep = (rows: any) => Array.isArray(rows) ? rows.filter((r) => !workers.has(String(r?.id ?? ""))) : rows;
-      return { ...list, sessions: keep(list.sessions), archived: keep(list.archived) };
+  /** Builds the sidebar session list from Board's authoritative pin tree, enriched with live runner summaries and Mirror fallback. */
+  private buildSessionList(runnerLists: any[], answered: string[], head: number): Row {
+    const summaryById = new Map<string, Row>();
+    for (const list of runnerLists) {
+      if (!Array.isArray(list?.sessions)) continue;
+      for (const row of list.sessions) {
+        const id = typeof row?.id === "string" ? row.id : "";
+        if (id && !summaryById.has(id)) summaryById.set(id, row);
+      }
+    }
+    for (const [id, sum] of this.mirror.allSummaries(answered)) {
+      if (!summaryById.has(id)) summaryById.set(id, sum);
+    }
+
+    const pinned = this.board.pinnedAgents();
+    const subsSet = this.board.subscribedAgents();
+    const wakesMap = this.board.upcomingWakes();
+    const idsBySession = this.board.idsBySession();
+
+    const flatSessions: Row[] = [];
+    const byHost = new Map<string, Row[]>();
+    const topMeta: Row[] = [];
+
+    for (const a of pinned) {
+      const sid = a.session_id ? String(a.session_id) : "";
+      if (!sid) continue;
+      const base = summaryById.get(sid) ?? {};
+      let look: Row = {};
+      try { look = JSON.parse(String(a.look || "{}")); } catch { /* empty */ }
+      const pin = String(a.pin || "none");
+      const pinOrder = Number(a.pin_order) || 0;
+      const pinFolded = pin === "toplevel" ? Boolean(a.pin_folded) : false;
+      const updated = Number(base.updated) || Math.round((Number(a.created) || 0) / 1000);
+      const sortAt = Number(base.sort_at) || updated;
+      const working = typeof base.working === "boolean" ? base.working : Boolean(a.working);
+      const waitingOnYou = Boolean(base.waiting_on_you);
+      const { asking_workers: _aw, pinned_workers: _pw, section: _sec, ...cleanBase } = base;
+      const row: Row = {
+        ...cleanBase,
+        id: sid,
+        title: String(base.title || a.display_name || a.name),
+        cwd: base.cwd ?? a.cwd ?? "~/workspace",
+        source: base.source ?? (String(a.engine || "").startsWith("claude") ? "claude" : String(a.engine || "").startsWith("codex") ? "codex" : "cli"),
+        working,
+        pose: base.pose ?? (working ? "working" : "idle"),
+        waiting_on_you: waitingOnYou,
+        updated,
+        sort_at: sortAt,
+        unread_at: Number(base.unread_at) || 0,
+        read_at: Number(base.read_at) || 0,
+        preview: String(base.preview ?? a.brief_title ?? ""),
+        model: base.model ?? a.model ?? null,
+        shape: base.shape ?? look.shape ?? null,
+        face: base.face ?? look.face ?? null,
+        color: base.color ?? look.color ?? null,
+        pin,
+        pin_order: pinOrder,
+        pin_folded: pinFolded,
+        has_subs: subsSet.has(String(a.name)),
+        next_wake: wakesMap.get(String(a.name))?.at ?? base.next_wake ?? null,
+      };
+      flatSessions.push(row);
+      if (pin === "toplevel") {
+        topMeta.push({ agent: String(a.name), session: sid, pin_order: pinOrder, pin_folded: pinFolded, children: [] });
+      } else if (pin !== "none") {
+        const arr = byHost.get(pin) ?? [];
+        arr.push({ agent: String(a.name), session: sid, pin_order: pinOrder });
+        byHost.set(pin, arr);
+      }
+    }
+
+    for (const t of topMeta) {
+      t.children = byHost.get(t.agent) ?? [];
+    }
+
+    const pins = { toplevel: topMeta };
+    const appPrefs = this.appState.prefs() ?? {};
+    const boot = this.events.boot();
+    return { boot, seq: head, sessions: flatSessions, pins, agents: idsBySession, appPrefs };
+  }
+
+  /** Fetches `/v1/board` across online runners with singleflight dedupe, short fresh cache, and
+   *  last-known-good per-machine snapshot fallback so slow runners never clear live subagents. */
+  private async liveBoard(waitMs = BOARD_LIVE_WAIT_MS): Promise<[string, any][]> {
+    const runners = this.liveRunners();
+    if (!runners.length) return [];
+    const now = Date.now();
+    const cachedSnapshot = (maxAgeMs: number): [string, any][] => {
+      const refNow = Date.now();
+      const out: [string, any][] = [];
+      for (const [name] of runners) {
+        const entry = this.boardLiveCache.get(name);
+        if (entry && refNow - entry.at <= maxAgeMs) out.push([name, entry.data]);
+      }
+      return out;
     };
+    if (this.boardLiveAt > 0 && now - this.boardLiveAt < BOARD_LIVE_FRESH_MS) {
+      const fresh = cachedSnapshot(BOARD_LIVE_FRESH_MS);
+      if (fresh.length === runners.length) return fresh;
+    }
+    if (!this.boardLiveInFlight) {
+      const req = this.askAll("GET", "/v1/board")
+        .then((answers) => {
+          const doneAt = Date.now();
+          for (const [name, data] of answers) {
+            this.boardLiveCache.set(name, { at: doneAt, data });
+          }
+          if (answers.length > 0) this.boardLiveAt = doneAt;
+          return answers;
+        })
+        .finally(() => {
+          if (this.boardLiveInFlight === req) this.boardLiveInFlight = undefined;
+        });
+      this.boardLiveInFlight = req;
+    }
+    const TIMED_OUT = Symbol("board_live_timeout");
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<typeof TIMED_OUT>((resolve) => {
+      timer = setTimeout(() => resolve(TIMED_OUT), waitMs);
+    });
+    const res = await Promise.race([this.boardLiveInFlight, timeout]);
+    if (timer !== undefined) clearTimeout(timer);
+    if (res === TIMED_OUT) {
+      return cachedSnapshot(BOARD_LIVE_STALE_MAX_MS);
+    }
+    const byMachine = new Map<string, any>(res);
+    const merged: [string, any][] = [];
+    const mergedNow = Date.now();
+    for (const [name] of runners) {
+      if (byMachine.has(name)) {
+        merged.push([name, byMachine.get(name)]);
+      } else {
+        const stale = this.boardLiveCache.get(name);
+        if (stale && mergedNow - stale.at <= BOARD_LIVE_STALE_MAX_MS) {
+          merged.push([name, stale.data]);
+        }
+      }
+    }
+    return merged;
+  }
+
+  /** Computes interacted peers for a session, enriched with live runner pose/asking/subagents. */
+  private async sessionPeers(id: string): Promise<PeerAgent[]> {
+    const peers = this.board.peersOf(id);
+    const liveAnswers = await this.liveBoard();
+    const askingSet = new Set<string>();
+    const workingSet = new Set<string>();
+    const poses = new Map<string, string>();
+    const liveSubagents: PeerAgent[] = [];
+    const seenSub = new Set<string>();
+
+    for (const [, data] of liveAnswers) {
+      for (const sid of Array.isArray(data?.asking) ? data.asking : []) askingSet.add(String(sid));
+      for (const sid of Array.isArray(data?.working) ? data.working : []) workingSet.add(String(sid));
+      if (data?.poses && typeof data.poses === "object") {
+        for (const [sid, pose] of Object.entries(data.poses)) poses.set(String(sid), String(pose));
+      }
+      const subs = data?.subagents && typeof data.subagents === "object" ? data.subagents[id] : undefined;
+      if (Array.isArray(subs)) {
+        for (const sub of subs) {
+          const subId = String(sub?.id ?? "");
+          if (!subId || seenSub.has(subId)) continue;
+          seenSub.add(subId);
+          const working = Boolean(sub?.working);
+          liveSubagents.push({
+            name: subId,
+            display_name: String(sub?.title || sub?.name || "Subagent"),
+            brief_title: String(sub?.brief_title || ""),
+            session: subId,
+            state: askingSet.has(subId) ? "asking" : working ? "working" : "idle",
+            pose: String(sub?.pose || (working ? "working" : "idle")),
+            shape: null,
+            face: null,
+            color: null,
+            last_ts: Math.round(Number(sub?.updated) || Date.now() / 1000),
+            direct: true,
+            subagent: true,
+            ...(typeof sub?.since === "number" ? { since: sub.since } : {}),
+            ...(typeof sub?.steps === "number" ? { steps: sub.steps } : {}),
+            ...(typeof sub?.activity === "string" && sub.activity ? { activity: sub.activity } : {}),
+            parent_conversation: String(sub?.parent_conversation || id),
+          });
+        }
+      }
+    }
+
+    for (const p of peers) {
+      if (!p.session) continue;
+      if (askingSet.has(p.session)) {
+        p.state = "asking";
+        p.pose = "asking";
+      } else if (workingSet.has(p.session)) {
+        p.state = "working";
+        p.pose = poses.get(p.session) ?? "working";
+      } else if (poses.has(p.session)) {
+        p.pose = poses.get(p.session)!;
+      }
+    }
+
+    const merged = [...liveSubagents, ...peers];
+    return this.board.orderPeers(merged, this.board.bySession(id)?.name ?? id).slice(0, 200);
+  }
+
+  private async v1(request: Request, parts: string[], url: URL): Promise<Response> {
     const copied = (): Response => {
       if (request.method === "GET" && parts.length === 1 && parts[0] === "sessions") {
-        return json({ ...this.appState.dress({ ...filterWorkers(this.mirror.list()), agents: this.board.idsBySession() }), boot: this.events.boot(), seq: this.events.head() });
+        return json(this.buildSessionList([], [], this.events.head()));
       }
       if (request.method === "GET" && parts.length === 2 && parts[0] === "sessions") {
         const limit = url.searchParams.get("limit");
         const page = this.mirror.page(parts[1], limit ? Number(limit) : null, url.searchParams.get("before"));
         if (page) return json(page);
       }
-      return json({ error: "机器离线" }, 503);
+      return json({ error: say("机器离线", "machine offline") }, 503);
     };
+    if (request.method === "POST" && parts.length === 2 && parts[0] === "pins" && parts[1] === "reorder") {
+      const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+      const res = this.board.reorderPins(body.host ?? "toplevel", body.order ?? []);
+      return json({ ok: true, ...res });
+    }
     if (parts[0] === "sessions" && parts[1] && (parts[2] === "artifacts" || parts[2] === "brain")) {
       return this.sessionArtifacts(request, parts[1], parts, url, copied);
     }
-    if ((parts[0] === "sessions" || parts[0] === "swarms" || parts[0] === "requests") && parts[1]) {
+    if (request.method === "GET" && parts[0] === "sessions" && parts[1] && parts.length === 3 && parts[2] === "peers") {
+      const peers = await this.sessionPeers(parts[1]);
+      return json({ peers });
+    }
+    // The model picker's other account or engine. A board agent changes through the board, which drives its turns
+    // (an account switched only on the runner would be switched back by the next turn); a conversation that is no
+    // agent switches account on its runner, which refuses another engine family.
+    if (request.method === "POST" && parts[0] === "sessions" && parts[1] && parts.length === 3 && parts[2] === "engine") {
+      const sid = parts[1];
+      const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+      const engine = String(body.engine ?? "").trim(), model = String(body.model ?? "").trim();
+      if (!engine || !model) return json({ error: "engine and model are required" }, 400);
+      const a = this.board.bySession(sid);
+      if (a) return json(this.board.setModel(String(a.name), `${engine}/${model}`));
+      const fwd = new URL(url.toString());
+      fwd.pathname = `/v1/sessions/${encodeURIComponent(sid)}/model`;
+      fwd.search = "";
+      const req = new Request(fwd.toString(), { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ model, engine }) });
+      return this.one(req, sid, fwd, copied);
+    }
+    if (request.method === "POST" && parts[0] === "sessions" && parts[1] && parts.length === 3 && parts[2] === "kill") {
+      const sid = parts[1];
+      const a = this.board.bySession(sid) ?? this.board.agent(sid);
+      const res = a ? this.board.kill(a) : { ok: true, cleared: { subs: 0, later: 0, inbox: 0 } };
+      // Also forward cancel to owning runner so any non-board / in-flight turn stops immediately.
+      const cancelUrl = new URL(url.toString());
+      cancelUrl.pathname = `/v1/sessions/${encodeURIComponent(a?.session_id ? String(a.session_id) : sid)}/cancel`;
+      cancelUrl.search = "";
+      await this.one(new Request(cancelUrl.toString(), { method: "POST" }), a?.session_id ? String(a.session_id) : sid, cancelUrl, () => json({ ok: true })).catch(() => undefined);
+      return json(res);
+    }
+    if ((parts[0] === "sessions" || parts[0] === "requests") && parts[1]) {
       const response = await this.one(request, parts[1], url, copied);
       if (request.method === "GET" && parts[0] === "sessions" && parts.length === 2 && response.ok && !response.headers.get("X-Agentix-Machine") && this.env.STATE) {
         const page: any = await response.json().catch(() => null);
@@ -413,13 +696,10 @@ export class Hub implements DurableObject {
       }
       return response;
     }
-    // The app's settings and sections are kept and checked here, then written on every machine; the rest of the
-    // settings are files every machine shares, read and written on any one (`control`).
-    if (request.method === "POST" && parts.length === 1 && (parts[0] === "prefs" || parts[0] === "sections")) {
+    if (request.method === "POST" && parts.length === 1 && parts[0] === "prefs") {
       const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
-      const answer = parts[0] === "prefs" ? this.appState.setPrefs(body) : { sections: this.appState.setSections(body) };
-      // A rename also moves the conversations filed under it, which each machine does for its own.
-      await this.toEveryMachine(`/v1/${parts[0]}`, parts[0] === "prefs" ? answer : body.rename ? body : answer);
+      const answer = this.appState.setPrefs(body);
+      await this.toEveryMachine("/v1/prefs", answer);
       return json(answer);
     }
     if (parts.length === 1 && parts[0] === "control" && (request.method === "GET" || request.method === "POST")) {
@@ -430,13 +710,35 @@ export class Hub implements DurableObject {
     if (parts[0] === "telemetry") return this.telemetryApi(request, parts, url);
     if (parts[0] === "plugins") return this.pluginsApi(request, parts, url);
     if (request.method === "GET" && parts.length === 1 && parts[0] === "usage") return this.usageApi(copied);
+    if (request.method === "GET" && parts.length === 2 && parts[0] === "usage" && parts[1] === "agents") {
+      const days = Math.min(14, Math.max(1, Number(url.searchParams.get("days")) || 7));
+      const answers = await this.askAll("GET", `/v1/usage/agents?days=${days}`);
+      return json({ days, agents: mergeAgents(answers.map(([, a]) => a.agents ?? [])) });
+    }
+    // Runtime > Processes: each online machine's own snapshot, named by the machine.
+    if (request.method === "GET" && parts.length === 1 && parts[0] === "processes") {
+      const answers = await this.askAll("GET", "/v1/processes");
+      return json({ machines: answers.map(([machine, a]) => ({ ...a, machine })) });
+    }
     if (request.method === "POST" && parts.length === 1 && parts[0] === "reports") return this.report(request, url, copied);
     if (request.method === "GET" && parts.length === 1 && parts[0] === "events") return this.feed(request, url);
+    if (request.method === "GET" && parts.length === 1 && parts[0] === "search") {
+      const q = (url.searchParams.get("q") || "").trim();
+      const limit = Math.min(50, Math.max(1, Number(url.searchParams.get("limit")) || 20));
+      const hits = q ? this.mirror.search(q, limit) : [];
+      return json({ hits });
+    }
     if (parts[0] === "configs") return this.configsApi(request, parts, url);
-    // Remote push notifications (APNs) are omitted in the public snapshot; accept registration as a no-op.
+    // Push device tokens live in swarmd (`push.ts`); runners hand pushes here via /sync/push.
     if (parts[0] === "devices" && parts[1] === "push") {
-      if (request.method === "POST" && parts.length === 2) return json({ ok: true });
-      if (request.method === "DELETE" && parts.length === 3) return json({ ok: true, removed: true });
+      if (request.method === "POST" && parts.length === 2) {
+        this.pusher.register((await request.json().catch(() => ({}))) as Record<string, unknown>);
+        return json({ ok: true });
+      }
+      if (request.method === "DELETE" && parts.length === 3) {
+        this.pusher.forget(parts[2]);
+        return json({ ok: true, removed: true });
+      }
     }
     // Anything not about one conversation (a new conversation, settings) goes to the main machine.
     const online = (machine: string) => this.live(machine);
@@ -464,7 +766,33 @@ export class Hub implements DurableObject {
       socket = this.newSocket() ?? socket;
       const rewritten = new TextEncoder().encode(JSON.stringify({ ...body, cwd: "~/workspace" }));
       const response = await this.carry(socket, "POST", url.pathname + url.search, request.headers.get("Content-Type") || "application/json", rewritten, copied);
-      if (response.ok) this.appState.setLastMachine(this.ctx.getTags(socket)[0]);
+      if (response.ok) {
+        const machine = this.ctx.getTags(socket)[0];
+        this.appState.setLastMachine(machine);
+        // Manual App creation (no `agent` param): immediately adopt & pin at `toplevel` tail.
+        if (!body.agent) {
+          const made: any = await response.json().catch(() => null);
+          const sid = typeof made?.session?.id === "string" ? made.session.id : "";
+          if (sid) {
+            const rawEng = typeof body.engine === "string"
+              ? body.engine
+              : (made.session.engine === "claude" ? "claude-code" : made.session.engine === "codex" ? "codex" : "antigravity");
+            const adopted = this.board.adopt(machine, {
+              session_id: sid,
+              cwd: "~/workspace",
+              engine: rawEng,
+              model: typeof made.session.model === "string" ? made.session.model : "",
+              pin: "toplevel",
+            });
+            const ag = this.board.agent(String(adopted.name));
+            made.agent = String(adopted.name);
+            made.session.pin = "toplevel";
+            made.session.pin_order = Number(ag?.pin_order) || 0;
+            made.session.pin_folded = false;
+          }
+          return json(made ?? {}, response.status);
+        }
+      }
       return response;
     }
     const carry = (to: WebSocket, path = url.pathname + url.search) => this.carry(to, request.method, path, request.headers.get("Content-Type"), sent, copied);
@@ -480,14 +808,13 @@ export class Hub implements DurableObject {
     }
     if (request.method !== "GET" || parts.length !== 1 || parts[0] !== "sessions") return carry(socket);
 
-    // The conversation list covers every online machine, merged with mirrored copies for offline ones.
+    // The conversation list asks every online machine for all non-subagent summaries, then projects Board's pin tree.
     const main = this.ctx.getTags(socket)[0];
     const names = [main, ...new Set(this.runners().map((ws) => this.ctx.getTags(ws)[0]).filter((name) => name !== main && this.live(name)))];
-    // Taken before asking: a change the answers may or may not include comes again on the stream after it.
     const head = this.events.head();
     const late = new Promise<null>((resolve) => setTimeout(() => resolve(null), 5000));
-    const answers = await Promise.all(names.map((name, i) => (i === 0 ? carry(socket!) : Promise.race([carry(online(name)!), late]))));
-    // Every machine alike: one that did not answer (the main one too) has its conversations as copied here.
+    const listPath = "/v1/sessions?all=1";
+    const answers = await Promise.all(names.map((name, i) => (i === 0 ? carry(socket!, listPath) : Promise.race([carry(online(name)!, listPath), late]))));
     const lists: any[] = [];
     const answered: string[] = [];
     for (const [i, answer] of answers.entries()) {
@@ -498,11 +825,7 @@ export class Hub implements DurableObject {
       lists.push(await answer.json());
       answered.push(names[i]);
     }
-    const copies = this.mirror.list(answered);
-    const list = this.appState.dress(filterWorkers(attachAskingWorkers(mergeSessionLists(lists[0] ?? copies, lists.slice(1), copies), lists)));
-    // The board id of every conversation that is an agent: what the app's Copy ID copies.
-    list.agents = this.board.idsBySession();
-    return json({ ...list, boot: this.events.boot(), seq: head });
+    return json(this.buildSessionList(lists, answered, head));
   }
 
   /** The app's stream of changes (`GET /v1/events?since=&boot=`), every machine's in this object's numbering. The
@@ -611,7 +934,7 @@ export class Hub implements DurableObject {
   /** Every online runner's JSON answer to one request, in `liveRunners` order; one that fails or takes over 8 s is
    *  left out. */
   private async askAll(method: string, path: string, sent = new Uint8Array(), type: string | null = null): Promise<[string, any][]> {
-    const offline = () => json({ error: "机器离线" }, 503);
+    const offline = () => json({ error: say("机器离线", "machine offline") }, 503);
     const late = () => new Promise<null>((resolve) => setTimeout(() => resolve(null), 8000));
     const answers = await Promise.all(this.liveRunners().map(([name, ws]) => Promise.race([
       this.carry(ws, method, path, type, sent, offline)
@@ -670,7 +993,7 @@ export class Hub implements DurableObject {
    *  stays on; a switch is flipped on every machine. */
   private async pluginsApi(request: Request, parts: string[], url: URL): Promise<Response> {
     const path = url.pathname + url.search;
-    const none = () => json({ error: "机器离线" }, 503);
+    const none = () => json({ error: say("机器离线", "machine offline") }, 503);
     if (request.method === "GET" && parts.length === 2 && parts[1] === "overview") {
       return json({ plugins: mergeOverview((await this.askAll("GET", path)).map(([m, a]) => [m, a.plugins ?? []])) });
     }
@@ -682,10 +1005,6 @@ export class Hub implements DurableObject {
         if (response.ok) return response;
       }
       return response ?? none();
-    }
-    if (request.method === "GET" && parts.length === 3 && parts[2] === "calls") {
-      const limit = Math.max(1, Math.min(Number(url.searchParams.get("limit")) || 50, 200));
-      return json({ calls: mergeCalls((await this.askAll("GET", path)).map(([m, a]) => [m, a.calls ?? []]), limit) });
     }
     if (request.method === "GET" && parts.length === 2) {
       const merged = mergeDetail(await this.askAll("GET", path));
@@ -735,7 +1054,7 @@ export class Hub implements DurableObject {
       `Report: ${machine}:${saved.path}/ (read timeline.txt first, then screenshot.jpg; report.json has everything)`,
     ];
     // Addressed to bug-watch so a report wakes it at once (a channel wait alone missed #43–#45).
-    this.board.post("agentix", "app-bugs", `App bug：${note.split("\n")[0].slice(0, 40) || "没有备注"}`, lines.join("\n"), ["bug-watch"]);
+    this.board.post("agentix", "app-bugs", `App bug：${note.split("\n")[0].slice(0, 40) || say("没有备注", "no note")}`, lines.join("\n"), ["bug-watch"]);
     return json(saved);
   }
 
@@ -964,12 +1283,18 @@ export class Hub implements DurableObject {
           const data: any = await response.json().catch(() => null);
           if (data && Array.isArray(data.artifacts)) {
             if (!data.artifacts.length && this.env.STATE) {
-              const r2Arts = await this.artifacts.listArtifacts(id, keys);
+              const r2Arts = await this.artifacts.listArtifacts(id, keys, this.mirror.sessionItems(id));
               if (r2Arts.length) {
                 return json({ boot: this.events.boot(), seq: this.events.head(), session: id, artifacts: r2Arts });
               }
             }
             this.artifacts.mergeApprovals(id, data.artifacts);
+            const artMachine = response.headers.get("X-Agentix-Machine");
+            if (artMachine) {
+              for (const art of data.artifacts) {
+                if (art && typeof art === "object" && art.path && !art.machine) art.machine = artMachine;
+              }
+            }
             return new Response(JSON.stringify(data), { status: response.status, statusText: response.statusText, headers: response.headers });
           }
           return new Response(JSON.stringify(data ?? {}), { status: response.status, statusText: response.statusText, headers: response.headers });
@@ -978,7 +1303,7 @@ export class Hub implements DurableObject {
         await response.body?.cancel();
       }
       if (!this.env.STATE) return copied();
-      return this.artifacts.listResponse(id, keys, this.events.boot(), this.events.head());
+      return this.artifacts.listResponse(id, keys, this.events.boot(), this.events.head(), this.mirror.sessionItems(id));
     }
 
     // GET /v1/sessions/<id>/artifacts/<rel...>
@@ -1018,33 +1343,103 @@ export class Hub implements DurableObject {
 
   /** A request about one conversation, to the machine that has it. The board, the copies and the last answer say which
    *  one that is; when none knows (a conversation just started on another machine) or that machine says 404, the
-   *  others are asked in turn. */
+   *  others are asked in turn. When no online machine has it (either all are offline or every online runner answers
+   *  404), mirrored sessions fall back to Mirror (read-only transcript/item reads, plus local organize/read updates). */
   private async one(request: Request, id: string, url: URL, copied: () => Response): Promise<Response> {
     const hint = this.board.machineOf(id) ?? this.found.get(id) ?? this.mirror.owner(id);
     const order = [...new Set([hint, ...this.mirror.machines(), ...this.runners().map((ws) => this.ctx.getTags(ws)[0])])];
     const sockets = order.map((name) => this.live(name ?? undefined)).filter((ws): ws is WebSocket => !!ws);
-    if (!sockets.length) return copied();
     const sent = request.body ? new Uint8Array(await request.arrayBuffer()) : new Uint8Array();
-    if (request.method === "POST" && url.pathname.endsWith("/organize")) {
-      const change = JSON.parse(new TextDecoder().decode(sent) || "{}");
-      if ("pinned" in change) this.board.pinConversation(id, change.pinned);
-      this.board.restyleConversation(id, change);
-      if (typeof change.archived === "boolean") {
-        const state = this.board.archiveConversation(id, change.archived);
-        if (state === "pending" && Object.keys(change).every((k) => k === "archived" || k === "pinned")) {
-          return json({ ok: true, archive_pending: true });
+    const parts = url.pathname.split("/").filter(Boolean).map(decodeURIComponent);
+    const isSession = parts[0] === "v1" && parts[1] === "sessions" && parts[2] === id;
+
+    let organizeChange: Row | undefined;
+    let forwardSent: Uint8Array = sent;
+    if (request.method === "POST" && isSession && parts.length === 4 && parts[3] === "organize") {
+      try {
+        const parsed = JSON.parse(new TextDecoder().decode(sent) || "{}");
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) organizeChange = parsed;
+      } catch { /* fall through to runner validation */ }
+      if (organizeChange) {
+        const ensureAgent = (): Row => {
+          const existing = this.board.bySession(id);
+          if (existing) return existing;
+          const owner = hint ?? this.appState.defaultMachine() ?? "external";
+          const adopted = this.board.adopt(owner, { session_id: id });
+          return this.board.agent(String(adopted.name))!;
+        };
+        let placement: Row | undefined;
+        if ("pin" in organizeChange) {
+          const target = organizeChange.pin;
+          const isUnpin = target === null || target === undefined || String(target).trim().toLowerCase() === "none" || String(target).trim() === "";
+          const ag = isUnpin ? this.board.bySession(id) : ensureAgent();
+          if (ag) {
+            const ord = typeof organizeChange.pin_order === "number" ? organizeChange.pin_order : undefined;
+            this.board.setPin(String(ag.name), isUnpin ? "none" : target, ord);
+          }
+        } else if (organizeChange.pin_default === true) {
+          const { pin, pin_order } = this.board.pinByCreator(ensureAgent());
+          placement = { pin, pin_order };
+        }
+        if ("pin_folded" in organizeChange) {
+          const ag = this.board.bySession(id);
+          if (ag) this.board.setPinFolded(String(ag.name), Boolean(organizeChange.pin_folded));
+        }
+
+        const passthrough: Row = {};
+        for (const k of ["title", "shape", "face", "color"] as const) {
+          if (k in organizeChange) passthrough[k] = organizeChange[k];
+        }
+        if (Object.keys(passthrough).length) {
+          this.board.restyleConversation(id, passthrough);
+          forwardSent = new TextEncoder().encode(JSON.stringify(passthrough));
+          organizeChange = passthrough;
+        } else {
+          // Pin/fold/deprecated-only organize handled authoritatively in Hub DO.
+          return json({ ok: true, ...placement });
         }
       }
     }
-    if (request.method === "POST" && url.pathname.endsWith("/messages")) {
-      this.board.cancelPendingArchive(id);
+    if (request.method === "POST" && isSession && parts.length === 4 && parts[3] === "messages") {
+      this.board.clearStopped(id);
     }
-    if (request.method === "POST" && url.pathname.endsWith("/cancel")) {
+    if (request.method === "POST" && isSession && parts.length === 4 && parts[3] === "cancel") {
       this.board.markStopped(id);
     }
+
+    const mirrorFallback = (fallbackResponse?: Response): Response => {
+      if (isSession && request.method === "GET" && parts.length === 3) {
+        const limit = url.searchParams.get("limit");
+        const page = this.mirror.page(id, limit ? Number(limit) : null, url.searchParams.get("before"));
+        if (page) return json(page);
+      }
+      if (isSession && request.method === "GET" && parts.length === 5 && parts[3] === "items") {
+        const item = this.mirror.item(id, parts[4]);
+        if (item) return json({ item });
+      }
+      if (isSession && request.method === "POST" && parts.length === 4 && parts[3] === "organize" && this.mirror.owner(id)) {
+        if (!organizeChange) return json({ error: "invalid json" }, 400);
+        this.mirror.organize(id, organizeChange);
+        this.broadcastEvent({ type: "list" });
+        return json({ ok: true });
+      }
+      if (isSession && request.method === "POST" && parts.length === 4 && parts[3] === "read" && this.mirror.owner(id)) {
+        const res = this.mirror.markRead(id);
+        if (res) {
+          if (res.changed) this.broadcastEvent({ type: "list" });
+          return json({ ok: true, session_id: id, read_at: res.read_at });
+        }
+      }
+      const owner = this.mirror.owner(id);
+      if (owner && !this.live(owner)) return copied();
+      return fallbackResponse ?? copied();
+    };
+
+    if (!sockets.length) return mirrorFallback();
+
     let response: Response | undefined;
     for (const [i, socket] of sockets.entries()) {
-      response = await this.carry(socket, request.method, url.pathname + url.search, request.headers.get("Content-Type"), sent, copied);
+      response = await this.carry(socket, request.method, url.pathname + url.search, request.headers.get("Content-Type"), forwardSent, copied);
       if (response.status !== 404) {
         const machine = this.ctx.getTags(socket)[0];
         this.found.set(id, machine);
@@ -1058,10 +1453,12 @@ export class Hub implements DurableObject {
         }
         return withMachine(response, machine);
       }
-      // The last 404 is the answer; its body must still be readable ("Body has already been used", 2026-12-02).
+      // The last 404 stays readable if mirrorFallback returns it ("Body has already been used", 2026-12-02).
       if (i < sockets.length - 1) await response.body?.cancel();
     }
-    return response!;
+    const fallback = mirrorFallback(response);
+    if (fallback !== response) await response?.body?.cancel();
+    return fallback;
   }
 
   /** One request made to a machine's runner; the answer streams back as it arrives. */
@@ -1196,13 +1593,18 @@ export class Hub implements DurableObject {
       }
       return json({ ok: true });
     }
-    if (request.method === "POST" && parts[0] === "push") return json({ sent: 0, devices: 0 });
+    if (request.method === "POST" && parts[0] === "push") {
+      const pushBody = (await request.json()) as any;
+      if (pushBody?.push_type === "alert" && pushBody?.session && !this.board.notifiableBySession(String(pushBody.session))) {
+        const badge = this.pusher.badge(machine, pushBody.badge);
+        this.trace("push_suppressed_unpinned", { machine, session: pushBody.session });
+        return json({ sent: 0, devices: 0, suppressed: true, badge });
+      }
+      return json(await this.pusher.send(machine, pushBody));
+    }
     if (request.method === "POST" && parts[0] === "configs" && parts[1] && parts[2] === "status") {
       this.configs.report(parts[1], machine, await request.json());
-      const text = this.events.emit({ type: "config_status", name: parts[1], machine });
-      for (const feed of this.ctx.getWebSockets(FEED)) {
-        try { feed.send(JSON.stringify({ e: text })); } catch { /* the Worker left */ }
-      }
+      this.broadcastEvent({ type: "config_status", name: parts[1], machine });
       return json({ ok: true });
     }
     if (request.method === "GET" && parts[0] === "configs" && parts[1]) return json(this.configs.get(parts[1]) ?? { error: `no config named ${parts[1]}` }, this.configs.get(parts[1]) ? 200 : 404);
@@ -1222,7 +1624,11 @@ export class Hub implements DurableObject {
     const message = (await request.json()) as { id?: unknown; method: string; params?: any };
     let session = request.headers.get("Mcp-Session-Id") ?? "";
     if (message.id === undefined || message.id === null) return new Response(null, { status: 202 });
-    const meta = message.params?._meta ?? {};
+    const meta: Record<string, unknown> = { ...(message.params?._meta ?? {}) };
+    const hdrSession = request.headers.get("X-Agentix-Session")?.trim();
+    if (hdrSession && !meta["agentix/session_id"]) meta["agentix/session_id"] = hdrSession;
+    const hdrNonce = request.headers.get("X-Agentix-Nonce")?.trim();
+    if (hdrNonce && !meta["agentix/nonce"]) meta["agentix/nonce"] = hdrNonce;
     const headers: Record<string, string> = {};
     if (message.method === "initialize") {
       session = [...crypto.getRandomValues(new Uint8Array(16))].map((b) => b.toString(16).padStart(2, "0")).join("");
@@ -1244,7 +1650,7 @@ export class Hub implements DurableObject {
       case "ping":
         return reply({});
       case "tools/list":
-        return reply({ tools: TOOLS });
+        return reply({ tools: tools() });
       case "tools/call": {
         if (!me) {
           const conversation = String(meta["antigravity.google/conversation_id"] ?? meta["agentix/session_id"] ?? "");
@@ -1281,7 +1687,7 @@ export class Hub implements DurableObject {
       const file = this.configs.put(name, body, agent, typeof args.version === "number" ? args.version : undefined);
       if (file.version === before) return { text: `${name} is unchanged (version ${file.version}).`, isError: false };
       this.configChanged(file);
-      return { text: `${name} is now version ${file.version}; the machines and the app were told.`, isError: false };
+      return { text: `${name} is now version ${file.version}; the machines and ${person.name}'s app were told.`, isError: false };
     } catch (e) {
       return { text: e instanceof Refusal ? e.message : `could not write it: ${(e as Error).message}`, isError: true };
     }
@@ -1324,12 +1730,9 @@ export class Hub implements DurableObject {
     if (!socket) return body ? offline() : json({ settings: this.appState.rows(), offline: true });
     const response = await this.carry(socket, body ? "POST" : "GET", "/v1/control", body ? "application/json" : null, sent, offline);
     if (body || !response.ok) return response;
-    // An older runner lists the app's settings and sections too, from its own copy: this object's take their place,
-    // after the Agents group.
     const theirs = (((await response.json().catch(() => ({}))) as Row).settings ?? []) as Row[];
-    const rest = theirs.filter((r) => r.group !== "App" && !AppState.owns(String(r.key)));
-    const agents = rest.filter((r) => r.group === "Agents");
-    return json({ settings: [...agents, ...this.appState.rows(), ...rest.filter((r) => r.group !== "Agents")] });
+    const agents = theirs.filter((r) => r.group === "Agents");
+    return json({ settings: [...agents, ...this.appState.rows(), ...theirs.filter((r) => r.group !== "Agents")] });
   }
 
   /** The board's `settings` tool: `/v1/control`, put in words. */
@@ -1373,9 +1776,7 @@ export class Hub implements DurableObject {
     };
     try {
       const prefs = this.appState.prefs();
-      const sections = this.appState.sections();
       if (prefs) await send("/v1/prefs", prefs);
-      if (sections) await send("/v1/sections", { sections });
     } catch { /* it left again; the next hello brings it */ }
   }
 
@@ -1398,8 +1799,17 @@ export class Hub implements DurableObject {
       if (this.board.isRetired(conversation)) return undefined;
       return bind(await this.adoptConversation({ conversation_id: conversation }, act, conversation));
     }
-    const toolUse = String(meta["claudecode/toolUseId"] ?? "");
+    const nonce = String(meta["agentix/nonce"] ?? "");
     const held = bound?.agent ? this.board.agent(String(bound.agent)) : undefined;
+    if (nonce) {
+      if (held && held.machine !== "external") return held;
+      const found = await retried(() => this.adoptConversation({ nonce }, act), held || !act ? [] : [200, 500, 1500]);
+      if (found) return bind(found);
+      const now = session ? sql.exec("SELECT agent FROM mcp_sessions WHERE id = ?", session).toArray()[0] : undefined;
+      const peer = now?.agent ? this.board.agent(String(now.agent)) : undefined;
+      if (peer && peer.machine !== "external") return peer;
+    }
+    const toolUse = String(meta["claudecode/toolUseId"] ?? "");
     // A session held by an outside agent is asked again while its calls name a tool call: a Claude Code worker's
     // first call can come before its runner has seen the new transcript, and that session used to stay an outside
     // agent for good, its progress and posts going to an offline stranger (2026-12-01).
@@ -1422,7 +1832,7 @@ export class Hub implements DurableObject {
     if (held) return held;
     if (!act || !session) return undefined;
     // Nothing names a conversation: an outside client, an agent for as long as its MCP session lasts. It is shown by
-    // the client's own name ("Work-Macbook CLI", "claude-ai"), not by its random id, which reads like an agent's
+    // the client's own name ("the user-Work-Macbook CLI", "claude-ai"), not by its random id, which reads like an agent's
     // (fisif, 2026-12-03).
     const client = String(bound?.client || "external");
     const made = this.board.adopt("external", { engine: client, display_name: String(bound?.title || client) });
@@ -1431,7 +1841,7 @@ export class Hub implements DurableObject {
 
   /** Asks the machines whose conversation this is (by its id, or by a tool call in it) and puts it on the board, as
    *  the agent a runner started it for or (`create`) a new top-level agent. */
-  private async adoptConversation(ask: { conversation_id?: string; tool_use_id?: string }, create: boolean, fallback?: string): Promise<Record<string, any> | undefined> {
+  private async adoptConversation(ask: { conversation_id?: string; tool_use_id?: string; nonce?: string }, create: boolean, fallback?: string): Promise<Record<string, any> | undefined> {
     const found = await this.whose(ask);
     const sid = found?.session_id ?? fallback;
     if (!sid) return undefined;
@@ -1458,7 +1868,7 @@ export class Hub implements DurableObject {
   private askId = 0;
 
   /** The first machine that knows the conversation answers; none within four seconds is no answer. */
-  private whose(ask: { conversation_id?: string; tool_use_id?: string }): Promise<{ machine: string; session_id: string; cwd?: string; engine?: string; model?: string; agent?: string } | undefined> {
+  private whose(ask: { conversation_id?: string; tool_use_id?: string; nonce?: string }): Promise<{ machine: string; session_id: string; cwd?: string; engine?: string; model?: string; agent?: string } | undefined> {
     const sockets = this.runners();
     if (!sockets.length) return Promise.resolve(undefined);
     const id = ++this.askId;
@@ -1488,9 +1898,6 @@ export class Hub implements DurableObject {
 
   private async api(request: Request, parts: string[], url: URL): Promise<Response> {
     const body: any = request.method === "POST" ? JSON.parse((await request.text()) || "{}") : null;
-    if (request.method === "POST" && parts.length === 2 && parts[0] === "agents" && parts[1] === "archive-batch") {
-      return json(this.board.adminArchiveBatch(Array.isArray(body?.names) ? body.names : []));
-    }
     const route = `${request.method} ${parts[0]}${parts.length > 1 ? "/*" : ""}${parts[2] ? `/${parts[2]}` : ""}`;
     const agent = () => this.board.agent(parts[1]) ?? (() => { throw new Refusal(`no agent named ${parts[1]}`); })();
     switch (route) {
@@ -1512,14 +1919,16 @@ export class Hub implements DurableObject {
       case "POST agents/*/stop":
         this.board.stop(agent());
         return json({ ok: true });
+      case "POST agents/*/kill":
+        return json(this.board.kill(agent()));
       case "POST agents/*/call":
         return json(this.board.call(agent(), body.tool, body.args ?? {}));
       case "GET agents/*/steps":
         return json(this.board.conversation(agent().name, Number(url.searchParams.get("from") ?? 0)));
       case "GET posts":
-        return json(this.board.feed(channelOf(url.searchParams.get("channel") ?? "") ?? "", Number(url.searchParams.get("since") ?? 0), Number(url.searchParams.get("limit") ?? 0), Number(url.searchParams.get("before") ?? 0), url.searchParams.get("user") === "1"));
+        return json(this.board.feed(channelOf(url.searchParams.get("channel") ?? "") ?? "", Number(url.searchParams.get("since") ?? 0), Number(url.searchParams.get("limit") ?? 0), Number(url.searchParams.get("before") ?? 0), showsPerson(url)));
       case "GET channels":
-        return json(this.board.channels(Math.min(24 * 30, Math.max(1, Number(url.searchParams.get("hours") ?? 24))), url.searchParams.get("user") === "1"));
+        return json(this.board.channels(Math.min(24 * 30, Math.max(1, Number(url.searchParams.get("hours") ?? 24))), showsPerson(url)));
     }
     return json({ error: "not found" }, 404);
   }
@@ -1535,7 +1944,7 @@ function settingLine(row: any, whole: boolean): string {
 
 /** A value as the model sent it: a string such as "true", "1.16" or ["Work"] is read as JSON, except for text settings. */
 function settingValue(key: string, value: unknown): unknown {
-  if (typeof value !== "string" || key === "instructions" || key.startsWith("instructions:") || key.startsWith("rule:")) return value;
+  if (typeof value !== "string" || key === "instructions" || key.startsWith("instructions:") || key.startsWith("rule:") || key.startsWith("claude-rule:") || key.startsWith("codex-rule:")) return value;
   try { return JSON.parse(value); } catch { return value; }
 }
 

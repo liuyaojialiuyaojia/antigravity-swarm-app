@@ -409,7 +409,7 @@ final class Nav {
             }
         }
     }
-    /// Wiki or Environment, from the rows at the top of the chat list; a chat replaces it.
+    /// Wiki, Environment or Channels, from the rows at the top of the chat list; a chat replaces it.
     var page: Page? {
         didSet {
             if page != oldValue {
@@ -423,8 +423,42 @@ final class Nav {
     var step: StepRef?
     /// Persistent web view for the root detail area (Home and root chats) so switching threads never reloads.
     @ObservationIgnored let rootHost = ChatWebHost()
+    /// True while either chat web view is actively recording voice input (routes Return to stop recording).
+    var isVoiceRecording = false
     enum Drawer: Equatable {
         case none, threads, swarm
+    }
+
+    /// One-shot focus request consumed by `PaneOverviewView` to scroll to and highlight a section.
+    struct OverviewFocus: Equatable, Sendable {
+        enum Section: String, Hashable, Sendable {
+            case progress
+        }
+        let id: UUID
+        let sessionID: String
+        let section: Section
+
+        init(sessionID: String, section: Section) {
+            self.id = UUID()
+            self.sessionID = sessionID
+            self.section = section
+        }
+    }
+
+    var overviewFocus: OverviewFocus?
+
+    func openOverview(for sessionID: String? = nil, focus: OverviewFocus.Section? = nil) {
+        if split {
+            showAgent(.members)
+        } else {
+            dismissKeyboard()
+            pane = .members
+            withAnimation(Self.slide) { drawer = .swarm }
+        }
+        if let focus {
+            let target = (sessionID?.isEmpty == false ? sessionID! : (active ?? ""))
+            overviewFocus = OverviewFocus(sessionID: target, section: focus)
+        }
     }
 
     var drawer: Drawer = .none {
@@ -493,7 +527,10 @@ final class Nav {
 
     /// iPad and Mac: a swarm's members sit in a pane beside the conversation instead of a sheet.
     var split = false {
-        didSet { if split != oldValue { syncPaneHostVisibility() } }
+        didSet {
+            if !split { pendingSplit = nil }
+            if split != oldValue { syncPaneHostVisibility() }
+        }
     }
     var showPane = true {
         didSet {
@@ -579,8 +616,12 @@ final class Nav {
         if drawer == .swarm {
             pane = page
         } else {
-            pane = page
-            withAnimation(Nav.slide) { drawer = .swarm }
+            // A separate pane update can mount the member while the drawer is still
+            // offscreen. Publish both in one slide, keeping the chat under the new page.
+            withAnimation(Nav.slide) {
+                pane = page
+                drawer = .swarm
+            }
         }
     }
 
@@ -631,6 +672,8 @@ final class Nav {
             }
         }
     }
+    /// A restored full-width pane would hide the newly selected conversation.
+    var paneCoversMain = false
     /// Set by `SplitDetail`: the agent column and the content are side by side right now.
     var threeColumns = false {
         didSet { if threeColumns != oldValue { syncPaneHostVisibility() } }
@@ -712,22 +755,36 @@ final class Nav {
     var paneHost: ChatWebHost {
         if let existing = _paneHost { return existing }
         let created = ChatWebHost()
+        created.onVoiceRecordingChanged = { [weak self] _ in self?.syncVoiceRecordingState() }
+        created.onTranscriptReady = { [weak self] in self?.revealSplitIfReady() }
         _paneHost = created
         return created
     }
     var loadedPaneHost: ChatWebHost? { _paneHost }
 
-    /// Pooled lazy web hosts for the Board pane and Artifact viewer so switching
-    /// views never creates or leaks extra `WKWebView` / WebContent processes.
-    @ObservationIgnored private var _boardHost: BoardWebHost?
-    var boardHost: BoardWebHost {
-        if let existing = _boardHost { return existing }
-        let created = BoardWebHost()
-        _boardHost = created
-        return created
+    private func syncVoiceRecordingState() {
+        let active = rootHost.isVoiceRecording || (_paneHost?.isVoiceRecording == true)
+        if isVoiceRecording != active { isVoiceRecording = active }
     }
-    var loadedBoardHost: BoardWebHost? { _boardHost }
 
+    func finishVoiceWithEnter() {
+        if let pane = _paneHost, pane.isVoiceRecording {
+            pane.sendCommand("voiceEnter")
+        } else if rootHost.isVoiceRecording {
+            rootHost.sendCommand("voiceEnter")
+        }
+    }
+
+    func cancelVoiceWithEscape() {
+        if let pane = _paneHost, pane.isVoiceRecording {
+            pane.sendCommand("voiceCancel")
+        } else if rootHost.isVoiceRecording {
+            rootHost.sendCommand("voiceCancel")
+        }
+    }
+
+    /// Pooled lazy web host for the Artifact viewer so switching views never creates extra
+    /// `WKWebView` / WebContent processes.
     @ObservationIgnored private var _artifactHost: ArtifactWebHost?
     var artifactHost: ArtifactWebHost {
         if let existing = _artifactHost { return existing }
@@ -750,7 +807,6 @@ final class Nav {
         guard sceneActive else {
             rootHost.setHidden(true)
             _paneHost?.setHidden(true)
-            _boardHost?.inner.setHidden(true)
             _artifactHost?.inner.setHidden(true)
             return
         }
@@ -772,7 +828,6 @@ final class Nav {
         }
 
         let showsMember = visiblePanes.contains { if case .member = $0 { return true }; return false }
-        let showsBoard = visiblePanes.contains { $0 == .board }
         let showsArtifact = visiblePanes.contains {
             if case .artifact = $0 { return true }
             if case .file = $0 { return true }
@@ -780,20 +835,17 @@ final class Nav {
         }
 
         _paneHost?.setHidden(!showsMember)
-        _boardHost?.inner.setHidden(!showsBoard)
         _artifactHost?.inner.setHidden(!showsArtifact)
     }
 
-    /// What the pane shows: Overview (`members`), Board, an agent's chat, a web page, artifact, reel or file.
+    /// What the pane shows: Overview (`members`), a peer agent's chat, a web page, artifact or file.
     enum Pane: Hashable, Codable {
-        case members, board
+        case members
         case member(String)
         case web(UUID)
         /// An artifact file (relative path inside `brain/<conv>/`).
         case artifact(String)
-        /// Swarm progress screenshot reel.
-        case reel
-        /// A text file on the work Mac, from a `file://` link.
+        /// A text file on a node, from a `file://` link or heuristic artifact.
         case file(FileRef)
 
         var isArtifact: Bool {
@@ -801,34 +853,30 @@ final class Nav {
             return false
         }
 
-        /// Overview, Board and worker chats live in the agent column; everything else is content.
+        /// Overview and peer chats live in the agent column; everything else is content.
         var isAgent: Bool {
             switch self {
-            case .members, .board, .member: return true
+            case .members, .member: return true
             default: return false
             }
         }
     }
 
-    /// Each swarm's closable tabs (agents and pages) by its coordinator's id; see `PaneTabs.swift`.
+    /// Each conversation's closable tabs (pages) by conversation id; see `PaneTabs.swift`.
     var tabs: [String: [Pane]]
     @ObservationIgnored var webTabs: [UUID: WebTab]
     /// Session that owns the currently open `.artifact(relPath)` in the right pane.
     var artifactSessionID: String? {
         didSet { if artifactSessionID != oldValue { saveCurrentPaneLayout() } }
     }
-    /// Requested frame id when jumping directly to Progress Reel from Board or chat.
-    var selectedReelFrameID: String?
-    /// Requested Board post `#seq` to scroll to and highlight.
-    var highlightBoardSeq: Int?
-    /// Requested Board channel filter when jumping from a link.
-    var selectedBoardChannel: String?
     /// Web tabs whose page is loaded, oldest first.
     @ObservationIgnored var livePages: [UUID] = []
 
     init() {
         (tabs, webTabs) = Self.loadTabs()
         paneLayouts = Self.loadPaneLayouts()
+        rootHost.onTranscriptReady = { [weak self] in self?.revealSplitIfReady() }
+        rootHost.onVoiceRecordingChanged = { [weak self] _ in self?.syncVoiceRecordingState() }
     }
 
     private static func loadPaneLayouts() -> [String: PaneLayout] {
@@ -883,21 +931,16 @@ final class Nav {
             return
         }
 
-        let swarm = resolvedModel?.swarm(for: scopeID)
-        let isSwarm = (swarm != nil) || ((resolvedModel?.summary(scopeID)?.members ?? 0) > 0)
-
         if var saved = paneLayouts[scopeID] {
             let validated = validatedPane(
                 saved.pane,
                 artifactSessionID: saved.artifactSessionID,
-                for: scopeID,
-                isSwarm: isSwarm,
-                swarm: swarm
+                for: scopeID
             )
-            showPane = saved.showPane
+            showPane = saved.showPane && !paneCoversMain
             pane = validated.pane
             agentPane = validated.pane.isAgent ? validated.pane
-                : saved.agentPane.map { validatedAgent($0, isSwarm: isSwarm, swarm: swarm) }
+                : saved.agentPane.map { validatedAgent($0) }
             artifactSessionID = validated.artifactSessionID
             saved.pane = validated.pane
             saved.agentPane = agentPane
@@ -906,60 +949,49 @@ final class Nav {
             paneLayouts[scopeID] = saved
             persistPaneLayouts()
         } else {
-            // Unvisited chat: swarms default open on wide screens, single chats default collapsed.
-            showPane = isSwarm
+            // Unvisited chat: default collapsed until the user opens the pane.
+            showPane = false
             pane = .members
             agentPane = .members
             artifactSessionID = nil
         }
     }
 
-    /// Re-validates the active pane once async swarm/machine metadata finishes loading, and applies
-    /// the default open state if a brand-new unvisited chat turns out to be a swarm.
-    func validateRestoredPane(for scopeID: String, swarm: SwarmDetail?) {
+    /// Re-validates the active pane once async peer/machine metadata finishes loading.
+    func validateRestoredPane(for scopeID: String) {
         guard split, !isRestoringLayout, activeLayoutScope == scopeID else { return }
-        let isSwarm = (swarm != nil) || ((appModel?.summary(scopeID)?.members ?? 0) > 0)
-        if paneLayouts[scopeID] == nil, isSwarm, !showPane {
-            isRestoringLayout = true
-            showPane = true
-            isRestoringLayout = false
-        }
         let validated = validatedPane(
             pane,
             artifactSessionID: artifactSessionID,
-            for: scopeID,
-            isSwarm: isSwarm,
-            swarm: swarm
+            for: scopeID
         )
         if validated.pane != pane || validated.artifactSessionID != artifactSessionID {
             pane = validated.pane
             artifactSessionID = validated.artifactSessionID
         }
         if let agent = agentPane, !pane.isAgent {
-            let checked = validatedAgent(agent, isSwarm: isSwarm, swarm: swarm)
+            let checked = validatedAgent(agent)
             if checked != agent { agentPane = checked }
         }
     }
 
-    private func validatedAgent(_ candidate: Pane, isSwarm: Bool, swarm: SwarmDetail?) -> Pane {
+    private func validatedAgent(_ candidate: Pane) -> Pane {
         guard candidate.isAgent, let scope = activeLayoutScope else { return .members }
-        return validatedPane(candidate, artifactSessionID: nil, for: scope, isSwarm: isSwarm, swarm: swarm).pane
+        return validatedPane(candidate, artifactSessionID: nil, for: scope).pane
     }
 
     private func validatedPane(_ candidate: Pane, artifactSessionID savedArtSID: String?,
-                               for scopeID: String, isSwarm: Bool, swarm: SwarmDetail?) -> (pane: Pane, artifactSessionID: String?) {
+                               for scopeID: String) -> (pane: Pane, artifactSessionID: String?) {
         switch candidate {
         case .members:
             return (.members, nil)
-        case .board, .reel:
-            return isSwarm ? (candidate, nil) : (.members, nil)
         case .member(let convID):
+            guard convID != scopeID else { return (.members, nil) }
             let model = appModel
             let keep = SwarmRouting.keepsMemberPane(
                 convID,
-                swarm: swarm,
                 listLoaded: model?.loadedOnce ?? false,
-                isKnown: model.map { $0.summary(convID) != nil || $0.member(for: convID) != nil } ?? false
+                isKnown: model.map { $0.summary(convID) != nil || $0.peer(for: convID) != nil } ?? false
             )
             return keep ? (.member(convID), nil) : (.members, nil)
         case .web(let tabID):
@@ -969,8 +1001,8 @@ final class Nav {
             return (.web(tabID), nil)
         case .artifact(let relPath):
             let ownerSID = savedArtSID ?? scopeID
-            let belongsToScope = ownerSID == scopeID || ownerSID == swarm?.id
-                || (swarm?.members.contains(where: { $0.conversation == ownerSID }) == true)
+            let belongsToScope = ownerSID == scopeID
+                || (appModel?.peers(for: scopeID).contains(where: { $0.session == ownerSID }) == true)
             guard belongsToScope else { return (.members, nil) }
             if let known = appModel?.artifacts(for: ownerSID), !known.isEmpty,
                !known.contains(where: { $0.relPath == relPath }) {
@@ -989,6 +1021,20 @@ final class Nav {
         return nil
     }
 
+    /// Only the main transcript and Overview open an agent alongside the current chat.
+    func openBeside(_ conversation: String) {
+        guard conversation != current else {
+            if split { showAgent(.members) } else { slideClosed() }
+            return
+        }
+        RecentUse.note(conversation)
+        if split {
+            showMember(conversation)
+        } else {
+            phoneOpen(.member(conversation))
+        }
+    }
+
     /// Opens a member beside the conversation; the conversation itself goes back to Overview.
     func showMember(_ conversation: String) {
         showAgent(conversation == current ? .members : .member(conversation))
@@ -1002,7 +1048,7 @@ final class Nav {
         } else {
             pane = agent
         }
-        showPane = true
+        if !showPane { withAnimation(Motion.slow) { showPane = true } }
     }
 
     func openArtifact(_ relPath: String, in sessionID: String) {
@@ -1055,26 +1101,6 @@ final class Nav {
         }
     }
 
-    func openReel(frameID: String? = nil) {
-        selectedReelFrameID = frameID
-        if split {
-            pane = .reel
-            showPane = true
-        } else {
-            phoneOpen(.reel)
-        }
-    }
-
-    func openBoard(seq: Int? = nil, channel: String? = nil) {
-        highlightBoardSeq = seq
-        if let channel, !channel.isEmpty { selectedBoardChannel = channel }
-        if split {
-            showAgent(.board)
-        } else {
-            phoneOpen(.board)
-        }
-    }
-
     func togglePane() {
         if split {
             if showPane { dismissKeyboard() }
@@ -1099,6 +1125,16 @@ final class Nav {
     /// The drawers' slide (open, close, follow a finger's release).
     static let slide = Motion.slow
 
+    // Layout and load both columns immediately under one paper cover. The
+    // sidebar stays interactive, so a later selection can supersede this one.
+    private(set) var pendingSplit: String?
+
+    func revealSplitIfReady() {
+        guard let id = pendingSplit, id == current, rootHost.presentedSession == id else { return }
+        if showPane, let member = paneMember, loadedPaneHost?.presentedSession != member { return }
+        withAnimation(Motion.arrive) { pendingSplit = nil }
+    }
+
     /// Opens a chat in the main column, from anywhere: the chat list (agent or pinned worker row),
     /// the right drawer, a link, a shortcut. The chat changes at once and without animation (an
     /// animated change cross-faded Home into the chat and the old header into the new one); an open
@@ -1106,11 +1142,18 @@ final class Nav {
     /// build 182 only the agent rows did, so a pinned worker row (and the right drawer) dropped the
     /// drawer in one frame instead of sliding it back.
     func open(_ id: String) {
+        keys.memberCycle = []
+        keys.paneFocused = false
+        if split && paneCoversMain && showPane && id == current {
+            withAnimation(Motion.slow) { showPane = false }
+        }
         if id != current { Perf.begin("switch"); RecentUse.note(id) }
         withoutAnimation {
             page = nil
             if id != current {
+                let promoting = current.flatMap { appModel?.createdNew[$0] } == id
                 activatePaneLayout(for: id)
+                pendingSplit = split && showPane && !promoting && rootHost.presentedSession != id ? id : nil
             }
             current = id
         }
@@ -1118,8 +1161,10 @@ final class Nav {
     }
 
     func openPage(_ p: Page) {
+        keys.memberCycle = []
         withoutAnimation {
             if current != nil { activatePaneLayout(for: nil) }
+            pendingSplit = nil
             current = nil
             page = p
         }
@@ -1127,9 +1172,11 @@ final class Nav {
     }
 
     func home() {
+        keys.memberCycle = []
         withoutAnimation {
             page = nil
             activatePaneLayout(for: nil)
+            pendingSplit = nil
             current = nil
         }
         slideClosed()
@@ -1212,24 +1259,23 @@ struct FrozenWhileAway<Content: View>: View {
 
 /// The pages above the chats in the chat list.
 enum Page: String, Hashable, CaseIterable {
-    case instructions, environment, channels
+    case memory, environment, channels
 
-    static func named(_ raw: String) -> Page? {
-        if raw == "wiki" || raw == "memory" { return .instructions }
-        return Page(rawValue: raw)
-    }
+    /// A page by name; `wiki` is what Memory has been called since 2026-12-04 and `runtime` what Environment has
+    /// been called since 2026-12-15 (the stored names stay).
+    static func named(_ raw: String) -> Page? { raw == "wiki" ? .memory : raw == "runtime" ? .environment : Page(rawValue: raw) }
 
     var title: String {
         switch self {
-        case .instructions: "Instructions"
-        case .environment: "Environment"
+        case .memory: "Wiki"
+        case .environment: "Runtime"
         case .channels: "Channels"
         }
     }
     var symbol: String {
         switch self {
-        case .instructions: "doc.text"
-        case .environment: "shippingbox"
+        case .memory: "book.closed"
+        case .environment: "gauge.with.dots.needle.67percent"
         case .channels: "number"
         }
     }
@@ -1252,10 +1298,6 @@ struct RootView: View {
     @State private var activeSince = Date.distantPast
     /// What the split view last said it shows, even when that write was dropped.
     @State private var splitShows: NavigationSplitViewVisibility?
-
-    private var activeSwarm: SwarmDetail? {
-        nav.active.flatMap { model.swarm(for: $0) }
-    }
 
     /// The window is in front. The Mac takes no background snapshots, and an inactive Mac window can
     /// still be resized, so it always counts.
@@ -1332,16 +1374,15 @@ struct RootView: View {
                     let fullWidth = geo.size.width + geo.safeAreaInsets.leading + geo.safeAreaInsets.trailing
                     let leftWidth = min(fullWidth * 0.84, 360)
                     let rightWidth = fullWidth
-                    let swarm = activeSwarm
                     let scopeID = nav.active
                     let canOpenLeft = true
                     let canOpenRight = scopeID != nil
-                    // Pages that scroll or draw sideways (web views, the reel) pop only from the
+                    // Pages that scroll or draw sideways (web views) pop only from the
                     // left edge or the top bar, so the swipe never steals the page's own drags.
                     let rightCloseMaxX: CGFloat? = {
                         guard nav.drawer == .swarm else { return nil }
                         switch nav.pane {
-                        case .member, .web, .artifact, .reel: return Space.edgeSwipe
+                        case .member, .web, .artifact: return Space.edgeSwipe
                         default: return nil
                         }
                     }()
@@ -1415,9 +1456,9 @@ struct RootView: View {
 
                         if let scopeID {
                             NavigationStack {
-                                MembersView(swarmID: swarm?.id, scopeID: scopeID, current: nav.active ?? "") { member in
-                                    guard !nav.isIgnoringDrawerTap, let conv = member.conversation else { return }
-                                    nav.openMember(conv)
+                                MembersView(scopeID: scopeID, current: nav.active ?? "") { conv in
+                                    guard !nav.isIgnoringDrawerTap else { return }
+                                    nav.openBeside(conv)
                                 }
                                 .toolbar(.hidden, for: .navigationBar)
                             }
@@ -1453,6 +1494,7 @@ struct RootView: View {
                                 canOpenRight: canOpenRight,
                                 rightCloseMaxX: rightCloseMaxX
                             ),
+                            enabled: nav.drawer != .threads || !nav.keys.reorderingSidebar,
                             onBegin: {
                                 nav.beginDrawerDrag()
                                 isDraggingDrawer = true
@@ -1530,6 +1572,8 @@ struct RootView: View {
                 } detail: {
                     NavigationStack {
                         SplitDetail(active: true) { Detail() }
+                            .splitCover(nav.pendingSplit)
+                            .fadeSwap(nav.showPane ? nav.current : nil)
                     }
                 }
 #else
@@ -1550,7 +1594,7 @@ struct RootView: View {
                     }
                 }
                 // No keyboard safe area anywhere in the iPad layout; the web view makes room for a real
-                // software keyboard itself (`dockedSoftwareKeyboardOverlap`). Two ways it showed up:
+                // software keyboard itself (`HostContainerView`, the composer rides the keyboard). Two ways it showed up:
                 // - The split view is UIKit underneath, so the chat's own `.ignoresSafeArea(.keyboard)`
                 //   stops at its column and the layout here shrank the whole split view by an external
                 //   keyboard's shortcut bar: the composer jumped up on focus (build 130).
@@ -1616,20 +1660,15 @@ struct RootView: View {
                 }
                 if let w = d.string(forKey: "push") {
                     try? await Task.sleep(for: .seconds(1))
-                    nav.openMember(w)
-                }
-                if d.bool(forKey: "board") {
-                    for _ in 0..<20 where activeSwarm == nil { try? await Task.sleep(for: .milliseconds(500)) }
-                    nav.pane = .board
-                    if !nav.split, activeSwarm != nil { nav.drawer = .swarm }
+                    nav.openBeside(w)
                 }
                 if let web = d.string(forKey: "web") {
-                    for _ in 0..<10 where activeSwarm == nil && nav.active == nil { try? await Task.sleep(for: .milliseconds(300)) }
+                    for _ in 0..<10 where nav.active == nil { try? await Task.sleep(for: .milliseconds(300)) }
                     let scope = nav.active
                     nav.openWeb(URL(string: web), in: scope)
                 }
                 if d.bool(forKey: "members"), !nav.split {
-                    for _ in 0..<10 where activeSwarm == nil && nav.active == nil { try? await Task.sleep(for: .milliseconds(300)) }
+                    for _ in 0..<10 where nav.active == nil { try? await Task.sleep(for: .milliseconds(300)) }
                     if nav.active != nil { nav.drawer = .swarm }
                 }
                 if let link = d.string(forKey: "file"), let url = URL(string: link) {
@@ -1640,14 +1679,6 @@ struct RootView: View {
                 if let art = d.string(forKey: "artifact"), !art.isEmpty {
                     for _ in 0..<15 where model.artifacts(for: id).isEmpty { try? await Task.sleep(for: .milliseconds(300)) }
                     nav.openArtifact(art, in: id)
-                }
-                if d.bool(forKey: "details") {
-                    for _ in 0..<10 where nav.active == nil { try? await Task.sleep(for: .milliseconds(300)) }
-                    nav.keys.details = nav.active ?? id
-                }
-                if d.bool(forKey: "reel") {
-                    for _ in 0..<15 where activeSwarm == nil { try? await Task.sleep(for: .milliseconds(300)) }
-                    nav.openReel()
                 }
             }
             if d.bool(forKey: "threads"), d.string(forKey: "open") != nil {
@@ -1682,7 +1713,7 @@ struct RootView: View {
                         try? await Task.sleep(for: .milliseconds(2000))
                         continue
                     }
-                    // `pane:board`, `pane:overview` and `pane:<worker id>` change the right pane's
+                    // `pane:overview` and `pane:<peer id>` change the right pane's
                     // page (iPad, Mac); `memory` and `environment` open those pages.
                     if id.hasPrefix("pane:") {
                         let page = String(id.dropFirst(5))
@@ -1691,9 +1722,8 @@ struct RootView: View {
                             MotionProbe.shared.capture("\(i)-\(page)")
                         }
                         switch page {
-                        case "board": nav.pane = .board
                         case "overview": nav.pane = .members
-                        default: nav.openMember(page)
+                        default: nav.openBeside(page)
                         }
                         try? await Task.sleep(for: .milliseconds(2100))
                         continue
@@ -1729,9 +1759,6 @@ struct RootView: View {
         .onReceive(NotificationCenter.default.publisher(for: .deviceShaken)) { _ in
             BugReport.begin(model: model, nav: nav)
         }
-#if !targetEnvironment(macCatalyst)
-        .onChange(of: model.bugDraft == nil) { _, closed in ShakeMonitor.shared.paused = !closed }
-#endif
         .onChange(of: NotificationManager.shared.pendingRoute, initial: true) { _, route in
             if let route {
                 handleNotificationRoute(route)
@@ -1769,17 +1796,13 @@ struct RootView: View {
     private func handleNotificationRoute(_ route: NotificationRoute) {
         NotificationManager.shared.consumePendingRoute(route.id)
         model.showSettings = false
-        nav.open(route.sessionID)
-        if let workerID = route.workerID, !workerID.isEmpty, workerID != route.sessionID {
-            nav.openMember(workerID)
-        }
+        // Flat model: always open the notifying session directly in the main column.
+        let targetID = route.sessionID
+        nav.open(targetID)
         model.consumePendingNotificationDrafts()
-        model.markRead(route.sessionID, force: true)
+        model.markRead(targetID, force: true)
         Task {
-            await model.load(route.sessionID, force: true)
-            if let workerID = route.workerID, !workerID.isEmpty, workerID != route.sessionID {
-                await model.load(workerID, force: true)
-            }
+            await model.load(targetID, force: true)
         }
     }
 }
@@ -1797,7 +1820,7 @@ private struct Detail: View {
         ZStack {
             if let page = nav.page {
                 switch page {
-                case .instructions: InstructionsView()
+                case .memory: MemoryView()
                 case .environment: EnvironmentView()
                 case .channels: ChannelsView()
                 }
@@ -1811,6 +1834,9 @@ private struct Detail: View {
                 HomeView(host: nav.rootHost) { nav.open($0) }
             }
         }
+#if !targetEnvironment(macCatalyst)
+        .splitCover(nav.pendingSplit)
+#endif
         .fadeSwap(nav.page)
     }
 }

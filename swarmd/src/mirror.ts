@@ -13,8 +13,126 @@ CREATE INDEX IF NOT EXISTS items_ord ON items (session, ord);
 
 /** One request of the uplink: a conversation's record and a run of its items. `first` starts the conversation over. */
 export interface Push {
-  machine: string; id: string; summary: Row; detail: Row; archived: boolean; worker: boolean; stamp: string;
+  machine: string; id: string; summary: Row; detail: Row; archived?: boolean; worker?: boolean; stamp: string;
   first: boolean; items: Row[];
+}
+
+export interface SearchHit {
+  id: string;
+  title: string;
+  snippet: string;
+  ts: number;
+}
+
+const PAGE_RAW_MIN = 800;
+const PAGE_RAW_MAX = 1600;
+
+function isNoReply(text: unknown): boolean {
+  return typeof text === "string" && text.replace(/^[ \t\r\n`*_]+/, "").startsWith("NO_REPLY");
+}
+
+/** Whether a mirrored item renders as a visible block in the chat transcript (matches runner.py & app.js). */
+export function isVisiblePageItem(item: Row): boolean {
+  const kind = item?.kind;
+  if (kind === "user") return true;
+  if (kind === "agent") {
+    const text = item?.text;
+    return typeof text === "string" && text.trim().length > 0 && !isNoReply(text);
+  }
+  if (kind === "inbox") return Boolean(item?.brief || (typeof item?.cite === "string" && item.cite.trim()));
+  if (kind === "error" || kind === "question") return true;
+  if (kind === "tool") {
+    const tool = item?.tool;
+    if (!tool || typeof tool !== "object") return false;
+    if (tool.name === "ask_question" && tool.status === "done") return true;
+    const art = tool.artifact;
+    if (
+      art && typeof art === "object" && art.userFacing !== false &&
+      (art.relPath || art.name) && tool.status !== "failed" && tool.status !== "canceled"
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isPageTurnOpener(item: Row): boolean {
+  const kind = item?.kind;
+  return kind === "user" || kind === "inbox" || kind === "wake" || kind === "turn-break";
+}
+
+function isNonBriefInbox(item: Row): boolean {
+  return item?.kind === "inbox" && !item?.brief && !(typeof item?.cite === "string" && item.cite.trim());
+}
+
+function pageRawCap(limit: number): number {
+  return Math.max(limit, Math.min(Math.max(limit * 10, PAGE_RAW_MIN), PAGE_RAW_MAX));
+}
+
+export function selectPageItems(window: Row[], limit: number | null): { items: Row[]; hasOlder: boolean } {
+  if (limit === null) return { items: window, hasOlder: false };
+  if (limit <= 0 || window.length === 0) return { items: [], hasOlder: false };
+  if (limit === 1) return { items: window.slice(-1), hasOlder: window.length > 1 };
+
+  const rawCap = pageRawCap(limit);
+  const n = window.length;
+  let visible = 0;
+  let start = n;
+
+  for (let i = n - 1; i >= 0; i -= 1) {
+    start = i;
+    if (isVisiblePageItem(window[i])) visible += 1;
+    if (visible >= limit || (n - start) >= rawCap) break;
+  }
+
+  if (start > 0 && (n - start) < rawCap) {
+    if (isNonBriefInbox(window[start])) {
+      while (start > 0 && (n - start) < rawCap && isNonBriefInbox(window[start - 1])) {
+        start -= 1;
+      }
+    } else if (!isPageTurnOpener(window[start])) {
+      let j = start - 1;
+      while (j >= 0 && (n - j) <= rawCap) {
+        const it = window[j];
+        if (isPageTurnOpener(it)) {
+          start = j;
+          if (isNonBriefInbox(it)) {
+            while (start > 0 && (n - start) < rawCap && isNonBriefInbox(window[start - 1])) {
+              start -= 1;
+            }
+          }
+          break;
+        }
+        if (isVisiblePageItem(it)) break;
+        start = j;
+        j -= 1;
+      }
+    }
+  }
+
+  return { items: window.slice(start), hasOlder: start > 0 };
+}
+
+function escapeLike(term: string): string {
+  return term.replace(/[\\%_]/g, "\\$&");
+}
+
+function extractSnippet(text: string, terms: string[], maxLen = 110): string {
+  const clean = text.replace(/\s+/g, " ").trim();
+  if (!clean) return "";
+  if (clean.length <= maxLen) return clean;
+  const low = clean.toLowerCase();
+  let first = clean.length;
+  for (const t of terms) {
+    const idx = low.indexOf(t);
+    if (idx >= 0 && idx < first) first = idx;
+  }
+  if (first >= clean.length) first = 0;
+  const start = Math.max(0, first - 28);
+  const end = Math.min(clean.length, start + maxLen);
+  const prefix = start > 0 ? "…" : "";
+  const suffix = end < clean.length ? "…" : "";
+  return `${prefix}${clean.slice(start, end).trim()}${suffix}`;
 }
 
 export class Mirror {
@@ -47,22 +165,30 @@ export class Mirror {
 
   // The same answers a runner gives, from the copy, for when its machine is off -----------------------
 
-  /** `except`: the machines that answered for themselves. */
-  list(except: string[] = []): Row {
-    // Like a runner, the list leaves out conversations nothing was ever said in.
-    const rows = this.all("SELECT summary, archived, machine FROM sessions s WHERE worker = 0 AND (archived = 1 OR EXISTS (SELECT 1 FROM items i WHERE i.session = s.id)) ORDER BY sort DESC")
+  /** All mirrored session summaries (regardless of legacy worker/archived flags) for machines not in `except`. */
+  allSummaries(except: string[] = []): Map<string, Row> {
+    const out = new Map<string, Row>();
+    const rows = this.all("SELECT id, summary, machine FROM sessions ORDER BY sort DESC")
       .filter((r) => !except.includes(r.machine));
-    // A copied row's asking workers are as old as the copy: only a live runner's `asking` counts.
-    const summaries = (archived: number) => rows.filter((r) => r.archived === archived).map((r) => {
-      const { asking_workers: _, ...row } = JSON.parse(r.summary);
-      return row;
-    });
-    const open = summaries(0);
-    open.sort((a, b) => Number(!a.pinned) - Number(!b.pinned) || (a.pinned ? (Number(a.pinned_at) || 0) - (Number(b.pinned_at) || 0) : 0));
-    return { boot: "hub", seq: 0, sessions: open, archived: summaries(1), sections: [], appPrefs: {} };
+    for (const r of rows) {
+      const { asking_workers: _, pinned_workers: _p, ...summary } = JSON.parse(r.summary);
+      out.set(String(r.id), summary);
+    }
+    return out;
   }
 
-  /** One conversation with the newest `limit` items older than `before` (an item id or an ord), as a runner pages them. */
+  /** `except`: the machines that answered for themselves. Flat list without worker/archived exclusion. */
+  list(except: string[] = []): Row {
+    const rows = this.all("SELECT summary, machine FROM sessions s WHERE EXISTS (SELECT 1 FROM items i WHERE i.session = s.id) ORDER BY sort DESC")
+      .filter((r) => !except.includes(r.machine));
+    const sessions = rows.map((r) => {
+      const { asking_workers: _, pinned_workers: _p, ...row } = JSON.parse(r.summary);
+      return row;
+    });
+    return { boot: "hub", seq: 0, sessions, appPrefs: {} };
+  }
+
+  /** One conversation with the newest `limit` visible items older than `before` (an item id or an ord), as a runner pages them. */
   page(id: string, limit: number | null, before: string | null): Row | null {
     const session = this.all("SELECT detail FROM sessions WHERE id = ?", id)[0];
     if (!session) return null;
@@ -72,9 +198,23 @@ export class Mirror {
       cutoff = at ? at.ord : Number.isFinite(Number(before)) ? Number(before) : -Infinity;
     }
     const bound = Number.isFinite(cutoff) ? cutoff : cutoff > 0 ? 1e300 : -1e300;
-    const rows = this.all("SELECT body FROM items WHERE session = ? AND ord < ? ORDER BY ord DESC LIMIT ?", id, bound, limit === null ? -1 : limit + 1);
-    const hasOlder = limit !== null && rows.length > limit;
-    const items = rows.slice(0, limit ?? rows.length).reverse().map((r) => JSON.parse(r.body));
+    let items: Row[] = [];
+    let hasOlder = false;
+    if (limit === null) {
+      const rows = this.all("SELECT body FROM items WHERE session = ? AND ord < ? ORDER BY ord DESC", id, bound);
+      items = rows.reverse().map((r) => JSON.parse(r.body));
+    } else if (limit > 0) {
+      const fetchCap = limit === 1 ? 1 : pageRawCap(limit);
+      const rows = this.all(
+        "SELECT body FROM items WHERE session = ? AND ord < ? ORDER BY ord DESC LIMIT ?",
+        id, bound, fetchCap + 1,
+      );
+      const moreBeyondCap = rows.length > fetchCap;
+      const window = rows.slice(0, fetchCap).reverse().map((r) => JSON.parse(r.body));
+      const paged = selectPageItems(window, limit);
+      items = paged.items;
+      hasOlder = moreBeyondCap || paged.hasOlder;
+    }
     return {
       boot: "hub", seq: 0, has_older: hasOlder, oldest_id: items[0]?.id ?? null,
       // Nothing can be sent while the machine that runs this conversation is off.
@@ -82,7 +222,73 @@ export class Mirror {
     };
   }
 
-  /** Counts for checking a migration against the machine. */
+  /** All slimmed transcript items for a session in ascending order (used for offline heuristic artifact extraction). */
+  sessionItems(id: string): Row[] {
+    return this.all("SELECT body FROM items WHERE session = ? ORDER BY ord ASC", id).map((r) => {
+      try { return JSON.parse(String(r.body)); } catch { return null; }
+    }).filter((x): x is Row => Boolean(x));
+  }
+
+  /** One slimmed transcript item as mirrored here, for expanding an item while its machine is offline. */
+  item(sessionId: string, itemId: string): Row | null {
+    const row = this.all("SELECT body FROM items WHERE session = ? AND id = ?", sessionId, itemId)[0];
+    return row ? JSON.parse(row.body) : null;
+  }
+
+  /** Updates a mirrored conversation's visual/title fields in place when its owning machine is offline
+   *  (or retired) and no online runner holds it. Pin state lives authoritatively in `agents` (Board). */
+  organize(id: string, body: Row): boolean {
+    const row = this.all("SELECT summary, detail FROM sessions WHERE id = ?", id)[0];
+    if (!row) return false;
+    const summary: Row = JSON.parse(String(row.summary));
+    const detail: Row = JSON.parse(String(row.detail));
+
+    if ("title" in body) {
+      const val = typeof body.title === "string" ? body.title.trim() : "";
+      if (val) {
+        summary.title = val;
+        detail.title = val;
+      }
+    }
+
+    for (const key of ["shape", "face", "color"] as const) {
+      if (key in body) {
+        const val = typeof body[key] === "string" ? body[key].trim() : "";
+        summary[key] = val || null;
+        detail[key] = val || null;
+      }
+    }
+
+    this.sql.exec(
+      "UPDATE sessions SET summary = ?, detail = ?, stamp = '' WHERE id = ?",
+      JSON.stringify(summary),
+      JSON.stringify(detail),
+      id,
+    );
+    return true;
+  }
+
+  /** Marks a mirrored conversation read when its owning machine is offline so stale unread dots clear. */
+  markRead(id: string, nowSec = Date.now() / 1000): { read_at: number; changed: boolean } | null {
+    const row = this.all("SELECT summary, detail FROM sessions WHERE id = ?", id)[0];
+    if (!row) return null;
+    const summary: Row = JSON.parse(String(row.summary));
+    const detail: Row = JSON.parse(String(row.detail));
+    const prevReadAt = Number(summary.read_at) || 0;
+    const unreadAt = Number(summary.unread_at) || 0;
+    const readAt = Math.max(prevReadAt, unreadAt, Number(summary.sort_at) || 0, nowSec);
+    const changed = unreadAt > prevReadAt;
+    summary.read_at = readAt;
+    detail.read_at = readAt;
+    this.sql.exec(
+      "UPDATE sessions SET summary = ?, detail = ?, stamp = '' WHERE id = ?",
+      JSON.stringify(summary),
+      JSON.stringify(detail),
+      id,
+    );
+    return { read_at: readAt, changed };
+  }
+
   /** The machine a conversation lives on, as far as the copies here know. */
   owner(id: string): string | undefined {
     return this.sql.exec("SELECT machine FROM sessions WHERE id = ?", id).toArray()[0]?.machine as string | undefined;
@@ -103,54 +309,70 @@ export class Mirror {
   counts(machine: string): Record<string, number> {
     return Object.fromEntries(this.all("SELECT session, count(*) AS n FROM items WHERE session IN (SELECT id FROM sessions WHERE machine = ?) GROUP BY session", machine).map((r) => [r.session, r.n]));
   }
-}
 
-/** Merges the primary runner's session list with the other online runners' lists and the mirror's
- *  offline copies, deduplicating by conversation id across both active and archived lists so live
- *  runners always win over stale mirror rows (for example if a runner connected under a different
- *  machine name or a conversation's archive state changed since the last uplink). */
-export function mergeSessionLists(primary: Row, others: Row[], copies: Row): Row {
-  const seen = new Set<string>();
-  const sessions: Row[] = [];
-  const archived: Row[] = [];
-  const take = (target: Row[], rows: unknown) => {
-    if (!Array.isArray(rows)) return;
-    for (const row of rows) {
-      const id = typeof row?.id === "string" ? row.id : "";
-      if (id && seen.has(id)) continue;
-      if (id) seen.add(id);
-      target.push(row);
+  /** Search across ALL mirrored conversations: titles first, then messages (user/agent/inbox), newest match per chat. */
+  search(query: string, limit = 20, excludeIds?: Set<string>): SearchHit[] {
+    const terms = String(query || "").trim().toLowerCase().split(/\s+/).filter(Boolean).slice(0, 5);
+    if (!terms.length || limit <= 0) return [];
+    const hits: SearchHit[] = [];
+    const seen = new Set<string>();
+    const titled = this.all(
+      `SELECT id, summary FROM sessions WHERE ${terms.map(() => "summary LIKE ? ESCAPE '\\'").join(" AND ")} ORDER BY sort DESC LIMIT ?`,
+      ...terms.map((t) => `%${escapeLike(t)}%`), limit * 4,
+    );
+    for (const r of titled) {
+      const sid = String(r.id || "");
+      if (!sid || excludeIds?.has(sid)) continue;
+      let sum: any;
+      try { sum = JSON.parse(String(r.summary || "{}")); } catch { continue; }
+      const title = typeof sum.title === "string" ? sum.title.trim() : "";
+      if (!title || !terms.every((t) => title.toLowerCase().includes(t))) continue;
+      seen.add(sid);
+      hits.push({ id: sid, title, snippet: typeof sum.preview === "string" ? sum.preview : "", ts: Number(sum.updated) || 0 });
+      if (hits.length >= limit) return hits;
     }
-  };
-  for (const source of [primary, ...others, copies]) {
-    take(sessions, source?.sessions);
-    take(archived, source?.archived);
-  }
-  const at = (s: any) => Number(s.sort_at ?? s.updated) || 0;
-  // Pinned chats stay in pin order whatever arrives; the rest follow the latest activity.
-  sessions.sort((x: any, y: any) => Number(!x.pinned) - Number(!y.pinned)
-    || (x.pinned ? (Number(x.pinned_at) || 0) - (Number(y.pinned_at) || 0) : at(y) - at(x)));
-  archived.sort((x: any, y: any) => at(y) - at(x));
-  return { ...primary, sessions, archived };
-}
-
-/** Every online runner lists the workers on its machine that wait on a question (`asking`, with their
- *  coordinator). A coordinator's runner names only its own machine's on the row (`asking_workers`), so the
- *  others are added here: the app floats them under the coordinator's row in the chat list, and lights it,
- *  even before the coordinator's group was opened. `asking` itself is not passed on. */
-export function attachAskingWorkers(list: Row, answers: Row[]): Row {
-  const rows = new Map<string, any>();
-  for (const row of Array.isArray(list.sessions) ? list.sessions : []) if (typeof row?.id === "string") rows.set(row.id, row);
-  for (const answer of answers) {
-    for (const entry of Array.isArray(answer?.asking) ? answer.asking : []) {
-      const row = rows.get(String(entry?.swarm ?? ""));
-      const id = typeof entry?.id === "string" ? entry.id : "";
-      if (!row || !id || id === row.id) continue;
-      const have: any[] = Array.isArray(row.asking_workers) ? row.asking_workers : [];
-      if (!have.some((w) => w?.id === id)) row.asking_workers = [...have, { id, name: String(entry.name || "worker") }];
-      row.waiting_on_you = true;
+    const where = terms.map(() => "i.body LIKE ? ESCAPE '\\'").join(" AND ");
+    const bindings: unknown[] = terms.map((t) => `%${escapeLike(t)}%`);
+    const scanLimit = Math.max(limit * 10, 160);
+    bindings.push(scanLimit);
+    const rows = this.all(
+      `SELECT i.session, i.body, s.summary, s.sort
+       FROM items i
+       JOIN sessions s ON s.id = i.session
+       WHERE ${where}
+       ORDER BY s.sort DESC, i.ord DESC
+       LIMIT ?`,
+      ...bindings,
+    );
+    for (const r of rows) {
+      const sid = String(r.session || "");
+      if (!sid || seen.has(sid) || excludeIds?.has(sid)) continue;
+      let item: any;
+      try { item = JSON.parse(String(r.body || "{}")); } catch { continue; }
+      if (!item || (item.kind !== "user" && item.kind !== "agent" && item.kind !== "inbox")) continue;
+      const rawCite = typeof item.cite === "string" ? item.cite : "";
+      const rawText = typeof item.text === "string" ? item.text : "";
+      const combined = rawCite && rawText ? `${rawCite}\n${rawText}` : (rawCite || rawText);
+      if (!combined) continue;
+      const low = combined.toLowerCase();
+      if (!terms.every((t) => low.includes(t))) continue;
+      let title = sid;
+      let fallbackTs = Number(r.sort) || 0;
+      try {
+        const sum = JSON.parse(String(r.summary || "{}"));
+        if (typeof sum.title === "string" && sum.title.trim()) title = sum.title;
+        if (typeof sum.updated === "number" && sum.updated > 0) fallbackTs = sum.updated;
+      } catch {}
+      const ts = typeof item.ts === "number" && item.ts > 0 ? item.ts : fallbackTs;
+      seen.add(sid);
+      hits.push({
+        id: sid,
+        title,
+        snippet: extractSnippet(combined, terms),
+        ts,
+      });
+      if (hits.length >= limit) break;
     }
+    return hits;
   }
-  const { asking: _, ...rest } = list;
-  return rest;
 }

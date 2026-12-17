@@ -1,15 +1,16 @@
 import SwiftUI
 
-// iPad and Mac: a two-level right pane beside any conversation (Swarm or single chat).
-// Level 1 is native SwiftUI `PaneOverviewView` (Attention -> Plan -> Agents + Archived -> Activity -> Artifacts -> Webpages -> Remote Desktop, optional sections omitted when empty).
-// Level 2 is the selected subpage (Board, Worker Agent, Webpage, or Remote Desktop) under a single-row
-// floating Safari-style top bar (`PaneSafariBar`).
+// iPad and Mac: a two-level right pane beside any conversation.
+// Level 1 is native SwiftUI `PaneOverviewView` (Agent Card -> Progress -> Agents -> Webpages -> Artifacts, optional sections omitted when empty).
+// Level 2 is the selected subpage (Peer Agent, Webpage, Artifact, File, or Remote Desktop) under a
+// single-row floating Safari-style top bar (`PaneSafariBar`).
 //
 // Hard rule: never apply `.clipped()` to `SwarmPane` (zeros iPad WKWebView bottom safe area).
 
 /// The detail column: the conversation, and beside it the right pane whenever any conversation is active.
 /// When the window is too narrow for both (< 760 pt), the pane slides over the conversation instead.
 struct SplitDetail<Content: View>: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(AppModel.self) private var model
     @Environment(Nav.self) private var nav
     /// Only the top of the stack shows the pane, so the pane's one web view has one home.
@@ -78,7 +79,6 @@ struct SplitDetail<Content: View>: View {
     var body: some View {
         let _ = Perf.count("body.SplitDetail")
         GeometryReader { geo in
-            let swarm = nav.active.flatMap { model.swarm(for: $0) }
             let scopeID = nav.active
             let canShow = active && nav.split && scopeID != nil
             let visible = canShow && nav.showPane
@@ -114,18 +114,19 @@ struct SplitDetail<Content: View>: View {
             let overlayProgress = over ? max(0, min(1, 1 - overlayOffset / max(1, overlayWidth))) : 0
 
             let closedStatusColor: Color? = {
-                guard let swarm else { return nil }
-                if model.hasAskingWorker(in: swarm.id) { return .orange }
-                if swarm.members.contains(where: { model.agentState($0).isBusy }) { return .green }
+                guard let scopeID else { return nil }
+                let peers = model.peers(for: scopeID)
+                if peers.contains(where: { model.agentState($0) == .asking }) { return .orange }
+                if peers.contains(where: { model.agentState($0).isBusy }) { return .green }
                 return nil
             }()
 
             let overlayCloseMaxX: CGFloat? = {
                 guard over && visible else { return nil }
                 switch nav.pane {
-                case .members, .board:
+                case .members:
                     return nil
-                case .member, .web, .artifact, .reel, .file:
+                case .member, .web, .artifact, .file:
                     return Space.edgeSwipe
                 }
             }()
@@ -147,7 +148,6 @@ struct SplitDetail<Content: View>: View {
                             .allowsHitTesting(false)
                         if three, let agent = nav.agentPane {
                             SwarmPane(
-                                swarm: swarm,
                                 scopeID: scopeID,
                                 shown: agent,
                                 column: .agent,
@@ -164,7 +164,6 @@ struct SplitDetail<Content: View>: View {
                                 .allowsHitTesting(false)
                         }
                         SwarmPane(
-                            swarm: swarm,
                             scopeID: scopeID,
                             shown: nav.pane,
                             column: three ? .content : .single,
@@ -173,6 +172,7 @@ struct SplitDetail<Content: View>: View {
                             titlebarInteractive: true
                         )
                             .frame(width: three ? contentWidth : width)
+                            .transition(reduceMotion ? .opacity : .move(edge: .trailing))
 #if targetEnvironment(macCatalyst)
                             .ignoresSafeArea(.container, edges: .top)
 #endif
@@ -263,7 +263,6 @@ struct SplitDetail<Content: View>: View {
                 }
                 if over, canShow, let scopeID {
                     SwarmPane(
-                        swarm: swarm,
                         scopeID: scopeID,
                         shown: nav.pane,
                         topSafeInset: paneTopSafeInset,
@@ -317,6 +316,11 @@ struct SplitDetail<Content: View>: View {
                         windowTopInset = top
                     }
                 }
+            }
+            .onChange(of: nav.paneMember) { _, _ in nav.revealSplitIfReady() }
+            .onChange(of: nav.showPane) { _, _ in nav.revealSplitIfReady() }
+            .onChange(of: over, initial: true) { _, coversMain in
+                if active { nav.paneCoversMain = coversMain }
             }
             .onChange(of: over && visible) { _, overlayOpen in
                 if overlayOpen { dismissKeyboard() }
@@ -815,7 +819,6 @@ private struct PaneFace: Equatable {
 struct SwarmPane: View {
     @Environment(AppModel.self) private var model
     @Environment(Nav.self) private var nav
-    let swarm: SwarmDetail?
     let scopeID: String
     /// The page this pane shows: `nav.pane`, or `nav.agentPane` for the agent column.
     let shown: Nav.Pane
@@ -826,9 +829,7 @@ struct SwarmPane: View {
     var leadingClearance: CGFloat = 0
     var titlebarInteractive: Bool = true
 
-    @State private var reelState = ReelState()
     @State private var fileController = FileViewerController()
-    @State private var boardScrollTop = 0
     @State private var artifactReload = 0
     @State private var fileReload = 0
 
@@ -870,18 +871,18 @@ struct SwarmPane: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 // The pane's pages (Overview, Board, a worker, a web page, a file) and another
                 // chat's Overview replace each other in one frame: the old one fades out over it.
+#if !targetEnvironment(macCatalyst)
+                .splitCover(nav.pendingSplit)
+#endif
                 .fadeSwap(PaneFace(scope: scopeID, shown: shown), top: topSafeInset + effectiveBarHeight)
             if showsTopEdge {
                 TopEdgeBlur(depth: effectiveBarHeight + 22)
             }
             PaneSafariBar(
-                swarm: swarm,
                 scopeID: scopeID,
                 shown: shown,
                 column: column,
-                reelState: reelState,
                 fileController: fileController,
-                onBoardScrollTop: { boardScrollTop += 1 },
                 onArtifactReload: { artifactReload += 1 },
                 onFileReload: { fileReload += 1 },
                 topPadOverride: barTopPad,
@@ -894,12 +895,6 @@ struct SwarmPane: View {
         .onChange(of: shown, initial: true) { _, pane in
             if case .web(let id) = pane { nav.touch(id) }
         }
-        .onChange(of: swarm?.id) { _, _ in
-            nav.validateRestoredPane(for: scopeID, swarm: swarm)
-        }
-        .onChange(of: swarm?.members) { _, _ in
-            nav.validateRestoredPane(for: scopeID, swarm: swarm)
-        }
     }
 
     @ViewBuilder private var content: some View {
@@ -907,22 +902,8 @@ struct SwarmPane: View {
         case .members:
             overview
 
-        case .board:
-            if let swarm {
-                BoardPane(
-                    swarm: swarm,
-                    scopeID: scopeID,
-                    topPadding: artifactTopPadding,
-                    minTopClearance: artifactMinTopClearance,
-                    scrollTopTrigger: boardScrollTop
-                )
-                .ignoresSafeArea(.container, edges: [.top, .bottom])
-            } else {
-                overview.onAppear { fallBack() }
-            }
-
         case .member(let id):
-            MemberPane(swarm: swarm, conversation: id, topSafeInset: topSafeInset, barHeight: effectiveBarHeight)
+            MemberPane(conversation: id, topSafeInset: topSafeInset, barHeight: effectiveBarHeight)
 
         case .web(let id):
             if let tab = nav.webTabs[id] {
@@ -960,44 +941,15 @@ struct SwarmPane: View {
                 controller: fileController
             )
             .ignoresSafeArea(.container, edges: [.top, .bottom])
-
-        case .reel:
-            if let swarm {
-                ProgressReelView(
-                    swarm: swarm,
-                    state: reelState,
-                    topPadding: effectiveBarHeight,
-                    onJumpBoard: { seq in nav.openBoard(seq: seq) }
-                )
-            } else {
-                overview.onAppear { fallBack() }
-            }
-
         }
     }
 
     private var overview: some View {
         PaneOverviewView(
-            swarm: swarm,
             scopeID: scopeID,
             current: nav.active ?? "",
             topPadding: effectiveBarHeight + 6,
-            onOpenBoard: {
-                if column == .agent { nav.agentPane = .board } else { nav.pane = .board }
-            },
-            onOpenMember: { member in
-                guard let conv = member.conversation else { return }
-                // The coordinator becomes the main chat (`Nav.opensInMain`).
-                if conv != nav.current, nav.opensInMain(conv) {
-                    nav.openInMain(conv)
-                    return
-                }
-                if column == .agent {
-                    nav.agentPane = conv == nav.current ? .members : .member(conv)
-                } else {
-                    nav.openMember(conv)
-                }
-            }
+            onOpenPeer: { nav.openBeside($0) }
         )
     }
 
@@ -1007,18 +959,17 @@ struct SwarmPane: View {
     }
 }
 
-/// One member's own conversation in the pane, scrolling cleanly under the floating `PaneSafariBar`.
+/// One peer's own conversation in the pane, scrolling cleanly under the floating `PaneSafariBar`.
 private struct MemberPane: View {
     @Environment(AppModel.self) private var model
     @Environment(Nav.self) private var nav
-    let swarm: SwarmDetail?
     let conversation: String
     var topSafeInset: CGFloat = 0
     var barHeight: CGFloat = PaneSafariBar.barHeight
 
     private var paneTopInset: Double {
 #if targetEnvironment(macCatalyst)
-        // `SwarmPane` ignores top safe area so the worker WKWebView sits at y = 0 and already
+        // `SwarmPane` ignores top safe area so the peer WKWebView sits at y = 0 and already
         // receives `env(safe-area-inset-top) == topSafeInset` (~52pt windowed, 0 fullscreen).
         // Subtracting `topSafeInset` directly ensures `ChatWebHost` queues the exact inset before `ready`.
         max(0, Double(barHeight + 6 - topSafeInset))
@@ -1047,8 +998,5 @@ private struct MemberPane: View {
             .onChange(of: conversation) { _, _ in applyInsets() }
             .onChange(of: topSafeInset) { _, _ in applyInsets() }
             .onChange(of: barHeight) { _, _ in applyInsets() }
-            .task(id: swarm?.id) {
-                if let swarm, swarm.board.isEmpty { await model.ensureSwarm(swarm.id) }
-            }
     }
 }

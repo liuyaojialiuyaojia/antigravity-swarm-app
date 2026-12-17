@@ -222,7 +222,58 @@
     return m ? m[1] : null;
   }
 
-  function renderLinkHtml(label, rawUrl) {
+  function linkIconKind(url, label, skipIcon) {
+    if (skipIcon || /<img\b/i.test(String(label || ""))) return "";
+    const raw = String(url || "").trim();
+    if (!raw || raw.startsWith("#") || /^mailto:/i.test(raw)) return "";
+    const fileExtKind = (pathStr, allowFolder) => {
+      const clean = String(pathStr || "").split("#")[0].split("?")[0];
+      if (!clean) return "";
+      if (allowFolder && clean.endsWith("/")) return "folder";
+      const base = clean.split("/").pop() || "";
+      const dot = base.lastIndexOf(".");
+      if (dot <= 0) return "";
+      const ext = base.slice(dot + 1).toLowerCase();
+      if (/^(swift|ts|tsx|js|jsx|mjs|cjs|py|rs|go|c|cc|cpp|h|hpp|java|kt|rb|sh|zsh|bash|css|scss|html|htm|xml|json|yaml|yml|toml|sql|diff|patch)$/.test(ext)) return "code";
+      if (/^(md|mdx|txt|pdf|doc|docx|rtf|csv|xlsx|ppt|pptx|log)$/.test(ext)) return "doc";
+      if (/^(png|jpg|jpeg|gif|webp|svg|heic|avif)$/.test(ext)) return "image";
+      return "";
+    };
+    if (/^https?:\/\//i.test(raw)) {
+      let host = "";
+      let pathname = "";
+      try {
+        const u = new URL(raw);
+        host = u.hostname.toLowerCase();
+        pathname = u.pathname || "";
+      } catch (_) {
+        const m = raw.match(/^https?:\/\/([^/?#]+)(\/[^?#]*)?/i);
+        host = m ? m[1].toLowerCase() : "";
+        pathname = m && m[2] ? m[2] : "";
+      }
+      if (/(^|\.)(github\.com|githubusercontent\.com|gist\.github\.com)$/.test(host)) return "github";
+      if (/(^|\.)arxiv\.org$/.test(host)) return "arxiv";
+      if (/(^|\.)wikipedia\.org$/.test(host)) return "wiki";
+      if (/(^|\.)(youtube\.com|youtu\.be)$/.test(host)) return "video";
+      if (/(^|\.)(x\.com|twitter\.com)$/.test(host)) return "x";
+      return fileExtKind(pathname, false) || "web";
+    }
+    const ext = fileExtKind(raw, true);
+    if (ext) return ext;
+    if (/^file:\/\//i.test(raw) || /^[a-z0-9][\w.-]*:\//i.test(raw)) {
+      const clean = raw.split("#")[0].split("?")[0];
+      const base = clean.split("/").pop() || "";
+      return !base || !base.includes(".") ? "folder" : "doc";
+    }
+    return "";
+  }
+
+  function linkIconAttr(url, label, skipIcon) {
+    const k = linkIconKind(url, label, skipIcon);
+    return k ? ` data-link-ico="${k}"` : "";
+  }
+
+  function renderLinkHtml(label, rawUrl, skipIcon) {
     const unescaped = unescapeHtml(rawUrl);
     const conv = parseConversationLink(unescaped);
     if (conv) {
@@ -235,27 +286,27 @@
       const chAttr = sidecar.channel ? ` data-open-swarm-channel="${escapeHtml(sidecar.channel)}"` : "";
       return `<a class="md-link-swarm" href="${escapeHtml(sidecar.href)}" data-open-swarm-target="${escapeHtml(sidecar.target)}"${seqAttr}${chAttr}>${label}</a>`;
     }
-    // cloud-host:/home/user/x.png: a file on a named machine, opened like file://cloud-host/home/user/x.png.
+    // cloud-host:/home/alice/x.png: a file on a named machine, opened like file://cloud-host/home/alice/x.png.
     const onMachine = /^([a-z0-9][\w.-]*):(\/(?!\/).*)$/i.exec(unescaped);
     if (onMachine && !/^(https?|file|mailto|tel|data|javascript|about|blob|conversation|swarm)$/i.test(onMachine[1])) {
       const file = parseFileLink(`file://${onMachine[1]}${onMachine[2]}`);
       if (file) {
         const ls = file.lineStart ? ` data-line-start="${file.lineStart}"` : "";
         const le = file.lineEnd ? ` data-line-end="${file.lineEnd}"` : "";
-        return `<a class="md-link-file" href="${escapeHtml(unescaped)}" data-open-file-path="${escapeHtml(file.path)}"${ls}${le}>${label}</a>`;
+        return `<a class="md-link-file" href="${escapeHtml(unescaped)}" data-open-file-path="${escapeHtml(file.path)}"${ls}${le}${linkIconAttr(unescaped, label, skipIcon)}>${label}</a>`;
       }
     }
     if (/^file:\/\//i.test(unescaped)) {
       const brain = parseBrainPath(unescaped);
       if (brain) {
         const url = brainMediaUrl(brain.convId, brain.relPath);
-        return `<a class="md-link-artifact" href="${escapeHtml(unescaped)}" data-open-artifact-conv="${escapeHtml(brain.convId)}" data-open-artifact-path="${escapeHtml(brain.relPath)}" data-open-artifact-url="${escapeHtml(url)}">${label}</a>`;
+        return `<a class="md-link-artifact" href="${escapeHtml(unescaped)}" data-open-artifact-conv="${escapeHtml(brain.convId)}" data-open-artifact-path="${escapeHtml(brain.relPath)}" data-open-artifact-url="${escapeHtml(url)}"${linkIconAttr(unescaped, label, skipIcon)}>${label}</a>`;
       }
       const file = parseFileLink(unescaped);
       if (file) {
         const ls = file.lineStart ? ` data-line-start="${file.lineStart}"` : "";
         const le = file.lineEnd ? ` data-line-end="${file.lineEnd}"` : "";
-        return `<a class="md-link-file" href="${escapeHtml(file.href)}" data-open-file-path="${escapeHtml(file.path)}"${ls}${le}>${label}</a>`;
+        return `<a class="md-link-file" href="${escapeHtml(file.href)}" data-open-file-path="${escapeHtml(file.path)}"${ls}${le}${linkIconAttr(file.href, label, skipIcon)}>${label}</a>`;
       }
       return label;
     }
@@ -283,12 +334,12 @@
         const pathAttr = api.fileMachine ? `${api.fileMachine}:${abs}` : abs;
         const ls = lineStart ? ` data-line-start="${lineStart}"` : "";
         const le = lineEnd ? ` data-line-end="${lineEnd}"` : "";
-        return `<a class="md-link-file" href="file://${escapeHtml(abs)}" data-open-file-path="${escapeHtml(pathAttr)}"${ls}${le}>${label}</a>`;
+        return `<a class="md-link-file" href="file://${escapeHtml(abs)}" data-open-file-path="${escapeHtml(pathAttr)}"${ls}${le}${linkIconAttr(`file://${abs}`, label, skipIcon)}>${label}</a>`;
       }
     }
     const safe = safeUrl(unescaped, "link");
     if (!safe) return label;
-    return `<a href="${escapeHtml(safe)}" rel="noopener noreferrer">${label}</a>`;
+    return `<a href="${escapeHtml(safe)}" rel="noopener noreferrer"${linkIconAttr(safe, label, skipIcon)}>${label}</a>`;
   }
 
   // ---- Lightweight syntax highlighter ---------------------------------------
@@ -313,14 +364,52 @@
     "echo", "cd", "git", "sudo", "bash", "sh", "zsh",
   ]);
 
-  function highlightDiff(code) {
-    return code.split("\n").map((line) => {
-      const e = escapeHtml(line);
-      if (line.startsWith("+") && !line.startsWith("+++")) return `<span class="tok-add">${e}</span>`;
-      if (line.startsWith("-") && !line.startsWith("---")) return `<span class="tok-del">${e}</span>`;
-      if (line.startsWith("@@")) return `<span class="tok-type">${e}</span>`;
-      return e;
-    }).join("\n");
+  function inferLangFromFilePath(path) {
+    const clean = String(path || "").trim().replace(/^["']|["']$/g, "");
+    if (!clean || clean === "/dev/null") return "";
+    const base = clean.split("/").pop() || "";
+    const dot = base.lastIndexOf(".");
+    if (dot < 0) return "";
+    const ext = base.slice(dot + 1).toLowerCase();
+    const map = {
+      swift: "swift", ts: "ts", tsx: "ts", js: "js", jsx: "js", mjs: "js", cjs: "js",
+      py: "py", rs: "rust", go: "go", c: "c", h: "c", cc: "cpp", cpp: "cpp", hpp: "cpp",
+      java: "java", kt: "kotlin", rb: "ruby", sh: "sh", bash: "bash", zsh: "zsh",
+      css: "css", scss: "css", html: "html", htm: "html", xml: "xml", svg: "xml",
+      json: "json", yaml: "yaml", yml: "yaml", toml: "toml", sql: "sql",
+      md: "md", mdx: "md",
+    };
+    return map[ext] || "";
+  }
+
+  function highlightDiffBlock(code, hintLang) {
+    const lines = String(code ?? "").split("\n");
+    let curLang = hintLang || "";
+    return lines.map((line, idx) => {
+      const nl = idx < lines.length - 1 ? '<span class="md-diff-nl" aria-hidden="true">\n</span>' : "";
+      if (/^(diff --git|index |--- |\+\+\+ )/.test(line)) {
+        const gitM = line.match(/^diff --git\s+a\/.+?\s+b\/(.+)$/);
+        const hdrM = !gitM && line.match(/^(?:\+\+\+|---)\s+(?:[ab]\/)?([^\t\r\n]+)/);
+        const inferred = inferLangFromFilePath(gitM ? gitM[1] : (hdrM ? hdrM[1] : ""));
+        if (inferred) curLang = inferred;
+        return `<span class="md-diff-line is-meta">${escapeHtml(line)}</span>${nl}`;
+      }
+      if (line.startsWith("@@")) {
+        return `<span class="md-diff-line is-hunk">${escapeHtml(line)}</span>${nl}`;
+      }
+      if (line.startsWith("+") || line.startsWith("-")) {
+        const sign = line[0];
+        const body = line.slice(1);
+        const bodyHtml = curLang ? highlight(body, curLang) : escapeHtml(body);
+        const cls = sign === "+" ? "is-add" : "is-del";
+        return `<span class="md-diff-line ${cls}"><span class="md-diff-sign">${sign}</span>${bodyHtml}</span>${nl}`;
+      }
+      if (curLang && line.startsWith(" ")) {
+        const bodyHtml = highlight(line.slice(1), curLang);
+        return `<span class="md-diff-line"><span class="md-diff-sign"> </span>${bodyHtml}</span>${nl}`;
+      }
+      return `<span class="md-diff-line">${curLang ? highlight(line, curLang) : escapeHtml(line)}</span>${nl}`;
+    }).join("");
   }
 
   const HIGHLIGHT_CACHE_MAX = 256;
@@ -746,8 +835,8 @@
   // ---- Inline Markdown ------------------------------------------------------
 
   // Characters a bare URL never runs into: whitespace, < (escaped as &lt;), CJK ideographs, kana,
-  // hangul, and CJK / full-width punctuation such as ，。：）】「」.
-  const URL_STOP = "\\s<\\u2E80-\\u303F\\u3040-\\u9FFF\\uAC00-\\uD7AF\\uF900-\\uFAFF\\uFE30-\\uFE4F\\uFF00-\\uFFEF";
+  // hangul, CJK / full-width punctuation (，。：）】「」) and Chinese typographic quotes/dashes (“”‘’—…).
+  const URL_STOP = "\\s<\\u00B7\\u2014\\u2018-\\u201F\\u2026\\u2E80-\\u303F\\u3040-\\u9FFF\\uAC00-\\uD7AF\\uF900-\\uFAFF\\uFE30-\\uFE4F\\uFF00-\\uFFEF";
   const BARE_URL = new RegExp(
     `(^|[^A-Za-z0-9/@.:=&;-]|&(?:gt|quot|#39);)(https?:\\/\\/(?:(?!&(?:lt|gt|quot|#39);)[^${URL_STOP}])+)`, "g");
 
@@ -798,7 +887,8 @@
     // 4. Links [label](url)
     // A URL may hold one level of balanced parentheses: [x](https://en.wikipedia.org/wiki/Foo_(bar)).
     s = s.replace(/\[([^\]]+)\]\(((?:[^()\s]|\([^()\s]*\))+)\)/g, (_, label, url) => {
-      return hold(renderLinkHtml(label, url));
+      const resolved = label.replace(/\u0000T(\d+)\u0000/g, (__, idx) => tokens[Number(idx)] || "");
+      return hold(renderLinkHtml(label, url, /<img\b/i.test(resolved)));
     });
 
     // 5. Bare URLs, as agents write them: next to CJK text and full-width punctuation, inside
@@ -806,7 +896,7 @@
     // punctuation; trailing ASCII punctuation, emphasis markers and an unbalanced ) stay outside.
     s = s.replace(/&lt;(https?:\/\/[^\s<>]+?)&gt;/g, (m, url) => {
       const safe = safeUrl(unescapeHtml(url), "link");
-      return safe ? hold(`<a href="${escapeHtml(safe)}" rel="noopener noreferrer">${escapeHtml(safe)}</a>`) : m;
+      return safe ? hold(`<a href="${escapeHtml(safe)}" rel="noopener noreferrer"${linkIconAttr(safe, safe)}>${escapeHtml(safe)}</a>`) : m;
     });
     s = s.replace(BARE_URL, (m, pre, url) => {
       let trailing = "";
@@ -826,7 +916,7 @@
       const safe = safeUrl(unescapeHtml(url), "link");
       if (!safe) return m;
       const escaped = escapeHtml(safe);
-      return pre + hold(`<a href="${escaped}" rel="noopener noreferrer">${escaped}</a>`) + trailing;
+      return pre + hold(`<a href="${escaped}" rel="noopener noreferrer"${linkIconAttr(safe, escaped)}>${escaped}</a>`) + trailing;
     });
 
     // 5b. @id naming an agent shows as that agent (its mark and name), when the app knows it.
@@ -936,11 +1026,13 @@
 
   function renderCodeBlock(code, lang) {
     const cleanLang = String(lang || "").trim().split(/\s+/)[0] || "";
-    if (cleanLang.toLowerCase() === "mermaid") {
+    const low = cleanLang.toLowerCase();
+    if (low === "mermaid") {
       return `<div class="md-mermaid" data-mermaid-src="${escapeHtml(code)}">` +
         `<pre class="md-mermaid-fallback"><code>${escapeHtml(code)}</code></pre></div>`;
     }
-    const highlighted = highlight(code, cleanLang);
+    const diffMatch = low.match(/^(?:diff|patch)(?:[-:](.+))?$/);
+    const highlighted = diffMatch ? highlightDiffBlock(code, diffMatch[1] || "") : highlight(code, cleanLang);
     return `<div class="md-code">` +
       `<div class="md-code-head">` +
       `<span class="md-code-lang">${escapeHtml(cleanLang || "code")}</span>` +

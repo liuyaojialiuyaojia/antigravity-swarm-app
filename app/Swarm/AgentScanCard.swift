@@ -1,22 +1,21 @@
 import SwiftUI
 
-/// The top of the Overview: the agent the pane is about, as a compact 152 pt precision scan card
-/// (the user, 2026-12-06, app-bugs#237). On the left, a 3D wireframe of the agent's mark over a soft
-/// radial glow of its color runs a C1-continuous self-check cycle (360° diagnostic spin -> additive
-/// laser scan -> smooth node sync -> soft breathing) with 3D eyes synced 1:1 to `Bloub.pose`.
+/// The top of the Overview: the agent the pane is
+/// about, as a compact 152 pt precision scan card (the user, 2026-12-06, app-bugs#237; refined
+/// 2026-12-07 to replace `First Token` with the 48-hour binary working/idle strip `48h Activity`).
+/// On the left, a 3D wireframe of the agent's mark over a soft radial glow of its color runs a
+/// C1-continuous self-check cycle with 3D eyes synced 1:1 to `Bloub.pose`.
 /// Unbounded scalars (`Age` top-left, `Cost` bottom-left) sit cleanly in the left corners without
-/// fake bars; on the right, 3 bounded-scale metrics (`Cache Hit`, `First Token`, `Context`) connect
-/// to live 3D surface pins via 45° leader lines feeding into crisp 4.5 pt segmented bars.
+/// fake bars; on the right, 3 precision bars (`Cache Hit`, `48h Activity`, `Context`) connect to
+/// live 3D surface pins via 45° leader lines feeding into crisp 4.5 pt bars.
 struct AgentScanCard: View {
     @Environment(AppModel.self) private var model
-    @Environment(Nav.self) private var nav
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     /// The conversation this card is about.
     let id: String
-    let name: String
     let look: Look
     let state: AgentState
 
@@ -30,30 +29,24 @@ struct AgentScanCard: View {
 #endif
 
     var body: some View {
-        Button {
-            guard !nav.isIgnoringDrawerTap else { return }
-            nav.keys.details = id
-        } label: {
-            // Keep animating on visible unfocused Mac Catalyst windows (`scenePhase != .background`);
-            // only pause on Reduce Motion, app background, or archived `.stopped` agents (app-bugs#259).
-            let animating = !reduceMotion && scenePhase != .background && state != .stopped
-            let interval = state.isBusy ? (1.0 / 30.0) : (1.0 / 18.0)
-            TimelineView(.animation(minimumInterval: interval, paused: !animating)) { ctx in
-                cardContent(at: ctx.date.timeIntervalSinceReferenceDate, nowUnix: ctx.date.timeIntervalSince1970)
-            }
-            .frame(maxWidth: .infinity)
-            .frame(height: Self.cardHeight)
-            .hitArea(.rect)
+        let animating = !reduceMotion && scenePhase != .background
+        let interval = state.isBusy ? (1.0 / 30.0) : (1.0 / 18.0)
+        let canvasView = TimelineView(.animation(minimumInterval: interval, paused: !animating)) { ctx in
+            cardContent(at: ctx.date.timeIntervalSinceReferenceDate, nowUnix: ctx.date.timeIntervalSince1970)
         }
-        .buttonStyle(.plain)
-        .accessibilityLabel("\(name), Details")
+        .frame(maxWidth: .infinity)
+        .frame(height: Self.cardHeight)
+
+        canvasView
         .task(id: id) {
             cycleStart = Date.timeIntervalSinceReferenceDate
         }
         .onChange(of: state.isBusy) { _, busy in
             if busy { cycleStart = Date.timeIntervalSinceReferenceDate }
         }
-        .task(id: "\(id)|\(state.isBusy)") { await load() }
+        .task(id: "\(id)|\(state.isBusy)") {
+            await load()
+        }
     }
 
     // MARK: Telemetry
@@ -61,8 +54,10 @@ struct AgentScanCard: View {
     private struct Metric {
         var label: String
         var value: String
-        /// What the 4.5 pt bar shows: one share of full scale, or segmented shares side by side.
-        var shares: [Double]
+        /// What the 4.5 pt bar shows: scalar/segmented shares from left, or normalized `[u0, u1]`
+        /// binary working intervals across 48 hours when `intervals` is non-nil.
+        var shares: [Double] = []
+        var intervals: [(Double, Double)]? = nil
     }
 
     private var contextHelp: String {
@@ -78,9 +73,17 @@ struct AgentScanCard: View {
     private var metrics: [Metric] {
         let t = info?.tokens
         let hit: Double? = t.flatMap { $0.input + $0.cached > 0 ? Double($0.cached) / Double($0.input + $0.cached) : nil }
-        let first = info?.time?.groups.first { $0.key == "first_token" }?.seconds
-        let calls = info?.calls ?? 0
-        let ttft: Double? = first.flatMap { calls > 0 ? $0 / Double(calls) : nil }
+        let act = info?.activity48h
+        let actIntervals: [(Double, Double)] = act.map { a in
+            let span = max(1, a.end - a.start)
+            return a.intervals.compactMap { pair -> (Double, Double)? in
+                guard pair.count >= 2 else { return nil }
+                let u0 = max(0, min(1, (pair[0] - a.start) / span))
+                let u1 = max(u0, min(1, (pair[1] - a.start) / span))
+                return (u0, u1)
+            }
+        } ?? []
+        let actValue: String = act.map { $0.workingSeconds > 0 ? StepText.span($0.workingSeconds) : "0m" } ?? "–"
         let ctx: [Double] = info?.context.map { c in
             guard c.max > 0 else { return [] }
             let sorted = c.groups
@@ -100,10 +103,12 @@ struct AgentScanCard: View {
             if tail >= 0.008 { major.append(tail) }
             return major.isEmpty ? [Double(c.used) / Double(c.max)] : major
         } ?? []
+        let ctxLabel = "Context"
+        let ctxVal: String = info?.context.map { compact($0.used) } ?? "–"
         return [
             Metric(label: "Cache Hit", value: hit.map { "\(Int(($0 * 100).rounded()))%" } ?? "–", shares: [hit ?? 0]),
-            Metric(label: "First Token", value: ttft.map(StepText.duration) ?? "–", shares: [ttft.map { $0 / 10 } ?? 0]),
-            Metric(label: "Context", value: info?.context.map { compact($0.used) } ?? "–", shares: ctx),
+            Metric(label: "48h Activity", value: actValue, intervals: actIntervals),
+            Metric(label: ctxLabel, value: ctxVal, shares: ctx),
         ]
     }
 
@@ -135,10 +140,8 @@ struct AgentScanCard: View {
     private var bloubMotion: Bloub.Motion {
         switch state {
         case .working, .speaking: .working
-        case .watching: .watching
         case .asking: .asking
-        case .stopped: .stopped
-        default: .still
+        case .idle: .still
         }
     }
 
@@ -147,14 +150,13 @@ struct AgentScanCard: View {
     }
 
     private var scanMode: ScanChoreography.Mode {
-        if reduceMotion || state == .stopped { return .stopped }
+        if reduceMotion { return .stopped }
         if state.isBusy { return .active }
-        if state == .watching { return .watching }
         return .calm
     }
 
     private func liveEyePose(at t: Double) -> Bloub.Pose {
-        guard !reduceMotion, state != .stopped else { return Bloub.Pose() }
+        guard !reduceMotion else { return Bloub.Pose() }
         var p = Bloub.pose(bloubMotion, seed: bloubSeed, at: t) {
             ScanSafeGaze.look(shape: look.shape, face: look.face, $0)
         }
@@ -488,21 +490,32 @@ struct AgentScanCard: View {
             }
             g.stroke(ticks, with: .color(tint.opacity(0.20)), lineWidth: 0.7)
 
-            // Crisp filled bar segments (2.5 pt clear gaps + stepped opacity for multi-segment Context)
-            let parts = m.shares.map { min(1, max(0, $0)) }.filter { $0 > 0 }
-            let total = parts.reduce(0, +)
-            let scaleFix = total > 1 ? 1 / total : 1
-            let gap: CGFloat = parts.count > 1 ? 2.5 : 0
-            var cursorX = layout.shelfLeft
-            for (si, rawShare) in parts.enumerated() {
-                let share = rawShare * scaleFix
-                let segW = max(2, layout.barWidth * share - (si < parts.count - 1 ? gap : 0))
-                let aBase = parts.count == 1 ? 0.92 : (si < segAlphas.count ? segAlphas[si] : 0.24)
-                let fillA = min(1, aBase + glow * 0.10)
-                let r = parts.count == 1 ? barR : segR
-                let segRect = CGRect(x: cursorX, y: barY, width: segW, height: barH)
-                g.fill(Path(roundedRect: segRect, cornerRadius: r), with: .color(tint.opacity(fillA)))
-                cursorX += segW + gap
+            // Crisp filled bar segments (48h binary working/idle strip OR scalar/segmented shares)
+            if let intervals = m.intervals {
+                var clipped = g
+                clipped.clip(to: Path(roundedRect: trackRect, cornerRadius: barR))
+                let fillA = min(1, 0.92 + glow * 0.08)
+                for (u0, u1) in intervals {
+                    let sx = layout.shelfLeft + layout.barWidth * u0
+                    let sw = max(1.4, layout.barWidth * (u1 - u0))
+                    clipped.fill(Path(CGRect(x: sx, y: barY, width: sw, height: barH)), with: .color(tint.opacity(fillA)))
+                }
+            } else {
+                let parts = m.shares.map { min(1, max(0, $0)) }.filter { $0 > 0 }
+                let total = parts.reduce(0, +)
+                let scaleFix = total > 1 ? 1 / total : 1
+                let gap: CGFloat = parts.count > 1 ? 2.5 : 0
+                var cursorX = layout.shelfLeft
+                for (si, rawShare) in parts.enumerated() {
+                    let share = rawShare * scaleFix
+                    let segW = max(2, layout.barWidth * share - (si < parts.count - 1 ? gap : 0))
+                    let aBase = parts.count == 1 ? 0.92 : (si < segAlphas.count ? segAlphas[si] : 0.24)
+                    let fillA = min(1, aBase + glow * 0.10)
+                    let r = parts.count == 1 ? barR : segR
+                    let segRect = CGRect(x: cursorX, y: barY, width: segW, height: barH)
+                    g.fill(Path(roundedRect: segRect, cornerRadius: r), with: .color(tint.opacity(fillA)))
+                    cursorX += segW + gap
+                }
             }
 
             // Precision hollow anchor pin on the 3D Bloub surface
@@ -587,8 +600,6 @@ private struct ScanChoreography {
         case stopped
         /// Idle or asking: 18 fps gentle breathing + subtle 3D drift + natural blinks.
         case calm
-        /// Watching a background task: 18 fps soft breathing + gentle 3D sway + synced peering eyes.
-        case watching
         /// Working or speaking: 30 fps full C1-continuous self-check cycle.
         case active
     }
@@ -627,13 +638,12 @@ private struct ScanChoreography {
                 scan: nil, scanPower: 0, nodeGlow: [0, 0, 0],
                 sx: 1, sy: 1, sz: 1
             )
-        case .calm, .watching:
-            let watch = mode == .watching
-            let yawAmp = watch ? 9.0 : 6.0
-            let pitchAmp = watch ? 3.5 : 2.5
-            let rollAmp = watch ? 1.8 : 1.2
-            let breathAmp = watch ? 0.026 : 0.022
-            let breathPeriod = watch ? 2.4 : 2.6
+        case .calm:
+            let yawAmp = 6.0
+            let pitchAmp = 2.5
+            let rollAmp = 1.2
+            let breathAmp = 0.022
+            let breathPeriod = 2.6
             let breathSq = breathAmp * sin(t * (2 * .pi / breathPeriod) + ph)
             let sy = 1 - breathSq
             let sx = pow(1 / sy, 0.9)

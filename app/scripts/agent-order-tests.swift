@@ -1,7 +1,4 @@
-// Unit tests for AgentOrder.overviewList / rankSignature / rankRows:
-// Overview's Agents list includes Parent, regular workers (pinned first), and direct subagents
-// without dropping direct subagents, duplicating rows, or flattening second-level subagents
-// (app-bugs#85).
+// Unit tests for AgentOrder.overviewList / rankSignature / rankRows (flat peer model).
 // Run by scripts/agent-state-check.js, compiled with Swarm/AgentOrder.swift, Swarm/RecentUse.swift,
 // and Swarm/Models.swift.
 import Foundation
@@ -11,179 +8,122 @@ func check(_ cond: Bool, _ what: String, line: Int = #line) {
     if !cond { failures += 1; print("FAIL line \(line): \(what)") }
 }
 
-func worker(
+func peer(
     _ name: String,
-    conv: String? = nil,
-    parent: String? = nil,
+    session: String? = nil,
     state: String = "waiting",
-    updated: Double? = nil
-) -> Member {
-    Member(
+    lastTs: Double? = nil
+) -> PeerAgent {
+    PeerAgent(
         name: name,
-        kind: "worker",
-        parent: parent,
-        role: "worker",
-        conversation: conv ?? "conv-\(name)",
+        session: session ?? "conv-\(name)",
         state: state,
-        updated: updated
+        lastTs: lastTs
     )
 }
 
 func subagent(
     _ name: String,
-    conv: String? = nil,
-    parent: String? = "coordinator",
+    session: String? = nil,
+    parentConversation: String? = "conv-self",
     state: String = "working",
-    since: Double? = nil,
-    updated: Double? = nil
-) -> Member {
-    Member(
+    since: Double? = nil
+) -> PeerAgent {
+    PeerAgent(
         name: name,
-        kind: "subagent",
-        parent: parent,
-        since: since,
-        conversation: conv ?? "sub-\(name)",
+        session: session ?? "sub-\(name)",
         state: state,
-        updated: updated
+        subagent: true,
+        parentConversation: parentConversation,
+        since: since
     )
 }
 
 let now: Double = 1_700_000_000
 
-// 1. Worker with Parent and 4 direct subagents (the app-bugs#85 screenshot scenario).
+// 1. Active/asking peers come first, then idle peers by recency; self and nested subagents excluded.
 do {
-    let lead = Member(name: "coordinator", conversation: "coord-1", state: "waiting", updated: now - 30)
-    let focus = worker("compat-audit", conv: "conv-compat", parent: "coordinator", state: "working", updated: now - 5)
-    let subs = [
-        subagent("Runner Core Auditor", parent: "compat-audit", since: now - 240, updated: now - 20),
-        subagent("iOS Swift Compat Auditor", parent: "compat-audit", since: now - 200, updated: now - 10),
-        subagent("Runner & Runtime Auditor", parent: "compat-audit", since: now - 180, updated: now - 60),
-        subagent("Web Frontend Compat Auditor", parent: "compat-audit", since: now - 120, updated: now - 5),
-    ]
-    let members = [focus] + subs
-    let rank = AgentOrder.rank(AgentOrder.rankRows(for: members), opens: [:], now: now)
-    let listed = AgentOrder.overviewList(
-        members: members,
-        focusName: focus.name,
-        parent: lead,
-        pinnedIDs: [],
-        rank: rank,
-        isStopped: { $0.state == "stopped" }
-    )
-    check(listed.count == 5, "expected Parent + 4 direct subagents, got \(listed.count)")
-    check(listed.first?.name == "coordinator", "Parent stays first")
-    check(Set(listed.dropFirst().map(\.name)) == Set(subs.map(\.name)), "all 4 direct subagents listed")
-    check(Set(listed.map(\.id)).count == listed.count, "no duplicate ids")
-}
+    let selfPeer = peer("self-agent", session: "conv-self", state: "waiting", lastTs: now)
+    let pOld = peer("peer-old", session: "c-old", state: "waiting", lastTs: now - 3600)
+    let pRecent = peer("peer-recent", session: "c-recent", state: "waiting", lastTs: now - 120)
+    let pBusy = peer("peer-busy", session: "c-busy", state: "working", lastTs: now - 1800)
+    let pAsk = peer("peer-ask", session: "c-ask", state: "asking", lastTs: now - 900)
+    let subDirect = subagent("Direct Sub", session: "c-sub", parentConversation: "conv-self", state: "working", since: now - 60)
+    let subNested = subagent("Nested Sub", session: "c-nested", parentConversation: "c-busy", state: "working", since: now - 10)
+    let all = [selfPeer, pOld, pRecent, pBusy, pAsk, subDirect, subNested]
 
-// 2. Coordinator with pinned workers, unpinned workers, direct subagents, 2nd-level subagents, and archived workers.
-do {
-    let wPin1 = worker("w-pin-1", conv: "c-pin-1", updated: now - 3600)
-    let wPin2 = worker("w-pin-2", conv: "c-pin-2", updated: now - 7200)
-    let wOld = worker("w-old", conv: "c-old", updated: now - 1800)
-    let wRecent = worker("w-recent", conv: "c-recent", updated: now - 300)
-    let wStopped = worker("w-stopped", conv: "c-stopped", state: "stopped", updated: now - 10)
-    let subDirect = subagent("Direct Research", conv: "c-sub-direct", parent: "coordinator", since: now - 120, updated: 0)
-    let subNested = subagent("Nested Helper", conv: "c-sub-nested", parent: "w-recent", since: now - 30, updated: now - 30)
-    let members = [wOld, wPin2, wRecent, wPin1, wStopped, subDirect, subNested]
-
-    let rank = AgentOrder.rank(AgentOrder.rankRows(for: members), opens: [:], now: now)
+    let rank = AgentOrder.rank(AgentOrder.rankRows(for: all), opens: [:], now: now)
     let listed = AgentOrder.overviewList(
-        members: members,
-        focusName: "coordinator",
-        parent: nil,
-        pinnedIDs: ["c-pin-1", "c-pin-2", "c-sub-direct"],
+        peers: all,
+        selfSessionID: "conv-self",
+        selfBoardID: "self-agent",
         rank: rank,
-        isStopped: { $0.state == "stopped" }
+        isActive: { $0.state == "working" || $0.state == "asking" }
     )
     let names = listed.map(\.name)
-    // Pinned workers first in pin order (subagent ignores pin list), then Direct Research (since -120),
-    // then w-recent (-300), then w-old (-1800). w-stopped and Nested Helper excluded.
-    check(names == ["w-pin-1", "w-pin-2", "Direct Research", "w-recent", "w-old"],
-          "unexpected coordinator order: \(names)")
+    check(names == ["Direct Sub", "peer-ask", "peer-busy", "peer-recent", "peer-old"],
+          "expected active/asking by recency then idle by recency, got \(names)")
 }
 
-// 3. Newly started direct subagent not yet in `rank` floats ahead of older ranked workers, below pinned workers.
+// 2. Newly appearing peer not yet in `rank` floats ahead of older ranked peers in its group.
 do {
-    let wPin = worker("w-pin", conv: "c-pin", updated: now - 3600)
-    let wRanked = worker("w-ranked", conv: "c-ranked", updated: now - 600)
-    let subNew = subagent("Fresh Subagent", conv: "c-sub-new", parent: "coordinator", since: now - 5, updated: now - 5)
-    let oldRank = AgentOrder.rank(AgentOrder.rankRows(for: [wPin, wRanked]), opens: [:], now: now)
+    let pRanked = peer("p-ranked", session: "c-ranked", state: "waiting", lastTs: now - 600)
+    let pNew = peer("p-new", session: "c-new", state: "waiting", lastTs: now - 5)
+    let oldRank = AgentOrder.rank(AgentOrder.rankRows(for: [pRanked]), opens: [:], now: now)
     let listed = AgentOrder.overviewList(
-        members: [wPin, wRanked, subNew],
-        focusName: "coordinator",
-        parent: nil,
-        pinnedIDs: ["c-pin"],
+        peers: [pRanked, pNew],
+        selfSessionID: "conv-self",
+        selfBoardID: nil,
         rank: oldRank,
-        isStopped: { $0.state == "stopped" }
+        isActive: { _ in false }
     )
-    check(listed.map(\.name) == ["w-pin", "Fresh Subagent", "w-ranked"],
-          "unranked new subagent should appear after pinned and before older ranked workers, got \(listed.map(\.name))")
+    check(listed.map(\.name) == ["p-new", "p-ranked"],
+          "unranked new peer should float ahead of older ranked peer, got \(listed.map(\.name))")
 }
 
-// 4. Standalone chat (not a board coordinator) with running subagents still populates Agents list.
+// 3. Deduplication and rankSignature sensitivity to state / timestamp changes.
 do {
-    let sub1 = subagent("Explorer", conv: "c-exp", parent: "coordinator", since: now - 90, updated: now - 15)
-    let sub2 = subagent("Reviewer", conv: "c-rev", parent: nil, since: now - 40, updated: now - 10)
-    let members = [sub1, sub2]
-    let rank = AgentOrder.rank(AgentOrder.rankRows(for: members), opens: [:], now: now)
-    let listed = AgentOrder.overviewList(
-        members: members,
-        focusName: "coordinator",
-        parent: nil,
-        pinnedIDs: [],
-        rank: rank,
-        isStopped: { $0.state == "stopped" }
-    )
-    check(listed.map(\.name) == ["Explorer", "Reviewer"] || listed.map(\.name) == ["Reviewer", "Explorer"],
-          "standalone chat direct subagents should appear in Agents list, got \(listed.map(\.name))")
-    check(listed.count == 2, "expected 2 standalone subagents, got \(listed.count)")
-}
+    let p1 = peer("p1", session: "c-1", state: "waiting", lastTs: now - 300)
+    let p2 = peer("p1", session: "c-1", state: "working", lastTs: now - 300)
+    let s1 = subagent("Sub A", session: "c-s1", parentConversation: "conv-self", state: "working", since: now - 30)
+    check(AgentOrder.rankSignature(for: [p1]) != AgentOrder.rankSignature(for: [p2]),
+          "rankSignature changes when peer state changes")
+    check(AgentOrder.rankSignature(for: [p1]) != AgentOrder.rankSignature(for: [p1, s1]),
+          "rankSignature changes when a subagent starts")
 
-// 5. Focused worker that spawned both a child worker and a direct subagent keeps 2nd-level subagents nested.
-do {
-    let lead = Member(name: "coordinator", conversation: "coord-1", state: "waiting", updated: now - 50)
-    let focus = worker("lead-worker", conv: "c-focus", parent: "coordinator", updated: now - 20)
-    let childWorker = worker("sub-worker", conv: "c-child", parent: "lead-worker", updated: now - 200)
-    let directSub = subagent("Direct Auditor", conv: "c-direct", parent: "lead-worker", since: now - 100, updated: now - 100)
-    let grandSub = subagent("Grandchild Sub", conv: "c-grand", parent: "sub-worker", since: now - 10, updated: now - 10)
-    let members = [focus, childWorker, directSub, grandSub]
-    let rank = AgentOrder.rank(AgentOrder.rankRows(for: members), opens: [:], now: now)
-    let listed = AgentOrder.overviewList(
-        members: members,
-        focusName: focus.name,
-        parent: lead,
-        pinnedIDs: [],
-        rank: rank,
-        isStopped: { $0.state == "stopped" }
-    )
-    check(listed.map(\.name) == ["coordinator", "Direct Auditor", "sub-worker"],
-          "worker should list parent, direct subagent, and child worker without grandchild subagent, got \(listed.map(\.name))")
-}
-
-// 6. Deduplication and rankSignature sensitivity to subagent lifecycle/state changes.
-do {
-    let w = worker("w1", conv: "c-w1", updated: now - 300)
-    let s1 = subagent("Sub A", conv: "c-s1", parent: "coordinator", state: "working", since: now - 30)
-    let s1Asking = subagent("Sub A", conv: "c-s1", parent: "coordinator", state: "asking", since: now - 30)
-    let sigWithout = AgentOrder.rankSignature(for: [w])
-    let sigWorking = AgentOrder.rankSignature(for: [w, s1])
-    let sigAsking = AgentOrder.rankSignature(for: [w, s1Asking])
-    check(sigWithout != sigWorking, "rankSignature changes when a subagent starts")
-    check(sigWorking != sigAsking, "rankSignature changes when a subagent changes state")
-
-    // Duplicate member id never appears twice, and an agent never lists itself as a child
-    // (e.g., if `swarm.members` includes a `"coordinator"` entry with parent == nil).
-    let coordSelf = Member(name: "coordinator", role: "coordinator", conversation: "coord-1", state: "waiting", updated: now)
     let dup = AgentOrder.overviewList(
-        members: [coordSelf, w, s1, s1],
-        focusName: "coordinator",
-        parent: w,
-        pinnedIDs: ["c-w1"],
+        peers: [p1, p1, s1, s1],
+        selfSessionID: "conv-self",
+        selfBoardID: nil,
         rank: [],
-        isStopped: { _ in false }
+        isActive: { $0.state == "working" }
     )
-    check(dup.map(\.id) == ["c-w1", "c-s1"], "duplicate ids and self-entry must be excluded, got \(dup.map(\.id))")
+    check(dup.map(\.id) == ["c-s1", "c-1"], "duplicate ids must be excluded, got \(dup.map(\.id))")
+}
+
+// Work timestamps and spawn provenance are independent of mentions and last interaction.
+do {
+    var cold = peer("cold", lastTs: now)
+    cold.spawnedBy = "me"
+    cold.lastWork = now - 601
+    var mine = peer("mine")
+    mine.spawnedBy = "me"
+    mine.lastWork = now - 600
+    var live = peer("live", state: "working")
+    live.spawnedBy = "me"
+    var other = peer("other", state: "working")
+    other.direct = true
+    other.spawnedBy = "someone"
+    var recent = peer("recent")
+    recent.lastWork = now - 1
+    let rows = [cold, other, recent, mine, live]
+    func names(_ owner: String?, _ time: Double) -> [String] {
+        AgentOrder.overviewList(peers: rows, selfSessionID: "self", selfBoardID: owner,
+                                rank: rows.map(\.id), now: time, isActive: { $0.state == "working" }).map(\.name)
+    }
+    check(names("me", now) == ["live", "mine", "other", "recent", "cold"], "inclusive 10 minute boundary")
+    check(names("me", now + 1) == ["live", "other", "recent", "cold", "mine"], "expired work loses boost")
+    check(names(nil, now) == ["other", "live", "recent", "mine", "cold"], "no owner means no creator boost")
 }
 
 print(failures == 0 ? "agent order tests: ok" : "agent order tests: \(failures) failed")

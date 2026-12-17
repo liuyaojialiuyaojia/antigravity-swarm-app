@@ -2,6 +2,16 @@
    controls, document-level scrolling under the native header, and adaptive
    iOS / Mac Catalyst typography. */
 
+/* Registered so they can glide in the keyboard's time (`:root` transition). */
+/* The gliding copies of the dock's values, animated on the boxes that use them (below). Not
+   inherited: animated on :root, every element of the transcript was restyled on every frame of the
+   keyboard (a long chat on the Mac drew a frame every 200 ms). */
+@property --dock-float-a { syntax: "<length>"; inherits: false; initial-value: 0px; }
+@property --kb-offset-a { syntax: "<length>"; inherits: false; initial-value: 0px; }
+@property --panel-x-a { syntax: "<length>"; inherits: false; initial-value: 16px; }
+@property --panel-w-a { syntax: "<length>"; inherits: false; initial-value: 0px; }
+@property --composer-mask-height-a { syntax: "<length>"; inherits: false; initial-value: 0px; }
+
 :root {
   --paper: #ffffff;
   --bubble: #f2f2f7;
@@ -37,10 +47,21 @@
   --safe-top: env(safe-area-inset-top, 0px);
   --safe-bottom: env(safe-area-inset-bottom, 0px);
   --vv-height: 100dvh;
-  --kb-offset: 0px;
-  --dock-height: 92px;
-  --composer-mask-height: 0px;
+  /* The native composer (Composer.swift) over the page's foot, from the app's `dock` message (app.js
+     `syncDock`): how much of the foot it covers with the queued messages above it (--dock-height),
+     the same gliding with the keyboard (--dock-float), the panel's column (--panel-x/-w), the
+     keyboard under it (--kb-offset) and the fade under the panel (--composer-mask-*). */
+  --dock-height: 0px;
+  --native-dock: 0px;
+  --dock-dur: 0ms;
+  /* UIKit's keyboard curve, close enough for what hangs above the composer. */
+  --ease-keyboard: cubic-bezier(.38, .7, .125, 1);
   --composer-mask-fade: 0px;
+  --dock-float: 0px;
+  --kb-offset: 0px;
+  --panel-x: 16px;
+  --panel-w: 0px;
+  --composer-mask-height: 0px;
   --board-indent: 22px;
   --hairline: 1px;
 
@@ -54,14 +75,12 @@
   --font-code: calc(13px * var(--text-scale, 1));
   --font-table: calc(15px * var(--text-scale, 1));
   --btn-size: 40px;
-  /* Messages-style single-row Liquid Glass composer (the user, 2026-12-07):
-     a 44 pt circular + beside a 44 pt capsule (radius 22 pt), 10 pt apart. */
+  /* One field and one toolbar share the glass surface. */
   --composer-h: 44px;
-  --composer-r: 22px;
-  --composer-btn: 30px;
-  --composer-gap: 10px;
-  --composer-pad-x: 16px;
-  --composer-rest-h: 72px;
+  --composer-pad: 8px;
+  --composer-field: 48px;
+  --composer-r: calc(var(--composer-field) / 2 + var(--composer-pad));
+  --composer-rest-h: calc(2 * var(--composer-pad) + var(--composer-field) + var(--composer-h) + 4px + 28px);
 
   /* Syntax highlighting (Light) */
   --tok-kw: #9b2393;
@@ -140,11 +159,9 @@ html[data-platform="mac"] {
   --btn-size: 32px;
   /* Mac: 36 pt, the size of the toolbar's round buttons (44 read as too big). */
   --composer-h: 36px;
-  --composer-r: 18px;
-  --composer-btn: 24px;
-  --composer-gap: 8px;
-  --composer-pad-x: var(--pad-x);
-  --composer-rest-h: 52px;
+  --composer-field: 36px;
+  --composer-pad: 6px;
+  --composer-rest-h: 104px;
   --board-indent: 18px;
 }
 
@@ -300,7 +317,7 @@ html.standalone body {
   background: var(--paper);
 }
 
-img, svg, button, .sym, .att-thumb, .user-media-tile {
+img, svg, button, .sym, .user-media-tile {
   -webkit-user-drag: none;
 }
 
@@ -333,8 +350,7 @@ button:focus-visible, a:focus-visible, [tabindex]:focus-visible {
 .md blockquote,
 .md table,
 pre,
-code,
-.composer-input {
+code {
   -webkit-user-select: text;
   user-select: text;
   -webkit-touch-callout: default;
@@ -386,36 +402,6 @@ a[href] {
   pointer-events: none;
 }
 
-/* System SF Symbols (overridden at init with @3x UIImage(systemName:) alpha-mask PNGs in native builds;
-   precision Apple SF-proportioned SVG masks serve as fallback in standalone Playwright previews). */
-:root {
-  --sf-mask-mic: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect x='8.5' y='2.8' width='7' height='11.4' rx='3.5' fill='none' stroke='%23000' stroke-width='1.85'/%3E%3Cpath d='M5.4 11.2a6.6 6.6 0 0 0 13.2 0' fill='none' stroke='%23000' stroke-width='1.85' stroke-linecap='round'/%3E%3Cpath d='M12 17.8v3.4M8.8 21.2h6.4' fill='none' stroke='%23000' stroke-width='1.85' stroke-linecap='round'/%3E%3C/svg%3E");
-  --sf-mask-waveform: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M4 10v4M8 7v10M12 4.5v15M16 7v10M20 10v4' fill='none' stroke='%23000' stroke-width='2.1' stroke-linecap='round'/%3E%3C/svg%3E");
-  --sf-mask-arrow-up: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M12 19V5M5.5 11.5L12 5l6.5 6.5' fill='none' stroke='%23000' stroke-width='2.8' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
-  --sf-mask-stop-fill: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect x='5' y='5' width='14' height='14' rx='3.2' fill='%23000'/%3E%3C/svg%3E");
-  --sf-mask-xmark: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M6.2 6.2L17.8 17.8M17.8 6.2L6.2 17.8' fill='none' stroke='%23000' stroke-width='2.2' stroke-linecap='round'/%3E%3C/svg%3E");
-  --sf-mask-paperplane-fill: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M21.4 3.1 2.9 10.2c-.8.3-.8 1.4 0 1.7l6.9 2.4 2.4 6.9c.3.8 1.4.8 1.7 0L21 3.6c.1-.4-.2-.7-.6-.5zM10.6 13.4l6.3-6.3'/%3E%3C/svg%3E");
-}
-
-.sf-icon {
-  display: inline-block;
-  width: var(--sf-size, 17px);
-  height: var(--sf-size, 17px);
-  background-color: currentColor;
-  -webkit-mask-image: var(--sf-mask);
-  mask-image: var(--sf-mask);
-  -webkit-mask-repeat: no-repeat;
-  mask-repeat: no-repeat;
-  -webkit-mask-position: center;
-  mask-position: center;
-  -webkit-mask-size: contain;
-  mask-size: contain;
-  user-select: none;
-  -webkit-user-select: none;
-  flex: none;
-  pointer-events: none;
-}
-
 /* ---- Liquid Glass (private WebKit system material with @supports fallback) ---- */
 
 .glass {
@@ -456,6 +442,12 @@ a[href] {
 
 /* ---- Transcript ---- */
 
+/* The keyboard transition captures the web view without its native paper.
+   Keep the paper under the ink in that capture so the glass sees the same backdrop. */
+html[data-platform="ios"] #root:has(> .transcript) {
+  background: var(--paper);
+}
+
 .transcript {
   display: flex;
   flex-direction: column;
@@ -475,7 +467,7 @@ a[href] {
   min-width: 0;
   margin-top: 18px;
   color: var(--ink-quiet);
-  font-size: var(--font-sub);
+  font-size: var(--font-ui);
   font-variant-numeric: tabular-nums;
   line-height: 1.3;
 }
@@ -607,7 +599,8 @@ html[data-platform="mac"] .time-sep {
 }
 .transcript-blocks > :first-child > .block-user { margin-top: 4px; }
 /* Quiet metadata above a blue bubble: who sent a brief (`.user-from`) or when a message arrived
-   (`.user-time`), kept at `--font-sub` tabular-nums so it never outweighs day headers. */
+   (`.user-time`). The sender's chip sits at `--font-ui` like `.turn-source`'s; the clock times stay
+   at `--font-sub` tabular-nums so they never outweigh day headers. */
 .user-from,
 .user-time {
   display: inline-flex;
@@ -619,13 +612,15 @@ html[data-platform="mac"] .time-sep {
   line-height: 1.3;
   margin-right: 10px;
 }
+.user-from { font-size: var(--font-ui); }
 .user-time { margin-bottom: -1px; }
 /* Consecutive user messages cluster tightly (4 px apart) and only the final bubble in the burst
    carries the bottom-right tail, matching iOS 26 Messages. */
-.transcript-blocks > :has(> .block-user):has(+ :not(.leaving) > .block-user:not(.with-time)) > .block-user { margin-bottom: 0; }
+.transcript-blocks > :is(.joins-next, :has(> .block-user):has(+ :not(.leaving) > .block-user:not(.with-time))) > .block-user { margin-bottom: 0; }
+.transcript-blocks > .joins-prev > .block-user:not(.with-time),
 .transcript-blocks > :has(> .block-user) + :not(.leaving) > .block-user:not(.with-time) { margin-top: -4px; }
-.transcript-blocks > :has(> .block-user):has(+ :not(.leaving) > .block-user:not(.with-time)) > .block-user .user-bubble { padding-bottom: 0; }
-.transcript-blocks > :has(> .block-user):has(+ :not(.leaving) > .block-user:not(.with-time)) > .block-user .user-tail {
+.transcript-blocks > :is(.joins-next, :has(> .block-user):has(+ :not(.leaving) > .block-user:not(.with-time))) > .block-user .user-bubble { padding-bottom: 0; }
+.transcript-blocks > :is(.joins-next, :has(> .block-user):has(+ :not(.leaving) > .block-user:not(.with-time))) > .block-user .user-tail {
   opacity: 0;
   transform: scale(.6);
 }
@@ -747,6 +742,17 @@ html[data-platform="mac"] .user-bubble { padding-bottom: 6px; }
   max-width: 100%;
 }
 html[data-platform="mac"] .user-text { padding: 7px 12px; }
+/* Cited user bubble: the user's quoted words lead in primary --user-ink; the forwarding agent's
+   optional added context sits below a subtle hairline in --user-quote (WCAG AA on --user-bg). */
+.user-cited { display: block; }
+.user-relay-note {
+  margin-top: 8px;
+  padding-top: 7px;
+  border-top: 1px solid color-mix(in srgb, var(--user-ink) 14%, transparent);
+  color: var(--user-quote);
+  font-size: var(--font-sub);
+  line-height: var(--line-user);
+}
 
 /* iOS 26 Messages-style subtle bottom flick tucked flush within the right margin (0 px right overhang). */
 .user-tail {
@@ -899,7 +905,6 @@ html[data-platform="mac"] .user-more { padding: 2px 12px 7px; }
 }
 .md-src-list { opacity: .75; }
 
-
 /* ---- Transitions: blocks fade in when they arrive and fold away when they go ---- */
 
 @keyframes swarm-fade-in {
@@ -931,6 +936,19 @@ html[data-platform="mac"] .user-more { padding: 2px 12px 7px; }
   overflow: hidden;
   pointer-events: none;
   transition: opacity .18s ease-out, height .24s ease-in-out, margin .24s ease-in-out, padding .24s ease-in-out, border-width .24s ease-in-out; /* design-lint: allow (app.js removes the block when these end) */
+}
+@keyframes fold-commentary {
+  from { height: var(--fold-height); margin-bottom: 0; mask-position: top; }
+  to { height: 0; margin-bottom: var(--fold-gap); opacity: 0; mask-position: bottom; }
+}
+.leaving.folding {
+  transition: none;
+  mask-image: linear-gradient(black calc(100% - 1em), transparent);
+  mask-size: 100% calc(100% + 1em);
+  animation: fold-commentary var(--t-slow) ease-in-out both;
+}
+.joins-prev > .block-user, .joins-next > .block-user, .joins-next .user-bubble {
+  transition: margin var(--t-slow) ease-in-out, padding var(--t-slow) ease-in-out;
 }
 @media (prefers-reduced-motion: reduce) {
   .fade-in, .text-in, .pending-card.pending-in,
@@ -1091,6 +1109,60 @@ html[data-platform="mac"] .md blockquote { margin: 8px 0 9px; }
   overflow-wrap: anywhere;
   display: block;
 }
+.md-diff-line {
+  display: block;
+  margin: 0 -12px;
+  padding: 0 12px;
+}
+.md-diff-line.is-add {
+  background: color-mix(in srgb, var(--ok) 13%, transparent);
+}
+.md-diff-line.is-del {
+  background: color-mix(in srgb, var(--danger) 12%, transparent);
+}
+.md-diff-line.is-hunk {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.md-diff-line.is-meta {
+  color: var(--ink2);
+}
+.md-diff-sign {
+  display: inline-block;
+  width: 1ch;
+  margin-right: 0.4ch;
+  font-weight: 600;
+  -webkit-user-select: none;
+  user-select: none;
+}
+.md-diff-line.is-add > .md-diff-sign { color: var(--tok-add); }
+.md-diff-line.is-del > .md-diff-sign { color: var(--tok-del); }
+.md-diff-nl { display: none; }
+
+/* Lightweight 13px monochrome leading link glyphs (Option A: currentColor, zero copy pollution). */
+.md a[data-link-ico]::before {
+  content: "";
+  display: inline-block;
+  width: 13px;
+  height: 13px;
+  margin-right: 4px;
+  vertical-align: -2px;
+  opacity: 0.78;
+  background-color: currentColor;
+  -webkit-mask: var(--link-ico) center / contain no-repeat;
+  mask: var(--link-ico) center / contain no-repeat;
+}
+.md a[data-link-ico="web"] { --link-ico: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cg fill='none' stroke='%23000' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='8' cy='8' r='6'/%3E%3Cellipse cx='8' cy='8' rx='2.7' ry='6'/%3E%3Cpath d='M2.4 8h11.2'/%3E%3C/g%3E%3C/svg%3E"); }
+.md a[data-link-ico="github"] { --link-ico: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='%23000' d='M8 1.5a6.5 6.5 0 0 0-2.05 12.67c.32.06.44-.14.44-.31v-1.1c-1.8.39-2.18-.87-2.18-.87-.3-.75-.72-.95-.72-.95-.59-.4.04-.4.04-.4.65.05 1 .67 1 .67.58 1 1.53.71 1.9.54.06-.42.23-.71.41-.87-1.44-.16-2.95-.72-2.95-3.2 0-.71.25-1.29.67-1.74-.07-.16-.29-.83.06-1.72 0 0 .55-.18 1.79.66a6.2 6.2 0 0 1 3.26 0c1.24-.84 1.79-.66 1.79-.66.35.89.13 1.56.06 1.72.42.45.67 1.03.67 1.74 0 2.49-1.52 3.04-2.96 3.2.23.2.44.6.44 1.21v1.8c0 .17.12.37.44.31A6.5 6.5 0 0 0 8 1.5z'/%3E%3C/svg%3E"); }
+.md a[data-link-ico="arxiv"] { --link-ico: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cg fill='none' stroke='%23000' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3.5 2.5h6.5l2.5 2.5v8.5h-9z'/%3E%3Cpath d='M10 2.5V5h2.5M5.8 8.2h4.4M5.8 10.7h3'/%3E%3C/g%3E%3C/svg%3E"); }
+.md a[data-link-ico="wiki"] { --link-ico: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='none' stroke='%23000' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round' d='M2 3.5l2.6 9 2.6-7.5 2.6 7.5 2.6-9'/%3E%3C/svg%3E"); }
+.md a[data-link-ico="video"] { --link-ico: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='none' stroke='%23000' stroke-width='1.4' stroke-linejoin='round' d='M2.2 4.8c0-1 .8-1.8 1.8-1.8h8c1 0 1.8.8 1.8 1.8v6.4c0 1-.8 1.8-1.8 1.8H4c-1 0-1.8-.8-1.8-1.8z'/%3E%3Cpath fill='%23000' d='M6.7 5.7l4 2.3-4 2.3z'/%3E%3C/svg%3E"); }
+.md a[data-link-ico="x"] { --link-ico: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='none' stroke='%23000' stroke-width='1.6' stroke-linecap='round' d='M3 3l10 10M13 3L3 13'/%3E%3C/svg%3E"); }
+.md a[data-link-ico="code"] { --link-ico: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='none' stroke='%23000' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round' d='M5.5 4.5L2 8l3.5 3.5M10.5 4.5L14 8l-3.5 3.5M9 3.5l-2 9'/%3E%3C/svg%3E"); }
+.md a[data-link-ico="doc"] { --link-ico: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cg fill='none' stroke='%23000' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3.5 2.5h6l3 3v8h-9z'/%3E%3Cpath d='M9.5 2.5v3h3M5.8 8.3h4.4M5.8 10.8h4.4'/%3E%3C/g%3E%3C/svg%3E"); }
+.md a[data-link-ico="folder"] { --link-ico: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='none' stroke='%23000' stroke-width='1.4' stroke-linejoin='round' d='M2.2 4.2c0-.7.5-1.2 1.2-1.2h3.1l1.4 1.5h4.7c.7 0 1.2.5 1.2 1.2v6.1c0 .7-.5 1.2-1.2 1.2H3.4c-.7 0-1.2-.5-1.2-1.2z'/%3E%3C/svg%3E"); }
+.md a[data-link-ico="image"] { --link-ico: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cg fill='none' stroke='%23000' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect x='2.2' y='3' width='11.6' height='10' rx='1.8'/%3E%3Ccircle cx='5.8' cy='6.3' r='1' fill='%23000' stroke='none'/%3E%3Cpath d='M3.2 11.4l3-3 2.2 2.2 1.8-1.8 2.6 2.6'/%3E%3C/g%3E%3C/svg%3E"); }
+.md a[data-link-ico="file"] { --link-ico: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cg fill='none' stroke='%23000' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3.8 2.5h5.7l2.7 2.7v8.3H3.8z'/%3E%3Cpath d='M9.5 2.5v2.7h2.7'/%3E%3C/g%3E%3C/svg%3E"); }
 
 /* TeX math (KaTeX, bundled in katex/). Formulas take the text color, so they follow light and dark;
    a displayed one too wide for the column scrolls sideways inside its own box. KaTeX keeps an
@@ -1224,10 +1296,7 @@ html[data-platform="mac"] .md blockquote { margin: 8px 0 9px; }
 /* An agent's mark: its bloub in its color, as in the native app. */
 .bloub-mark { position: relative; display: inline-flex; flex: none; }
 .bloub-mark > svg { display: block; }
-.bloub-ask, .bloub-spin, .bloub-done { position: absolute; border-radius: 50%; display: flex; align-items: center; justify-content: center; }
-.bloub-ask { background: var(--warn); box-shadow: 0 0 0 2px var(--bloub-under, var(--paper)); }
-.bloub-spin, .bloub-done { background: var(--bloub-under, var(--paper)); }
-.bloub-done-dot { border-radius: 50%; background: var(--ok); display: flex; align-items: center; justify-content: center; }
+.bloub-ask { position: absolute; border-radius: 50%; display: flex; align-items: center; justify-content: center; background: var(--warn); box-shadow: 0 0 0 2px var(--bloub-under, var(--paper)); }
 .member-ref-icon {
   display: inline-flex; flex: none; align-items: center; justify-content: center;
   width: 18px; height: 18px;
@@ -1336,6 +1405,12 @@ html[data-platform="mac"] .md blockquote { margin: 8px 0 9px; }
   line-height: 1.35;
   vertical-align: 1px;
   white-space: nowrap;
+}
+/* Not connected (app-bugs#446): the same line in quiet ink, not an error. */
+.block-failure.conn { color: var(--ink2); }
+.block-failure.conn .block-failure-count {
+  background: color-mix(in srgb, var(--ink2) 14%, transparent);
+  color: var(--ink2);
 }
 
 [data-slot="question"] { position: relative; z-index: 2; }
@@ -1474,9 +1549,20 @@ html[data-platform="mac"] .md blockquote { margin: 8px 0 9px; }
 
 /* ---- Home View ---- */
 
+/* What hangs from the composer glides with the keyboard: each of these boxes animates its own copy. */
+.home-view, .composer-dock, .composer-mask {
+  --dock-float-a: var(--dock-float);
+  --kb-offset-a: var(--kb-offset);
+  --panel-x-a: var(--panel-x);
+  --panel-w-a: var(--panel-w);
+  --composer-mask-height-a: var(--composer-mask-height);
+  transition: --dock-float-a var(--dock-dur) var(--ease-keyboard), --kb-offset-a var(--dock-dur) var(--ease-keyboard),
+    --panel-x-a var(--dock-dur) var(--ease-keyboard), --panel-w-a var(--dock-dur) var(--ease-keyboard),
+    --composer-mask-height-a var(--dock-dur) var(--ease-keyboard);
+}
 .home-view {
   /* Exactly the viewport minus #root's own padding, so an empty Home never scrolls. */
-  min-height: calc(var(--vp-h, 100dvh) - var(--inset-top) - var(--safe-top) - 12px - var(--dock-height) - 22px);
+  min-height: calc(var(--vp-h, 100dvh) - var(--inset-top) - var(--safe-top) - 12px - var(--dock-float-a) - 22px);
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -1486,16 +1572,40 @@ html[data-platform="mac"] .md blockquote { margin: 8px 0 9px; }
 }
 /* iPhone: New Chat is laid out for the screen without the keyboard and hangs from the
    composer, like a transcript. When the keyboard comes up it rides up with the composer as one
-   piece; centred in the shorter view it moved against the keyboard's animation and dipped first. */
+   piece (--kb-offset glides in the keyboard's time); centred in the shorter view it moved against
+   the keyboard's animation and dipped first. */
 html[data-phone="1"] .home-view {
-  /* The one-line composer's resting height (--composer-rest-h), not --dock-height: a taller
+  /* The empty composer's resting height (--composer-rest-h), not --dock-height: a taller
      composer (more lines, kept recordings) must not push the lifted title into the top bar. */
-  min-height: calc(var(--rest-height, var(--vp-h, 100dvh)) - var(--inset-top) - var(--safe-top) - 12px - var(--composer-rest-h) - 22px);
-  margin-top: calc(var(--vp-h, 100dvh) - var(--rest-height, var(--vp-h, 100dvh)));
-  margin-bottom: calc(var(--composer-rest-h) - max(var(--dock-height), var(--composer-rest-h)));
-  /* Sits a little below the middle, so the title still clears the top bar once the keyboard has lifted it. */
-  box-sizing: border-box;
-  padding-top: 108px;
+  min-height: calc(var(--vp-h, 100dvh) - var(--inset-top) - var(--safe-top) - 12px - var(--composer-rest-h) - 22px);
+  --lift: var(--kb-offset-a);
+  --above-kb: calc(var(--dock-float-a) - var(--kb-offset-a));
+  margin-top: calc(-1 * var(--lift));
+  margin-bottom: calc(var(--composer-rest-h) - max(var(--above-kb), var(--composer-rest-h)));
+  gap: 0;
+}
+html[data-phone="1"] .home-view > * + * { margin-top: 24px; }
+/* A long Home draft shares the remaining screen with the active chats.
+   Leave room for one full row and scroll the list independently of the field. */
+html[data-phone="1"] .home-view:has(.home-active) {
+  min-height: 0;
+  height: calc(var(--vp-h, 100dvh) - var(--inset-top) - var(--safe-top)
+    - 12px - max(var(--above-kb), var(--composer-rest-h)) - 22px);
+  margin-bottom: 0;
+  justify-content: flex-start;
+}
+html[data-phone="1"] .home-active { overflow-y: auto; }
+
+/* Split spare space around the group with the same 108 pt bias as at rest.
+   Stop lifting at the drawer button by giving up space below the active rows. */
+html[data-phone="1"] .home-view::before {
+  content: "";
+  flex: 1 0 108px;
+  min-height: calc(var(--lift) + 44px);
+}
+html[data-phone="1"] .home-view::after {
+  content: "";
+  flex: 1 0 0;
 }
 .home-title {
   margin: 0;
@@ -1556,9 +1666,9 @@ html[data-platform="mac"] .home-title { font-size: 22px; }
   position: fixed;
   left: 0;
   /* Anchored like .composer-dock. */
-  top: calc(var(--vp-h, 100dvh) + var(--vv-top, 0px) - var(--composer-mask-height, 0px));
+  top: calc(var(--vp-h, 100dvh) + var(--vv-top, 0px) - var(--composer-mask-height-a));
   width: var(--vp-w, 100vw);
-  height: var(--composer-mask-height, 0px);
+  height: var(--composer-mask-height-a);
   z-index: 15;
   pointer-events: none;
   -webkit-user-select: none;
@@ -1645,31 +1755,21 @@ html[data-platform="ios"] .selection-reply {
 
 /* Fixed boxes hang from the page's own size (--vp-w / --vp-h, viewport.js), never from
    `right:` / `bottom:` / `inset:` or vw/dvh. When the web view changes size (a chat with the right
-   pane open and one without, New Chat, the keyboard), WebKit lays the page out at the new size at
-   once but places fixed boxes by a viewport rect the app process sends later, seconds later on a busy
-   Mac: the composer sat at the old width beside a transcript already at the new one, or below the
-   keyboard, then jumped ("composer 卡住"). `design-lint.js` enforces this.
-   The top is the page's height less the box's own (--dock-height), with no transform. Hung from
-   `top: var(--vp-h)` and moved up by translateY(-100%), the box was laid out below the screen and
-   WebKit cut its Liquid Glass off at the bottom safe area: the glass ended 13 pt short of the box,
-   and while recording the panel's edge ran through the cancel and stop buttons (the user, build 311).
-   `top: 0` with a translate down kept the glass but gave every button in the dock a 774 pt tall
-   accessibility frame. */
+   pane open and one without, New Chat), WebKit lays the page out at the new size at once but places
+   fixed boxes by a viewport rect the app process sends later, seconds later on a busy Mac: a box
+   anchored to the foot sat at the old place, then jumped. `design-lint.js` enforces this.
+   The dock holds what hangs above the native composer (the queued messages, the connection pill,
+   the jump to the latest message) and spans the composer's column. Its foot is the composer's top. */
 .composer-dock {
   position: fixed;
-  left: 0;
-  /* Its own height comes from composer.js (a ResizeObserver, before paint). */
-  top: calc(var(--vp-h, 100dvh) + var(--vv-top, 0px) - var(--dock-height, 0px));
-  width: var(--vp-w, 100vw);
+  left: var(--panel-x-a);
+  top: calc(var(--vp-h, 100dvh) + var(--vv-top, 0px) - var(--dock-float-a));
+  width: var(--panel-w-a);
   z-index: 30;
   display: flex;
   flex-direction: column;
-  gap: 8px;
   pointer-events: none;
-  padding: 0 var(--composer-pad-x) max(14px, calc(var(--inset-bottom) + var(--safe-bottom)));
-}
-html.keyboard-open .composer-dock {
-  padding-bottom: max(10px, calc(var(--inset-bottom) + var(--kb-offset)));
+  padding-bottom: calc(var(--dock-float-a) - (var(--dock-height) - var(--native-dock)));
 }
 .composer-dock[hidden] { display: none; }
 
@@ -1702,10 +1802,67 @@ html.keyboard-open .composer-dock {
 }
 .conn-pill[hidden] { display: none; }
 
+/* Back-to-bottom floating agent avatar button: hangs above the composer dock (like .conn-pill)
+   so showing/hiding it never changes --dock-height and it stays locked to the dock on keyboard resize. */
+.back-bottom-btn {
+  position: absolute;
+  bottom: 100%;
+  left: 50%;
+  margin-bottom: 10px;
+  width: 42px;
+  height: 42px;
+  padding: 0;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--ink);
+  cursor: pointer;
+  pointer-events: none;
+  opacity: 0;
+  transform: translate(-50%, 6px) scale(0.92);
+  transition: opacity var(--t-standard) var(--ease-out-soft),
+    transform var(--t-standard) var(--ease-out-soft),
+    margin-bottom var(--t-standard) var(--ease-out-soft);
+}
+.back-bottom-btn[hidden] { display: none; }
+.back-bottom-btn.visible {
+  opacity: 1;
+  transform: translate(-50%, 0) scale(1);
+  pointer-events: auto;
+}
+#conn-pill:not([hidden]) ~ .back-bottom-btn {
+  margin-bottom: 38px;
+}
+html[data-platform="mac"] .back-bottom-btn {
+  width: 36px;
+  height: 36px;
+}
+.back-bottom-unread {
+  position: absolute;
+  top: -1px;
+  right: -1px;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 0 2px var(--paper);
+  pointer-events: none;
+}
+.back-bottom-unread.has-status {
+  top: auto;
+  bottom: -1px;
+  right: -1px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .back-bottom-btn { transition: none; }
+}
+
 .pending-tray {
   width: 100%;
   max-width: var(--read-w);
-  margin: 0 auto;
+  margin: 0 auto 8px;
   display: flex;
   justify-content: flex-end;
   pointer-events: none;
@@ -1937,17 +2094,29 @@ html[data-platform="mac"] .pending-surface { padding: 7px 12px; }
 }
 .pending-discard {
   position: relative;
-  width: 28px;
+  min-width: 28px;
   height: 28px;
-  border-radius: 50%;
+  padding: 0;
+  border-radius: 999px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   background: var(--bubble);
   color: var(--ink2);
+  font-size: var(--font-sub);
+  font-weight: 500;
+  white-space: nowrap;
+  transition: background-color var(--t-quick) ease, color var(--t-quick) ease, padding var(--t-quick) ease;
+}
+.pending-discard.armed {
+  width: auto;
+  padding: 0 10px;
+  background: var(--danger);
+  color: #ffffff;
 }
 html[data-platform="ios"] .pending-retry { height: 30px; padding: 0 12px; }
-html[data-platform="ios"] .pending-discard { width: 30px; height: 30px; }
+html[data-platform="ios"] .pending-discard { min-width: 30px; height: 30px; }
+html[data-platform="ios"] .pending-discard.armed { width: auto; padding: 0 11px; }
 .pending-retry::after,
 .pending-discard::after {
   content: "";
@@ -1955,546 +2124,10 @@ html[data-platform="ios"] .pending-discard { width: 30px; height: 30px; }
   inset: -6px;
 }
 
-.composer-slot {
-  width: 100%;
-  pointer-events: none;
-}
-
-.composer-inner {
-  position: relative;
-  width: 100%;
-  max-width: var(--read-w);
-  margin: 0 auto;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  pointer-events: none;
-}
-.composer-error,
-.composer-box,
-.composer-voice-drafts,
-.readonly-pill {
-  pointer-events: auto;
-}
-
-.composer-error {
-  align-self: center;
-  color: var(--danger);
-  font-size: var(--font-sub);
-  background: var(--card);
-  border: var(--hairline) solid var(--line);
-  border-radius: 999px;
-  padding: 4px 12px;
-}
-
-/* Recordings kept on the device without text yet (VoiceDrafts): one pill each above the composer. */
-.composer-voice-drafts {
-  align-self: center;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  max-width: 100%;
-}
-.voice-draft {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-height: 40px;
-  padding: 0 4px 0 14px;
-  border-radius: 999px;
-  color: var(--ink);
-  font-size: var(--font-sub);
-}
-.voice-draft-label { font-variant-numeric: tabular-nums; white-space: nowrap; }
-.voice-draft-status {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  color: var(--ink3);
-  white-space: nowrap;
-}
-.voice-draft-status:empty { display: none; }
-.voice-draft-btn {
-  width: 34px;
-  height: 34px;
-  border: 0;
-  border-radius: 999px;
-  background: transparent;
-  color: var(--ink2);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  padding: 0;
-}
-
-.readonly-pill {
-  height: 46px;
-  border-radius: 999px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  color: var(--ink2);
-  font-size: var(--font-ui);
-}
-
-/* The composer is Messages' shape: a round glass + on its own, then one glass capsule holding the
-   text and send (the model is a row in +'s menu). The capsule's radius is half its one-line height, so as the text wraps
-   (or a quote, target or attachment strip joins it) it grows into a rounded rectangle; + and send
-   stay on the bottom line. The input never moves in the DOM, so focus survives every change. */
-.composer-row {
-  display: flex;
-  align-items: flex-end;
-  gap: var(--composer-gap);
-  pointer-events: none;
-}
-.composer-row > * { pointer-events: auto; }
-
-/* The / and @ menu: above the input, the width of the input box. */
-.composer-row { position: relative; }
-.complete-menu {
-  position: absolute;
-  bottom: calc(100% + 8px);
-  left: calc(var(--composer-h) + var(--composer-gap));
-  right: 0;
-  max-height: min(312px, calc(var(--vv-height) - var(--safe-top) - var(--dock-height) - 24px));
-  overflow-y: auto;
-  overscroll-behavior: contain;
-  border-radius: var(--r-menu);
-  padding: 5px;
-  z-index: 50;
-  background: var(--popover-bg);
-  border: var(--hairline) solid var(--line);
-  box-shadow: var(--glass-shadow);
-  -webkit-backdrop-filter: blur(22px) saturate(180%);
-  backdrop-filter: blur(22px) saturate(180%);
-}
-.complete-menu[hidden] { display: none; }
-.complete-item {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-height: 38px;
-  padding: 6px 10px;
-  border-radius: var(--r-menu-item);
-  font-size: var(--font-ui);
-  color: var(--ink);
-  cursor: default;
-  -webkit-user-select: none;
-  user-select: none;
-}
-.complete-item.active { background: var(--accent-soft); }
-.complete-icon { flex: none; display: inline-flex; color: var(--ink2); }
-.complete-title { flex: none; max-width: 60%; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.complete-detail { flex: 1; min-width: 0; color: var(--ink2); font-size: var(--font-sub); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-html[data-platform="ios"]:not(.pointer-mouse) .complete-item { min-height: 44px; }
-
 /* A sent message's mentions (@[/abs/path], agy's syntax) and leading /command. */
 .mention-chip, .slash-chip { color: var(--accent); font-weight: 500; }
 /* Inside your soft mist-blue bubble, mentions and /commands use the bubble's link sapphire/ice-blue. */
 .user-text .mention-chip, .user-text .slash-chip { color: var(--user-link); font-weight: 600; }
-
-.att-strip {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  overflow-x: auto;
-  overscroll-behavior-x: contain;
-  padding: 2px 4px 4px;
-  scrollbar-width: none;
-}
-.att-strip::-webkit-scrollbar { display: none; }
-
-.att-thumb {
-  position: relative;
-  width: 56px;
-  height: 56px;
-  border-radius: var(--r-block);
-  overflow: hidden;
-  flex: none;
-  background: var(--bubble);
-}
-.att-thumb-btn {
-  display: block;
-  width: 100%;
-  height: 100%;
-}
-.att-thumb img {
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
-  display: block;
-}
-.att-thumb .att-remove {
-  position: absolute;
-  top: 3px;
-  right: 3px;
-  width: 22px;
-  height: 22px;
-  border-radius: 50%;
-  background: rgba(0, 0, 0, .62);
-  color: #ffffff;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-}
-.att-thumb .att-remove::after {
-  content: "";
-  position: absolute;
-  inset: -6px;
-}
-
-.att-file {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  height: 40px;
-  padding: 0 8px 0 10px;
-  border-radius: var(--r-block);
-  background: var(--bubble);
-  flex: none;
-  max-width: 180px;
-  font-size: var(--font-sub);
-}
-.att-file-name {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.att-file .att-remove {
-  position: relative;
-  width: 22px;
-  height: 22px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  color: var(--ink2);
-  flex: none;
-}
-.att-file .att-remove::after {
-  content: "";
-  position: absolute;
-  inset: -10px;
-}
-
-.composer-input {
-  flex: 1 1 auto;
-  min-width: 0;
-  align-self: stretch;
-  box-sizing: border-box;
-  min-height: var(--composer-h);
-  max-height: calc(var(--font-body) * var(--line-body) * 8 + 2 * var(--input-pad-y));
-  overflow-y: auto;
-  --input-pad-y: max(6px, calc((var(--composer-h) - var(--font-body) * var(--line-body)) / 2));
-  padding: var(--input-pad-y) 2px var(--input-pad-y) 0;
-  font-size: var(--font-body);
-  line-height: var(--line-body);
-  color: var(--ink);
-  caret-color: var(--accent);
-  outline: none;
-  white-space: pre-wrap;
-  overflow-wrap: break-word;
-  scrollbar-width: none;
-}
-.composer-input::-webkit-scrollbar { display: none; }
-.composer-input:empty::before,
-.composer-input.ph-flip:empty::before {
-  content: attr(data-placeholder);
-  color: var(--ink3);
-  pointer-events: none;
-}
-@media (max-width: 560px) {
-  .composer-input:empty::before {
-    display: block;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-}
-
-.voice-btn { flex: none; transition: background var(--t-quick) ease, color var(--t-quick) ease, opacity var(--t-quick) ease; }
-.voice-btn[hidden] { display: none !important; }
-/* Touch: a bigger glyph. No overhanging ::after hit area: the composer box is .glass, and the glass
-   material covers painted overflow, so it grew taller (build 99). */
-html:not([data-platform="mac"]) .voice-btn .sf-icon { --sf-size: 21px !important; }
-.voice-btn:disabled { opacity: .38; }
-html[data-platform="mac"] .voice-btn .sf-icon { --sf-size: 16px !important; }
-
-.send-btn { flex: none; transition: background-color var(--t-quick) ease, color var(--t-quick) ease, opacity var(--t-quick) ease; }
-.send-btn[hidden] { display: none !important; }
-
-/* ---- Voice Input: tap mic (hands-free) & press-and-hold (three-way magnetic snap, Design A) ---- */
-
-.composer-box.voice-active {
-  -webkit-user-select: none;
-  user-select: none;
-  -webkit-touch-callout: none;
-  touch-action: none;
-}
-
-.composer-box.voice-active .composer-input {
-  caret-color: transparent;
-}
-
-.voice-zone-wash {
-  position: absolute;
-  inset: 0;
-  border-radius: inherit;
-  pointer-events: none;
-  opacity: 0;
-  transition: opacity var(--t-quick) ease, background var(--t-standard) ease;
-}
-.composer-box.voice-hold[data-voice-zone="stop"] .voice-zone-wash {
-  opacity: 1;
-  background: radial-gradient(220px 140px at 14% 82%, color-mix(in srgb, var(--ink) 9%, transparent), transparent 70%);
-}
-.composer-box.voice-hold[data-voice-zone="send"] .voice-zone-wash {
-  opacity: 1;
-  background: radial-gradient(220px 140px at 86% 82%, color-mix(in srgb, var(--accent) 16%, transparent), transparent 70%);
-}
-.composer-box.voice-hold[data-voice-zone="cancel"] .voice-zone-wash {
-  opacity: 1;
-  background: linear-gradient(to top, color-mix(in srgb, var(--danger) 12%, transparent), color-mix(in srgb, var(--danger) 5%, transparent));
-}
-.composer-box.voice-arming {
-  transform: scale(1.01);
-  transition: transform var(--t-quick) var(--ease-out-soft);
-}
-.composer-box.voice-hold[data-voice-zone="cancel"] {
-  transform: scale(0.982);
-  transition: transform var(--t-quick) var(--ease-out-soft);
-}
-.composer-box.voice-hold[data-voice-zone="cancel"] .composer-voice-preview {
-  opacity: .4;
-  transition: opacity var(--t-quick) ease;
-}
-
-/* Out-of-flow circular Liquid Glass cancel button above the composer (no text label, exact + size). */
-.voice-cancel-float {
-  position: absolute;
-  bottom: calc(100% + 12px);
-  left: 50%;
-  margin-left: calc(var(--composer-h) / -2);
-  width: var(--composer-h);
-  height: var(--composer-h);
-  border-radius: 50%;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  color: var(--danger);
-  opacity: 0;
-  pointer-events: none;
-  z-index: 40;
-  will-change: transform, opacity;
-  transition: opacity var(--t-quick) ease, background-color var(--t-quick) ease, color var(--t-quick) ease;
-}
-.voice-cancel-float.visible { opacity: 1; }
-.voice-cancel-float.engaged {
-  background: var(--danger);
-  color: #ffffff;
-  -apple-visual-effect: none;
-  box-shadow: 0 6px 20px color-mix(in srgb, var(--danger) 36%, transparent);
-}
-html[data-platform="mac"] .voice-cancel-float .sf-icon[data-sf="xmark"] {
-  --sf-size: 12px !important;
-}
-
-/* Hold mode rearranges the same icons: stop on the left, live wave centered, send capsule on the right. */
-.composer-box.voice-hold .voice-slot.voice-cancel { display: none; }
-.composer-box.voice-hold .voice-slot.voice-stop {
-  order: -1;
-  margin-right: 0;
-  will-change: transform, opacity;
-}
-.composer-box.voice-hold .voice-slot.voice-stop.snapped,
-.composer-box.voice-hold .voice-slot.voice-stop.snapped:disabled {
-  background: var(--ink);
-  color: var(--paper);
-  opacity: 1;
-}
-.composer-box.voice-hold .voice-slot.voice-send {
-  will-change: transform, opacity;
-}
-.composer-box.voice-hold .voice-slot.voice-send.snapped,
-.composer-box.voice-hold .voice-slot.voice-send.snapped:disabled {
-  background: var(--accent);
-  color: #ffffff;
-  opacity: 1;
-}
-.composer-box.voice-hold .voice-slot.dimmed,
-.composer-box.voice-hold .voice-slot.dimmed:disabled {
-  opacity: .32;
-}
-.composer-box.voice-hold[data-voice-zone="stop"] .voice-wave-bar {
-  background: color-mix(in srgb, var(--ink) 62%, transparent);
-}
-.composer-box.voice-hold[data-voice-zone="cancel"] .voice-wave-bar {
-  background: color-mix(in srgb, var(--danger) 55%, transparent);
-}
-
-.composer-voice-preview {
-  position: relative;
-  z-index: 1;
-  max-height: calc(var(--font-body) * var(--line-body) * 6);
-  overflow-y: auto;
-  padding: 12px 16px 4px;
-  font-size: var(--font-body);
-  line-height: var(--line-body);
-  color: var(--ink);
-  white-space: pre-wrap;
-  overflow-wrap: break-word;
-  scrollbar-width: none;
-}
-html[data-platform="mac"] .composer-voice-preview { padding: 10px 13px 4px; }
-.composer-voice-preview[hidden] { display: none; }
-.composer-voice-preview::-webkit-scrollbar { display: none; }
-.composer-voice-preview .voice-confirmed {
-  color: var(--ink);
-}
-.composer-voice-preview .voice-pending {
-  color: var(--ink2);
-  opacity: .72;
-}
-
-.composer-voice-bar {
-  position: relative;
-  z-index: 1;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  min-height: var(--composer-h);
-  padding: 0 7px;
-  width: 100%;
-  box-sizing: border-box;
-}
-html[data-platform="mac"] .composer-voice-bar { padding: 0 6px; gap: 6px; }
-.composer-voice-bar[hidden] { display: none; }
-
-.voice-slot {
-  width: var(--composer-btn);
-  height: var(--composer-btn);
-  border-radius: 50%;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex: none;
-  transition: background-color var(--t-quick) ease, color var(--t-quick) ease, opacity var(--t-quick) ease;
-}
-.voice-slot:disabled { opacity: .38; }
-.voice-slot.voice-cancel:disabled { opacity: .28; }
-
-html[data-platform="mac"] .voice-slot .sf-icon[data-sf="xmark"] {
-  --sf-size: 11px !important;
-}
-
-.voice-slot.voice-cancel {
-  background: color-mix(in srgb, var(--ink) 9%, transparent);
-  color: var(--ink2);
-}
-
-.voice-slot.voice-stop {
-  background: color-mix(in srgb, var(--ink) 9%, transparent);
-  color: var(--ink);
-}
-/* Stop and send sit together on the right; the wave keeps the middle. */
-.voice-slot.voice-stop { margin-right: -2px; }
-.voice-slot .sf-icon[data-sf="stop.fill"] { --sf-size: 11px !important; }
-html[data-platform="mac"] .voice-slot .sf-icon[data-sf="stop.fill"] {
-  --sf-size: 9px !important;
-}
-
-.voice-slot.voice-send,
-.voice-slot.voice-send:disabled {
-  width: 38px;
-  height: 28px;
-  border-radius: var(--r-capsule);
-  background: var(--accent);
-  color: #ffffff;
-  opacity: 1;
-}
-html[data-platform="mac"] .voice-slot.voice-send,
-html[data-platform="mac"] .voice-slot.voice-send:disabled {
-  width: 30px;
-  height: 24px;
-}
-.voice-slot.voice-send .sf-icon[data-sf="arrow.up"] { --sf-size: 15px !important; }
-html[data-platform="mac"] .voice-slot.voice-send .sf-icon[data-sf="arrow.up"] { --sf-size: 13px !important; }
-
-.voice-center {
-  position: relative;
-  flex: 1 1 auto;
-  min-width: 0;
-  height: var(--composer-h);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  overflow: hidden;
-}
-
-.voice-wave {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 3px;
-  height: 26px;
-  max-width: 100%;
-  transition: opacity var(--t-quick) ease, transform var(--t-standard) ease;
-}
-html[data-platform="mac"] .voice-wave {
-  height: 18px;
-  gap: 2.5px;
-}
-
-.voice-wave-bar {
-  width: 2.5px;
-  height: 100%;
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--accent) 68%, var(--ink2));
-  transform: scaleY(0.16);
-  transform-origin: center;
-  will-change: transform;
-  transition: transform 65ms linear; /* design-lint: allow (follows the audio level, frame by frame) */
-}
-html[data-platform="mac"] .voice-wave-bar {
-  width: 2px;
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .voice-slot,
-  .voice-wave,
-  .voice-wave-bar,
-  .voice-cancel-float,
-  .voice-zone-wash {
-    transition: none;
-    animation: none;
-  }
-}
-
-/* ---- Popover Menus (+ / Model) ---- */
-
-.menu-anchor {
-  position: relative;
-  display: inline-flex;
-}
-
-.pop-menu {
-  position: absolute;
-  bottom: calc(100% + 8px);
-  left: 0;
-  min-width: 168px;
-  max-width: min(280px, calc(100vw - 16px));
-  max-height: min(260px, calc(var(--vv-height) - var(--safe-top) - var(--dock-height) - 24px));
-  overflow-y: auto;
-  border-radius: var(--r-menu);
-  padding: 5px;
-  z-index: 50;
-  background: var(--popover-bg);
-  border: var(--hairline) solid var(--line);
-  box-shadow: var(--glass-shadow);
-  -webkit-backdrop-filter: blur(22px) saturate(180%);
-  backdrop-filter: blur(22px) saturate(180%);
-}
-.pop-menu[hidden] { display: none; }
 
 .pop-item {
   display: flex;
@@ -2514,22 +2147,10 @@ html[data-platform="mac"] .voice-wave-bar {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.pop-item-value {
-  margin-left: 12px;
-  color: var(--ink2);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  max-width: 170px;
-}
+
 .pop-item[hidden] { display: none; }
 .pop-item.pop-meta { color: var(--ink2); font-size: 13px; cursor: default; }
 .pop-item.pop-meta .sym { color: var(--ink3); }
-.pop-item .pop-check {
-  color: var(--accent);
-  visibility: hidden;
-}
-.pop-item.selected .pop-check { visibility: visible; }
 
 /* ---- Drag-and-drop highlight (clean border only, no helper copy) ---- */
 
@@ -2904,28 +2525,16 @@ html[data-mode="artifact"] #root.artifact-kind-html {
   .pending-retry:hover {
     filter: brightness(0.95);
   }
-  .voice-btn:hover:not(:disabled) {
-    background: var(--hover);
-    color: var(--ink);
-  }
-  .voice-cancel:hover:not(:disabled) {
-    background: color-mix(in srgb, var(--danger) 14%, transparent);
-    color: var(--danger);
-  }
-  .voice-stop:hover:not(:disabled) {
-    background: color-mix(in srgb, var(--ink) 14%, transparent);
-  }
-  .voice-send:hover:not(:disabled) {
-    filter: brightness(0.94);
-  }
+
   .md a:hover { text-decoration: underline; }
 }
 
-/* ---- Live area: standalone avatar + Chinese live summary above, 3-state card below ---- */
+/* ---- Live area: avatar and summary in the transcript, details above the dock ---- */
 
 :root { --live-row: 26px; --live-font: 15px; --live-head-h: 36px; }
 html[data-platform="mac"] { --live-row: 22px; --live-font: 14px; }
 .live-area {
+  min-height: var(--live-head-h);
   display: block;
   position: relative;
   width: 100%;
@@ -2934,13 +2543,13 @@ html[data-platform="mac"] { --live-row: 22px; --live-font: 14px; }
   border-radius: 0;
   background: none;
   text-align: left;
-  cursor: pointer;
+  cursor: default;
   overflow: visible;
 }
 .live-head {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 0;
   height: var(--live-head-h);
   width: 100%;
   min-width: 0;
@@ -2950,26 +2559,51 @@ html[data-platform="mac"] { --live-row: 22px; --live-font: 14px; }
   width: 32px;
   height: 32px;
   flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   z-index: 2;
+  cursor: pointer;
   pointer-events: auto;
   user-select: none;
   -webkit-user-select: none;
   -webkit-touch-callout: none;
   transition: transform var(--t-quick) var(--ease-out-soft);
 }
+.live-avatar.pending {
+  cursor: default;
+}
 .live-avatar * {
   user-select: none;
   -webkit-user-select: none;
   -webkit-touch-callout: none;
 }
-.live-area.can-toggle .live-avatar {
-  cursor: pointer;
-}
-.live-area.can-toggle .live-avatar:active,
-.live-avatar.holding {
+.live-avatar:not(.pending):active {
   transform: scale(0.9);
 }
 .live-avatar .bloub-badge { display: none; }
+.live-source:empty { display: none; }
+.live-source {
+  margin-left: 10px;
+  max-width: 52%;
+  min-width: 0;
+  overflow: hidden;
+}
+.live-source .turn-source { margin-top: 0; }
+@media (prefers-reduced-motion: no-preference) {
+  .live-source .turn-source { animation: swarm-fade-in var(--t-quick) ease-out; }
+}
+.live-head-right {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  height: var(--live-head-h);
+  padding-left: 10px;
+  display: flex;
+  align-items: center;
+  cursor: default;
+}
+.live-head-right .member-ref { pointer-events: none; }
 .live-head-pane {
   position: relative;
   flex: 1;
@@ -2979,6 +2613,7 @@ html[data-platform="mac"] { --live-row: 22px; --live-font: 14px; }
   align-items: center;
   overflow: hidden;
 }
+.live-head-pane[hidden] { display: none; }
 .live-head-row {
   display: flex;
   align-items: center;
@@ -3004,8 +2639,12 @@ html[data-platform="mac"] { --live-row: 22px; --live-font: 14px; }
 .live-head-row.live-error,
 .live-head-row.live-error .live-head-text,
 .live-head-row.live-error .live-icon { color: var(--danger); }
-/* Shimmer stays on the live summary / working line beside the avatar, never on Step card rows. */
-.live-head-row.running {
+.live-head-row.live-quiet,
+.live-head-row.live-quiet .live-head-text,
+.live-head-row.live-quiet .live-icon { color: var(--ink2); }
+/* Shimmer stays on the live summary / working line (and active-wait idle status) beside the avatar, never on Step card rows. */
+.live-head-row.running,
+.live-status.active-wait .live-status-line {
   -webkit-mask-image: linear-gradient(90deg, rgba(0, 0, 0, .45) 0%, #000 22%, rgba(0, 0, 0, .45) 44%, rgba(0, 0, 0, .45) 100%);
   mask-image: linear-gradient(90deg, rgba(0, 0, 0, .45) 0%, #000 22%, rgba(0, 0, 0, .45) 44%, rgba(0, 0, 0, .45) 100%);
   -webkit-mask-size: 250% 100%;
@@ -3017,59 +2656,81 @@ html[data-platform="mac"] { --live-row: 22px; --live-font: 14px; }
   to { -webkit-mask-position: -60% 0; mask-position: -60% 0; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .live-head-row.running { animation: none; -webkit-mask-image: none; mask-image: none; }
+  .live-head-row.running,
+  .live-status.active-wait .live-status-line { animation: none; -webkit-mask-image: none; mask-image: none; }
 }
 
-/* Below-avatar 3-state hairline card: smoothly animates height/opacity on expand & collapse (no display:none snap). */
+/* Remain in the transcript for row actions, but anchor to the dock outside layout.
+   Only the avatar and one status line occupy space in the conversation. */
 .live-card {
-  --rows-h: var(--live-row);
-  --live-pad-y: 10px;
   --live-pad-x: 12px;
-  position: relative;
-  margin-top: 8px;
+  --live-pad-y: 10px;
+  --row-gap: 0px;
+  --rows-h: calc(var(--shown-rows, 1) * (var(--live-row) + var(--row-gap)) - var(--row-gap));
+  --anchor-y: calc(var(--vp-h, 100dvh) + var(--vv-top, 0px) - var(--dock-float) - 8px);
+  --card-height: min(calc(var(--rows-h) + 2 * var(--live-pad-y) + 2 * var(--hairline)),
+    max(var(--live-row), calc(var(--anchor-y) - var(--inset-top) - var(--safe-top) - 8px)));
+  --panel-width: var(--panel-w);
+  --card-width: min(340px, var(--panel-width));
+  position: fixed;
+  z-index: 29;
+  top: calc(var(--anchor-y) - var(--card-height));
+  left: calc((var(--vp-w, 100vw) + var(--panel-width)) / 2 - var(--card-width));
+  width: var(--card-width);
+  height: var(--card-height);
   padding: var(--live-pad-y) var(--live-pad-x);
   box-sizing: border-box;
-  height: calc(var(--rows-h) + 2 * var(--live-pad-y) + 2 * var(--hairline));
-  border: var(--hairline) solid var(--line);
   border-radius: var(--r-card);
-  overflow: hidden;
-  opacity: 1;
-  transform: translateY(0);
-  transition:
-    height var(--t-slow) var(--ease-out-soft),
-    margin-top var(--t-slow) var(--ease-out-soft),
-    padding-top var(--t-slow) var(--ease-out-soft),
-    padding-bottom var(--t-slow) var(--ease-out-soft),
-    border-color var(--t-quick) ease-out,
-    opacity var(--t-standard) var(--ease-out-soft),
-    transform var(--t-slow) var(--ease-out-soft),
-    background-color var(--t-quick);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  transform-origin: 80% bottom;
+  transition: opacity var(--t-quick) ease-in, transform var(--t-standard) ease-in, display var(--t-standard) allow-discrete;
 }
-.live-area.no-card .live-card {
-  height: 0px;
-  margin-top: 0;
-  padding-top: 0;
-  padding-bottom: 0;
-  border-color: transparent;
-  border-width: 0;
-  opacity: 0;
-  transform: translateY(-4px);
-  pointer-events: none;
+@supports not (-apple-visual-effect: -apple-system-glass-material) {
+  /* The steps card reserves a hairline on each side in its row-height calculation. */
+  .live-card.glass { border: var(--hairline) solid var(--line); box-shadow: var(--glass-shadow); }
 }
+html[data-platform="mac"] .live-card { --card-width: min(300px, var(--panel-width)); }
+html[data-phone="1"] .live-card { --card-width: var(--panel-width); }
+/* Keep long checklists scrollable inside the glass, aligned to the composer. */
+.live-area .live-card.checklist-card {
+  --card-width: min(420px, var(--panel-width));
+  --checklist-limit: 410px;
+  top: auto;
+  bottom: calc(100% - var(--anchor-y));
+  height: auto;
+  max-height: min(var(--checklist-limit), max(var(--step-row), calc(var(--anchor-y) - var(--inset-top) - var(--safe-top) - 8px)));
+  overflow-anchor: none;
+  touch-action: pan-y;
+}
+html[data-phone="1"] .live-card.checklist-card { --card-width: var(--panel-width); --checklist-limit: 360px; }
+html[data-platform="mac"] .live-card.checklist-card { --card-width: min(390px, var(--panel-width)); --checklist-limit: 370px; }
+.checklist-card .live-pane { height: auto; overflow: visible; }
+.live-area.no-card .live-card { display: none; opacity: 0; transform: translateY(6px) scale(.98); }
+.live-area:not(.no-card) .live-card {
+  transition-duration: var(--t-slow);
+  transition-timing-function: var(--ease-out-soft);
+}
+@starting-style {
+  .live-area:not(.no-card) .live-card { opacity: 0; transform: translateY(8px) scale(.98); }
+}
+.live-pane:empty::before { content: "暂无步骤"; color: var(--ink2); font-size: var(--live-font); }
+@media (prefers-reduced-motion: reduce) { .live-area .live-card { transition: none; } }
 .live-area.still .live-card, .live-area.still .live-pane { transition: none; }
+.live-card[data-open-reasoning]:not([data-open-reasoning=""]) { cursor: pointer; }
 @media (any-hover: hover) {
-  .live-area:not(.rest):not(.static):not(.no-card):hover .live-card { background: var(--pane-hover); }
+  .live-area:not(.no-card) .live-card[data-open-reasoning]:not([data-open-reasoning=""]):hover { background: var(--card); }
 }
 
 .live-pane {
   position: relative;
   margin: 0;
   height: var(--rows-h);
+  row-gap: var(--row-gap);
   display: flex;
   flex-direction: column;
   justify-content: flex-start;
   overflow: hidden;
-  transition: height var(--t-slow) var(--ease-out-soft);
 }
 /* Once more has come than fits, the oldest line fades out at the bottom edge as it is pushed away. */
 .live-pane.over {
@@ -3100,6 +2761,7 @@ html[data-platform="mac"] { --live-row: 22px; --live-font: 14px; }
 /* A turn's error is in red, newest or not. */
 .live-tools .live-row.live-error, .live-tools .live-row.live-error .live-act, .live-tools .live-row.live-error .live-icon { color: var(--danger); }
 .live-tools .live-row.live-error .live-act { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.live-tools .live-row.live-quiet, .live-tools .live-row.live-quiet .live-act, .live-tools .live-row.live-quiet .live-icon { color: var(--ink2); }
 .live-tools .live-row.newest .live-thought-line { color: var(--ink); }
 
 /* ---- A finished turn's meta block: data for the message menu only, it takes no room ---- */
@@ -3126,25 +2788,18 @@ html[data-platform="mac"] { --live-row: 22px; --live-font: 14px; }
 :root { --pane-hover: rgba(120, 120, 128, .13); }
 .checklist.joined { border-radius: var(--r-card) var(--r-card) 0 0; border-bottom: 0; padding-bottom: 4px; }
 [data-block-id="live"] { position: relative; }
-.live-area.paned.rest { pointer-events: none; }
-.live-area.paned.rest-progress.no-card { pointer-events: none; }
-.live-area.paned.rest-progress.static { cursor: default; pointer-events: none; }
 .live-row.live-status-row { color: var(--ink2); font-size: var(--live-font); font-weight: 400; }
 .live-row.live-status-row .live-act { color: var(--ink2); font-weight: 400; }
 /* Single quiet status line right of the resting avatar (background tasks, silent turns, next wake). */
 .live-status {
-  position: absolute;
-  left: 42px;
-  right: 0;
-  top: 0;
+  flex: 1;
+  min-width: 0;
   height: var(--live-head-h);
   display: flex;
   align-items: center;
-  min-width: 0;
-  z-index: 2;
 }
 .live-status[hidden] { display: none; }
-.live-status-btn, .live-status-plain {
+.live-status-plain {
   display: inline-flex;
   align-items: center;
   max-width: 100%;
@@ -3162,8 +2817,9 @@ html[data-platform="mac"] { --live-row: 22px; --live-font: 14px; }
   text-align: left;
   transition: background-color var(--t-quick);
 }
-.live-status-btn { cursor: pointer; }
-@media (any-hover: hover) { .live-status-btn:hover { background: var(--pane-hover); } }
+.live-status.active-wait .live-status-plain {
+  color: var(--ink);
+}
 .live-status-line {
   display: block;
   min-width: 0;
@@ -3179,68 +2835,39 @@ html[data-platform="mac"] { --live-row: 22px; --live-font: 14px; }
 }
 .live-status-line.with-icon .live-act { color: var(--ink2); font-weight: 400; }
 .live-status-line.with-icon .live-detail, .live-status-row > .live-detail { flex: 0 1 auto; white-space: nowrap; }
-/* When a status that already happened did so: one step quieter than the line. */
-.live-status-line:has(> .live-status-clip) { display: flex; align-items: center; }
-.live-status-clip { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* Single-thing scheduled wake: fixed non-shrinking clock + natural CSS ellipsis on action text (Plan B1). */
+.live-status-line:has(> .live-status-clock) { display: flex; align-items: center; gap: 6px; }
+.live-status-clock { flex: none; white-space: pre; font-variant-numeric: tabular-nums; }
+.live-status-wake { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .live-status-time { flex: none; white-space: pre; color: var(--ink3); font-variant-numeric: tabular-nums; }
-.live-status-tail { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: pre; }
-.live-status-marks { display: inline-flex; align-items: center; gap: 4px; vertical-align: -2.5px; }
-.live-status-line:not(.compact) .live-status-marks, .live-status-line.compact .live-status-named { display: none; }
 .live-status-line.with-icon .live-status-time, .live-status-row > .live-status-time { margin-left: -4px; }
-.live-status-who {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  vertical-align: -2.5px;
-  color: var(--ink2);
-  font-weight: 400;
-}
-.live-status-glyph { display: inline-flex; flex: none; color: var(--ink2); }
-.live-status-glyph .turn-source-mark { width: 15px; height: 15px; }
-/* With .live-head standing above .live-card, .live-card always keeps its own full Liquid Glass silhouette. */
-/* In-chat progress rows match the chat's Step card height (--live-row, 26px / Mac 22px) and font
-   (--live-font, 15px / Mac 14px) so both below-avatar cards align seamlessly (the user 2026-12-06). */
+/* Shared with PaneOverviewView.StepRow. */
 :root {
-  --step-row: 26px; --step-font: 15px; --step-glyph: 16px;
-  --step-chip-h: 20px; --step-chip-font: 13px; --step-mark: 18px;
-  --step-chip-fill: var(--span-fill);
+  --step-row: 36px; --step-font: 16px; --step-glyph: 16px; --step-mark: 24px;
 }
-html[data-platform="mac"] { --step-row: 22px; --step-font: 14px; --step-chip-font: 10px; }
-.live-tools .live-row.progress-row { height: var(--step-row); gap: 10px; font-size: var(--step-font); }
-.progress-row .progress-glyph { width: var(--step-glyph); height: var(--step-glyph); }
-.progress-row .progress-glyph .glyph { width: var(--step-glyph); height: var(--step-glyph); }
-.progress-row .progress-glyph .glyph svg, .progress-row .progress-glyph svg.glyph { width: var(--step-glyph); height: var(--step-glyph); }
-.progress-title { color: var(--ink); min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; }
+html[data-platform="mac"] {
+  --step-row: 30px; --step-font: 14px; --step-mark: 20px;
+}
+.progress-title {
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.live-tools .live-row.progress-row {
+  position: relative;
+  box-sizing: border-box;
+  height: var(--step-row);
+  padding-inline: 6px;
+  gap: 8px;
+  font-size: var(--step-font);
+}
+.progress-marks { display: inline-flex; flex: none; min-width: var(--step-mark); justify-content: center; gap: 4px; align-items: center; }
+.progress-marks .glyph { width: var(--step-glyph); height: var(--step-glyph); }
+.progress-title { color: var(--ink); flex: 1; }
 .progress-row.working .progress-title { font-weight: 500; }
 .progress-row.completed .progress-title, .progress-row.pending .progress-title { color: var(--ink2); }
 .progress-row.cancelled .progress-title { color: var(--ink3); text-decoration: line-through; }
-.progress-out { position: relative; flex: none; width: 16px; height: 16px; display: inline-flex; align-items: center; justify-content: center; color: var(--accent); }
-.progress-out img { position: absolute; inset: 0; width: 16px; height: 16px; border-radius: var(--r-mark); background: var(--bg, #fff); }
-.progress-named, .progress-compact { display: inline-flex; align-items: center; flex: none; }
-.progress-named { gap: 4px; }
-.progress-compact { gap: 6px; }
-.progress-row:not(.compact) .progress-compact, .progress-row.compact .progress-named { display: none; }
-.progress-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  height: var(--step-chip-h);
-  padding: 0 7px 0 4px;
-  border-radius: var(--r-capsule);
-  background: var(--step-chip-fill);
-  font-size: var(--step-chip-font);
-  font-weight: 500;
-  color: var(--ink);
-  white-space: nowrap;
-}
-.progress-chip.progress-out-chip { padding-left: 6px; color: var(--accent); font-weight: 400; }
-/* A step's agents: the agent span at the Overview step's size (AgentSpan height 20: mark 14, 3 in, 7 after, 4 between). */
-.progress-named .member-ref { display: inline-flex; align-items: center; height: var(--step-chip-h); padding: 0 7px 0 3px; font-size: var(--step-chip-font); line-height: 1; }
-.progress-named .member-ref .member-ref-icon { display: inline-flex; width: 14px; height: 14px; margin-right: 4px; vertical-align: 0; }
-.progress-named .member-ref .member-ref-icon svg { width: 14px; height: 14px; }
-.progress-marks { display: inline-flex; align-items: center; gap: 2px; flex: none; }
-.progress-marks .member-ref-icon, .progress-chip .member-ref-icon { display: inline-flex; }
-.progress-marks .member-ref-icon svg { width: var(--step-mark); height: var(--step-mark); }
 /* The state mark of a step: one 14px circle whatever the state. */
 .glyph { display: inline-flex; align-items: center; justify-content: center; flex: none; width: 16px; height: 16px; }
 .glyph .line { stroke: var(--ink3); }
@@ -3256,105 +2883,11 @@ html[data-platform="mac"] { --step-row: 22px; --step-font: 14px; --step-chip-fon
 .check-row.skipped .check-title { color: var(--ink3); text-decoration: line-through; }
 .checklist .shimmer { color: transparent; }
 
-/* ---- Board pane and swarm map (board.js, index.html?mode=board) ----
-   The Board: every message by day, newest first. The map: see .bg below. Rows reuse
-   the transcript's board panel (.bpanel, .board-who, .msg-done) and Messages-style day stamps. */
-
-html[data-mode="board"] #root {
-  max-width: none;
-  padding-bottom: calc(var(--inset-bottom) + var(--safe-bottom) + 28px);
-}
-html[data-mode="board"] body { background: var(--paper); }
-.board { display: flex; flex-direction: column; gap: 6px; max-width: 760px; margin: 0 auto; }
-
-/* The swarm map (the Overview's map view, `view: "map"`): the page is the map, sized by the app,
-   drawn straight on the Overview card it sits in. */
-html[data-view="map"] { overflow-x: auto; overflow-y: hidden; }
-html[data-view="map"], html[data-view="map"] body { background: transparent; height: 100%; }
-html[data-view="map"] #root { padding: 0; max-width: none; height: 100%; }
-.bg {
-  position: relative; height: 100%; min-width: 100%;
-  overflow: hidden;
-  user-select: none; -webkit-user-select: none;
-  -webkit-tap-highlight-color: transparent;
-  touch-action: manipulation;
-  --track: light-dark(#c7c7cc, #56565a);
-}
-.bg-edges { position: absolute; inset: 0; overflow: visible; }
-.bg-edge, .bg-flow { fill: none; stroke-linecap: round; stroke-linejoin: round; pointer-events: none; transition: opacity var(--t-standard); }
-.bg-edge { stroke: var(--track); stroke-width: 1.5px; }
-/* A pair still talking: its line stays lit in the two members' colors, breathing softly. */
-.bg-flow { stroke-width: 2px; animation: bg-glow 2.4s ease-in-out infinite; }
-@keyframes bg-glow { 50% { opacity: .72; } }
-.bg-nodes { position: absolute; inset: 0; pointer-events: none; }
-.bg-node {
-  position: absolute; transform: translate(-50%, -50%);
-  width: 44px; height: 44px; display: flex; align-items: center; justify-content: center;
-  cursor: pointer; pointer-events: auto; transition: opacity var(--t-standard);
-}
-/* The working spinner sits on the card. */
-.bg .bloub-spin { background: var(--card); }
-/* A subagent on its parent's corner: hollow over the card, ringed in the card's color so it reads apart from the mark under it. */
-.bg { --bloub-under: var(--card); }
-.bg-clone {
-  position: absolute; display: flex; pointer-events: none;
-  filter: drop-shadow(1.2px 0 0 var(--card)) drop-shadow(-1.2px 0 0 var(--card)) drop-shadow(0 1.2px 0 var(--card)) drop-shadow(0 -1.2px 0 var(--card));
-}
-@media (prefers-reduced-motion: reduce) { .bg-flow { animation: none; } }
-.bg.focus .bg-edge:not(.on), .bg.focus .bg-node:not(.on) { opacity: .22; }
-.bg.focus .bg-flow:not(.on) { opacity: .15; }
-
-.bc { display: flex; gap: 6px; flex-wrap: wrap; margin: 6px 0 0; }
-.bc-chip {
-  border: var(--hairline) solid var(--line); background: var(--card); color: var(--ink2);
-  border-radius: 999px; padding: 4px 11px; font: inherit; font-size: var(--font-sub); font-weight: 500; cursor: pointer;
-}
-.bc-chip.on { background: var(--accent); border-color: transparent; color: #fff; }
-
-.bm-day { margin: 0; }
-.bm { padding: 11px 14px 12px; cursor: pointer; -webkit-tap-highlight-color: transparent; scroll-margin: 80px; }
-.bm + .bm { border-top: var(--hairline) solid var(--line); }
-.bm.open { cursor: default; }
-.bm.open .bm-head { cursor: pointer; }
-.bm.hl { background: var(--accent-soft); transition: background var(--t-slow); }
-.bm-head { display: flex; align-items: flex-start; gap: 8px; }
-.bm-who {
-  flex: 1; min-width: 0; display: flex; flex-wrap: wrap; align-items: center; row-gap: 2px;
-  font-size: var(--font-ui); line-height: var(--line-body);
-}
-.bm-who .board-who { margin-right: 0; }
-.bm-who .msg-done { margin: 0 0 0 4px; }
-.bm-arrow { display: inline-flex; color: var(--ink3); margin: 0 6px; }
-.bm-arrow.spawn { color: var(--ink2); }
-.bm-to { display: inline-flex; align-items: center; white-space: nowrap; }
-.bm-and { color: var(--ink3); margin: 0 6px 0 1px; }
-.bm-time { flex: none; color: var(--ink2); font-size: var(--font-sub); line-height: calc(var(--font-ui) * var(--line-body)); font-variant-numeric: tabular-nums; }
-.bm-body { margin-top: 3px; color: var(--ink); font-size: var(--font-ui); line-height: var(--line-body); overflow-wrap: anywhere; }
-.bm-body.clamp {
-  white-space: pre-line;
-  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden;
-}
-.bm-title { margin-top: 3px; color: var(--ink); font-size: var(--font-ui); font-weight: 600; line-height: var(--line-body); overflow-wrap: anywhere; }
-.bm-body.md { cursor: text; }
-.bm-body.md > :first-child { margin-top: 0; }
-.bm-body.md > :last-child { margin-bottom: 0; }
-.bm-frames { display: grid; gap: 6px; margin-top: 8px; }
-.bm-frame {
-  position: relative; border: var(--hairline) solid var(--line); border-radius: var(--r-tile); overflow: hidden;
-  padding: 0; background: var(--bubble); cursor: pointer; height: 124px;
-}
-.bm-frame img { width: 100%; height: 100%; object-fit: cover; display: block; }
-.bm-frame span {
-  position: absolute; left: 8px; bottom: 8px; color: #fff; font-size: 12px; font-weight: 500;
-  background: rgba(0, 0, 0, .55); border-radius: 999px; padding: 3px 8px;
-}
-.bm-empty { color: var(--ink2); text-align: center; padding: 48px 0; font-size: var(--font-ui); }
-
 /* ---- Press feedback (press.js) ---- */
 
 :root { --press-fill: rgba(120, 120, 128, .2); }
 html[data-theme="dark"] { --press-fill: rgba(120, 120, 128, .32); }
-.plus-btn, .tool-chip, .send-btn, .voice-btn, .voice-slot, .embed-expand-btn, .selection-reply { touch-action: none; }
+.embed-expand-btn, .selection-reply, .back-bottom-btn { touch-action: none; }
 .press-glow {
   position: absolute;
   inset: 0;
@@ -3371,279 +2904,23 @@ html[data-theme="dark"] .press-glow {
 [data-pressing="dim"] { opacity: .3 !important; transition: none !important; }
 [data-press-fade] { transition: background-color var(--t-slow) ease-out, opacity var(--t-slow) ease-out !important; }
 
-/* ---- Messages-style single-row Liquid Glass composer (the user, 2026-12-07) ----
-   Two sibling Liquid Glass elements: a standalone circular + on the left (bottom-aligned) and a
-   single capsule on the right (radius = half of one-line height, so multiline wraps into a rounded
-   rectangle without radius jump). Empty shows the waveform icon on the right; non-empty replaces
-   it with the horizontal blue up-arrow capsule (long-press dictation stays active on the capsule);
-   working + empty shows waveform and Stop side-by-side. Model & effort live inside +'s menu. */
-:root {
-  --sf-mask-plus: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M12 4.5v15M4.5 12h15' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round'/%3E%3C/svg%3E");
-  --sf-mask-chevron-left: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M15 4.5L7.5 12l7.5 7.5' fill='none' stroke='%23000' stroke-width='2.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
-  --sf-mask-chevron-right: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M9 4.5l7.5 7.5L9 19.5' fill='none' stroke='%23000' stroke-width='2.8' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
-  --sf-mask-checkmark: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M4.5 12.5l5 5L19.5 6.5' fill='none' stroke='%23000' stroke-width='2.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
-  --sf-mask-sparkle: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M12 2c.6 5.2 3.6 8.4 9 10-5.4 1.6-8.4 4.8-9 10-.6-5.2-3.6-8.4-9-10 5.4-1.6 8.4-4.8 9-10z'/%3E%3C/svg%3E");
-  --sf-mask-asterisk: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M12 3v18M4.2 7.5l15.6 9M4.2 16.5l15.6-9' fill='none' stroke='%23000' stroke-width='2.4' stroke-linecap='round'/%3E%3C/svg%3E");
-  --picker-cell: color-mix(in srgb, var(--ink) 5%, transparent);
-}
-.plus-anchor {
-  position: relative;
-  flex: none;
-  align-self: flex-end;
-  transition: opacity var(--t-quick) ease;
-}
-.composer-row.is-voice .plus-anchor {
-  opacity: 0;
-  pointer-events: none;
-}
-.plus-btn {
-  width: var(--composer-h);
-  height: var(--composer-h);
-  margin: 0;
-  border-radius: 50%;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  color: var(--ink);
-}
-html[data-platform="mac"] .plus-btn .sf-icon { --sf-size: 15px !important; }
-.pop-item-icon {
-  width: 18px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex: none;
-  color: var(--ink2);
-}
-
-.composer-box {
-  position: relative;
-  flex: 1 1 auto;
-  min-width: 0;
-  min-height: var(--composer-h);
-  border-radius: var(--composer-r);
-  display: flex;
-  flex-direction: column;
-}
-.composer-box .att-strip { padding: 10px 12px 2px; }
-html[data-platform="mac"] .composer-box .att-strip { padding: 8px 10px 2px; }
-
-.composer-bar {
-  position: relative;
-  z-index: 1;
-  display: flex;
-  align-items: flex-end;
-  gap: 4px;
-  min-height: var(--composer-h);
-  padding: 0 6px 0 14px;
-}
-html[data-platform="mac"] .composer-bar {
-  gap: 4px;
-  padding: 0 6px 0 13px;
-}
-.composer-box.voice-active .composer-bar { display: none; }
-
-.composer-actions {
-  flex: none;
-  align-self: flex-end;
-  height: var(--composer-h);
-  display: inline-flex;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 6px;
-}
-.composer-actions[hidden] { display: none !important; }
-body.no-voice .voice-btn { display: none !important; }
-html[data-platform="mac"] .composer-actions { gap: 4px; }
-
-.composer-box .voice-btn {
-  width: 34px;
-  height: 34px;
-  margin: 0;
-  border-radius: 50%;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  color: var(--ink2);
-}
-html[data-platform="mac"] .composer-box .voice-btn { width: 28px; height: 28px; }
-.composer-box .voice-btn:hover { color: var(--ink); }
-
-.composer-box .send-btn {
-  width: 38px;
-  height: 28px;
-  margin: 0;
-  border-radius: var(--r-capsule);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  background: var(--accent);
-  color: #ffffff;
-}
-html[data-platform="mac"] .composer-box .send-btn { width: 30px; height: 24px; }
-.composer-box .send-btn.stop {
-  width: 30px;
-  height: 30px;
-  border-radius: 50%;
-  background: var(--ink);
-  color: var(--paper);
-}
-html[data-platform="mac"] .composer-box .send-btn.stop { width: 24px; height: 24px; }
-.composer-box .send-btn .sf-icon[data-sf="arrow.up"] { --sf-size: 15px !important; }
-.composer-box .send-btn .sf-icon[data-sf="stop.fill"] { --sf-size: 11px !important; }
-html[data-platform="mac"] .composer-box .send-btn .sf-icon[data-sf="arrow.up"] { --sf-size: 13px !important; }
-html[data-platform="mac"] .composer-box .send-btn .sf-icon[data-sf="stop.fill"] { --sf-size: 9px !important; }
-
-/* A plain browser: the model picker floats above + as a glass menu. */
-.picker-pop {
-  position: absolute;
-  bottom: calc(100% + 8px);
-  width: max-content;
-  min-width: 240px;
-  max-width: min(400px, 100%);
-  max-height: min(440px, calc(var(--vv-height, 100vh) - var(--safe-top, 0px) - var(--dock-height, 0px) - 24px));
-  display: flex;
-  flex-direction: column;
-  padding: 6px;
-  border-radius: var(--r-menu);
-  z-index: 50;
-  transform-origin: bottom left;
-  animation: picker-pop-in var(--t-standard) var(--ease-out-soft);
-}
-.picker-pop[hidden] { display: none; }
-@keyframes picker-pop-in { from { opacity: 0; transform: scale(.94) translateY(6px); } }
 /* Floating menus grow out of the control they belong to. `scale`, not `transform`: a menu placed
    with a transform keeps its place. */
 @keyframes menu-in { from { opacity: 0; scale: .94; } }
-.complete-menu, .pop-menu { transform-origin: bottom left; animation: menu-in var(--t-standard) var(--ease-out-soft); }
+
 .msg-context-menu { transform-origin: top left; animation: menu-in var(--t-standard) var(--ease-out-soft); }
-@media (prefers-reduced-motion: reduce) { .complete-menu, .pop-menu, .msg-context-menu { animation: none; } }
-@media (prefers-reduced-motion: reduce) { .picker-pop { animation: none; } }
-.picker-pop .picker-nav { grid-template-columns: 32px minmax(0, 1fr) 32px; margin: 0 0 4px; }
-.picker-pop .picker-btn { width: 32px; height: 32px; }
-.picker-pop .picker-body { border-radius: var(--r-menu-item); min-height: 0; }
-.picker-pop .picker-group { background: none; border-radius: var(--r-menu-item); }
-.picker-pop .picker-row { min-height: 40px; padding: 0 10px; border-radius: var(--r-menu-item); }
-.picker-pop .picker-row + .picker-row::before { content: none; }
-.picker-pop .picker-row:hover, .picker-pop .picker-row:active { background: color-mix(in srgb, var(--ink) 8%, transparent); }
-.picker-pop .picker-seg { margin: 2px 2px 6px; }
-.picker-pop .picker-seg button { height: 30px; }
-html[data-platform="mac"] .picker-pop { min-width: 220px; border-radius: var(--r-menu); padding: 5px; }
-.picker-pop .picker-row:has(.picker-value) .picker-value { max-width: 220px; }
-html[data-platform="mac"] .picker-pop .picker-row { min-height: 28px; border-radius: var(--r-menu-item); }
-html[data-platform="mac"] .picker-pop .picker-seg button { height: 26px; }
+@media (prefers-reduced-motion: reduce) { .msg-context-menu { animation: none; } }
 
-/* iPhone: resting at the bottom, + and the capsule nest concentrically inside the screen corners
-   (~28 pt on iPhone Pro). When the soft keyboard rises, side margins tighten to --pad-x (16 pt),
-   widening the capsule horizontally to align with the keyboard's edge. */
+/* The field, panel and screen have concentric corners (`ComposerMetrics.restInset`). */
 html[data-phone="1"] {
-  --rest-inset: clamp(20px, calc(var(--screen-radius, 55px) - 27px), 30px);
-  --composer-rest-h: calc(var(--composer-h) + var(--rest-inset));
-}
-html[data-phone="1"] .composer-dock {
-  padding: 0 var(--rest-inset) max(20px, calc(var(--inset-bottom) + var(--rest-inset)));
-  transition: padding var(--t-slow) var(--ease-out-soft);
-}
-html[data-phone="1"].keyboard-open .composer-dock {
-  padding: 0 var(--pad-x) calc(var(--kb-offset) + 10px);
-}
-@media (prefers-reduced-motion: reduce) {
-  html[data-phone="1"] .composer-dock { transition: none !important; }
-}
-
-/* The browser's floating picker: a back button on the second level, then rows. */
-.picker-nav {
-  display: grid;
-  grid-template-columns: 44px minmax(0, 1fr) 44px;
-  align-items: center;
-  margin-bottom: 10px;
-}
-html[data-platform="mac"] .picker-nav { grid-template-columns: 32px minmax(0, 1fr) 32px; }
-.picker-btn {
-  width: 44px;
-  height: 44px;
-  border-radius: 50%;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  color: var(--ink);
-}
-html[data-platform="mac"] .picker-btn { width: 30px; height: 30px; }
-html[data-platform="ios"] .picker-btn::after { content: none; }
-.picker-name { text-align: center; font-size: var(--font-body); font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-/* A long list scrolls under rounded bottom corners, concentric with the panel's. */
-.picker-body {
-  overflow-y: auto;
-  overscroll-behavior: contain;
-  border-bottom-left-radius: var(--r-menu-item);
-  border-bottom-right-radius: var(--r-menu-item);
-}
-.picker-body.push { animation: picker-push var(--t-slow) var(--ease-out-soft); }
-.picker-body.pop { animation: picker-pop var(--t-slow) var(--ease-out-soft); }
-@keyframes picker-push { from { transform: translateX(28px); opacity: 0; } }
-@keyframes picker-pop { from { transform: translateX(-28px); opacity: 0; } }
-@media (prefers-reduced-motion: reduce) { .picker-body.push, .picker-body.pop { animation: none; } }
-.picker-group { background: var(--picker-cell); border-radius: var(--r-menu-item); overflow: hidden; }
-.picker-row {
-  position: relative;
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  width: 100%;
-  min-height: 50px;
-  padding: 0 16px;
-  font-size: var(--font-body);
-  color: var(--ink);
-  text-align: left;
-}
-html[data-platform="mac"] .picker-row { min-height: 34px; padding: 0 12px; gap: 8px; }
-.picker-row + .picker-row::before {
-  content: "";
-  position: absolute;
-  top: 0;
-  left: 16px;
-  right: 0;
-  height: var(--hairline);
-  background: var(--line);
-}
-.picker-group:has(.picker-icon) .picker-row + .picker-row::before { left: 50px; }
-.picker-row:active { background: color-mix(in srgb, var(--ink) 8%, transparent); }
-.picker-icon { width: 22px; display: inline-flex; justify-content: center; color: var(--accent); flex: none; }
-.picker-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.picker-value { color: var(--ink2); max-width: 55%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-/* A row with a value keeps its whole name; the value gives way. */
-.picker-row:has(.picker-value) .picker-title { flex: none; max-width: 70%; }
-.picker-row:has(.picker-value) .picker-value { flex: 1; min-width: 0; max-width: none; text-align: right; }
-.picker-check { color: var(--accent); display: inline-flex; }
-.picker-chev { color: var(--ink3); display: inline-flex; }
-.picker-seg {
-  display: flex;
-  padding: 3px;
-  margin-bottom: 10px;
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--ink) 8%, transparent);
-}
-.picker-seg button {
-  flex: 1;
-  height: 34px;
-  border-radius: 999px;
-  font-size: var(--font-ui);
-  font-weight: 500;
-  color: var(--ink);
-}
-html[data-platform="mac"] .picker-seg button { height: 24px; }
-.picker-seg button.on { background: var(--paper); box-shadow: 0 1px 4px rgba(0, 0, 0, .14); font-weight: 600; }
-@media (prefers-color-scheme: dark) {
-  .picker-seg button.on { background: rgba(255, 255, 255, .2); }
+  --rest-inset: clamp(var(--pad-x), calc(var(--screen-radius, 55px) - var(--composer-r)), 26px);
+  --composer-rest-h: calc(var(--composer-h) + var(--composer-field) + 2 * var(--composer-pad) + 4px + var(--rest-inset));
 }
 
 /* ---- Performance: layout containment & offscreen/hidden animation pause ---- */
 
 .transcript-blocks > div:not([data-block-id="live"]):not(.meta-host):not(.leaving) {
   contain: layout style;
-}
-.bloub-mark.bloub-offscreen .spinner {
-  animation-play-state: paused;
 }
 html.host-hidden *,
 html.host-hidden *::before,
@@ -3671,13 +2948,33 @@ html[data-mode="artifact"] #root.fv-wide {
   color: var(--ink2);
 }
 .fv-path-text {
+  display: flex;
+  align-items: baseline;
+  justify-content: flex-start;
+  flex: 1 1 auto;
+  min-width: 0;
   font-family: ui-monospace, "SF Mono", Menlo, monospace;
   font-size: calc(var(--font-code) - 1px);
   overflow: hidden;
-  text-overflow: ellipsis;
   white-space: nowrap;
   -webkit-user-select: text;
   user-select: text;
+}
+.fv-path-text.clipped {
+  justify-content: flex-end;
+  -webkit-mask-image: linear-gradient(to right, transparent 0, #000 26px, #000 100%);
+  mask-image: linear-gradient(to right, transparent 0, #000 26px, #000 100%);
+}
+.fv-path-inner {
+  flex: none;
+  white-space: nowrap;
+}
+.fv-path-dir {
+  color: var(--ink3);
+}
+.fv-path-name {
+  color: var(--ink);
+  font-weight: 500;
 }
 .fv-tags {
   display: inline-flex;

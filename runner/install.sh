@@ -38,9 +38,10 @@ fi
 
 mkdir -p "$STATE"
 
-# Claude Code conversations go through claude-agent-acp (the Agent SDK's ACP adapter), which runs the claude binary
-# in ~/.local/bin with that binary's own login. Skipped without npm: the runner then offers Antigravity only.
+# Claude Code and Codex conversations go through their ACP adapters. Skipped without npm: the runner then offers Antigravity only.
 CLAUDE_ACP_VERSION=0.113.0
+CODEX_ACP_VERSION=2.14.0
+CODEX_CLI_VERSION=0.177.3
 if command -v npm >/dev/null 2>&1 || [ -x /opt/homebrew/bin/npm ]; then
   if ! grep -q "\"version\": \"$CLAUDE_ACP_VERSION\"" "$STATE/claude-acp/node_modules/@agentclientprotocol/claude-agent-acp/package.json" 2>/dev/null; then
     mkdir -p "$STATE/claude-acp"
@@ -48,8 +49,14 @@ if command -v npm >/dev/null 2>&1 || [ -x /opt/homebrew/bin/npm ]; then
      PATH="/opt/homebrew/bin:$PATH" npm i --no-audit --no-fund "@agentclientprotocol/claude-agent-acp@$CLAUDE_ACP_VERSION") ||
       echo "claude-agent-acp could not be installed: Claude Code conversations will not start"
   fi
+  if ! grep -q "\"version\": \"$CODEX_ACP_VERSION\"" "$STATE/codex-acp/node_modules/@agentclientprotocol/codex-acp/package.json" 2>/dev/null; then
+    mkdir -p "$STATE/codex-acp"
+    (cd "$STATE/codex-acp" && { [ -f package.json ] || echo '{"private": true}' > package.json; } &&
+     PATH="/opt/homebrew/bin:$PATH" npm i --no-audit --no-fund "@agentclientprotocol/codex-acp@$CODEX_ACP_VERSION" "@openai/codex@$CODEX_CLI_VERSION") ||
+      echo "codex-acp could not be installed: Codex conversations will not start"
+  fi
 else
-  echo "npm not found: skipping claude-agent-acp (Claude Code conversations need Node.js)"
+  echo "npm not found: skipping claude-agent-acp and codex-acp (Claude Code / Codex conversations need Node.js)"
 fi
 
 if [ "$(uname)" = Darwin ]; then

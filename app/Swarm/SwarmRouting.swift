@@ -1,98 +1,18 @@
 import Foundation
 
-/// Pure rules for which swarm owns a conversation and whether tapping an agent reference
-/// (chat chip, Overview row, Board link, shortcut) opens it in the main column or the right pane.
-///
-/// A worker belongs to its coordinator's swarm even when the worker itself has running subagents
-/// (never treated as a standalone coordinator). Only top-level conversations (coordinators and
-/// standalone chats) open in the main column from member references; workers, pinned or not, open
-/// in the right pane or drawer (a pin only gives a worker a row in the chat list).
+/// Pure rules for right-pane persistence, focus routing, and Command Center navigation.
+/// In the flat agent architecture every board agent is a peer: there are no coordinator/worker
+/// ownership trees or top-level vs worker sidebar filters.
 enum SwarmRouting {
-    /// Whether `id` is a worker or subagent rather than a top-level conversation.
-    static func isWorker(
-        _ id: String,
-        summary: SessionSummary?,
-        memberCoordinator: @autoclosure () -> String?,
-        pinnedCoordinator: @autoclosure () -> String?
-    ) -> Bool {
-        if summary?.isWorker == true || summary?.isSubagent == true { return true }
-        if let coord = summary?.swarm, !coord.isEmpty, coord != id { return true }
-        if let coord = memberCoordinator(), !coord.isEmpty, coord != id { return true }
-        if let coord = pinnedCoordinator(), !coord.isEmpty, coord != id { return true }
-        return false
-    }
-
-    /// The coordinator id that owns `id`'s swarm, if any.
-    /// Owning-swarm links (summary.swarm, member index, pinned-worker parent) always beat a
-    /// self-keyed `hasOwnSwarm` entry so a worker with subagents never shadows its real swarm.
-    static func owningSwarmID(
-        for id: String,
-        summary: SessionSummary?,
-        memberCoordinator: @autoclosure () -> String?,
-        pinnedCoordinator: @autoclosure () -> String?,
-        hasOwnSwarm: @autoclosure () -> Bool
-    ) -> String? {
-        if let coord = summary?.swarm, !coord.isEmpty, coord != id { return coord }
-        if let coord = memberCoordinator(), !coord.isEmpty, coord != id { return coord }
-        if let coord = pinnedCoordinator(), !coord.isEmpty, coord != id { return coord }
-        if summary?.isWorker == true || summary?.isSubagent == true { return nil }
-        if hasOwnSwarm() { return id }
-        if let s = summary, (s.members ?? 0) > 0 || (s.subagents ?? 0) > 0 { return id }
-        return nil
-    }
-
-    /// Whether tapping `id` as an agent reference (`Nav.openMember`, Overview, Board, shortcuts)
-    /// switches the main column instead of opening in the right pane / drawer.
-    static func opensInMain(
-        _ id: String,
-        summary: SessionSummary?,
-        memberCoordinator: @autoclosure () -> String?,
-        pinnedCoordinator: @autoclosure () -> String?,
-        owningSwarmID: @autoclosure () -> String?,
-        isTopLevelListed: @autoclosure () -> Bool
-    ) -> Bool {
-        if isWorker(
-            id,
-            summary: summary,
-            memberCoordinator: memberCoordinator(),
-            pinnedCoordinator: pinnedCoordinator()
-        ) {
-            return false
-        }
-        if owningSwarmID() == id { return true }
-        return isTopLevelListed()
-    }
-
     /// Whether the pane keeps showing agent `id` (`Pane.member`) when the chat's layout is
-    /// re-validated (swarm or member list refreshed, layout restored). Any agent can be opened in
-    /// any chat's pane, including a worker of another group (app-bugs#31), so membership in the
-    /// current swarm is not required: the page only falls back to the Overview once the chat list
-    /// has loaded and the conversation is known nowhere (deleted).
+    /// re-validated. Any agent can be opened in any chat's pane; the page only falls back to the
+    /// Overview once the chat list has loaded and the conversation is known nowhere (deleted).
     static func keepsMemberPane(
         _ id: String,
-        swarm: SwarmDetail?,
         listLoaded: Bool,
         isKnown: @autoclosure () -> Bool
     ) -> Bool {
-        if let swarm, id == swarm.id || swarm.members.contains(where: { $0.conversation == id }) {
-            return true
-        }
-        return !listLoaded || isKnown()
-    }
-
-    /// Whether a session summary belongs in the sidebar's top-level list (Pinned / Sections / Recent).
-    /// Workers and subagents belong under their coordinator, never as top-level Recent rows.
-    static func isTopLevelRow(
-        _ summary: SessionSummary,
-        memberCoordinator: @autoclosure () -> String?,
-        pinnedCoordinator: @autoclosure () -> String?
-    ) -> Bool {
-        !isWorker(
-            summary.id,
-            summary: summary,
-            memberCoordinator: memberCoordinator(),
-            pinnedCoordinator: pinnedCoordinator()
-        )
+        !listLoaded || isKnown()
     }
 
     /// Whether keyboard shortcuts target the right-hand member pane rather than the main column.

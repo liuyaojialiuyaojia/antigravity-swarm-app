@@ -1163,20 +1163,25 @@ struct PhoneFilePage: View {
     @Environment(Nav.self) private var nav
     let ref: FileRef
     let scopeID: String?
+    let windowTopInset: CGFloat
 
     @State private var reloadTrigger = 0
     @State private var controller = FileViewerController()
 
     var body: some View {
+        let isNativeMedia = ref.isImage || ref.isMedia || ref.isQuickLook
         ZStack(alignment: .top) {
             FileViewerView(
                 ref: ref,
                 scopeID: scopeID ?? "",
-                topPadding: PaneSafariBar.barHeight + 4,
+                topPadding: isNativeMedia ? (MembersView.topBarHeight + 4) : (MembersView.topBarHeight + 6),
+                minTopClearance: isNativeMedia ? 0 : (windowTopInset + MembersView.topBarHeight + 6),
                 reloadTrigger: reloadTrigger,
                 controller: controller
             )
-            .ignoresSafeArea(.container, edges: .bottom)
+            .ignoresSafeArea(.container, edges: isNativeMedia ? [.bottom] : [.top, .bottom])
+
+            TopEdgeBlur(depth: MembersView.topBarBlurDepth)
 
             HStack(spacing: 8) {
                 Button {

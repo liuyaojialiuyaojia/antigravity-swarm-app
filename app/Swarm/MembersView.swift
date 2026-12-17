@@ -7,21 +7,17 @@ import SwiftUI
 struct MembersView: View {
     @Environment(AppModel.self) private var model
     @Environment(Nav.self) private var nav
-    let swarmID: String?
     let scopeID: String
     let current: String
-    let open: (Member) -> Void
+    let open: (String) -> Void
 
     static let topBarHorizontalPad: CGFloat = 16
     static let topBarTopPad: CGFloat = 0
     static let topBarBottomPad: CGFloat = 6
     static var topBarHeight: CGFloat { PaneSafariBar.circleSize + topBarTopPad + topBarBottomPad }
+    static var topBarBlurDepth: CGFloat { topBarHeight + 22 }
 
-    @State private var boardScrollTop = 0
-
-    private var swarm: SwarmDetail? {
-        swarmID.flatMap { model.swarms[$0] }
-    }
+    @State private var windowTopInset: CGFloat = WindowTopSafeAreaObserver.initialTopInset
 
     /// The stack as drawn: the Overview at the bottom (unless the pages were opened over the
     /// chat), then the pushed pages; only the top two are kept on screen.
@@ -70,9 +66,14 @@ struct MembersView: View {
                 }
             }
             .frame(width: width, height: geo.size.height, alignment: .top)
-            .clipped()
+            .clipShape(HorizontalBoundsClip())
         }
         .background(Color.paper.ignoresSafeArea())
+        .background {
+            WindowTopSafeAreaObserver { top in
+                if abs(top - windowTopInset) > 0.5 { windowTopInset = top }
+            }
+        }
         .onChange(of: scopeID) { _, _ in
             if nav.pane != .members { nav.resetPhonePane(afterSlide: true) }
         }
@@ -83,36 +84,21 @@ struct MembersView: View {
         switch page {
         case .members:
             PaneOverviewView(
-                swarm: swarm,
                 scopeID: scopeID,
                 current: current,
                 topPadding: Self.topBarHeight + 4,
-                onOpenBoard: { nav.pane = .board },
-                onOpenMember: open
+                onOpenPeer: open
             )
             .overlay(alignment: .top) {
                 topBar(overview: true) { PaneTitle(text: "Overview") }
             }
             .overlay(alignment: .bottom) { bottomHomeIndicatorFade }
-        case .board:
-            if let swarm {
-                BoardPane(
-                    swarm: swarm,
-                    scopeID: scopeID,
-                    topPadding: Self.topBarHeight + 6,
-                    scrollTopTrigger: boardScrollTop
-                )
-                .overlay(alignment: .top) { topBar { PaneBoardCapsule { boardScrollTop += 1 } } }
-                .overlay(alignment: .bottom) { bottomHomeIndicatorFade }
-            } else {
-                Color.paper
-            }
         case .member(let id):
-            // Two worker pages share the drawer's one worker web view: the one underneath is blank.
+            // Two peer pages share the drawer's one peer web view: the one underneath is blank.
             if !isTop, case .member = top {
                 Color.paper
             } else {
-                PhoneMemberPane(swarm: swarm, conversation: id)
+                PhoneMemberPane(conversation: id, windowTopInset: windowTopInset)
                     .overlay(alignment: .top) { topBar { workerTitle(conversationID: id) } }
             }
         case .web(let id):
@@ -125,19 +111,18 @@ struct MembersView: View {
             if !isTop, isDocPane(top) {
                 Color.paper
             } else {
-                PhoneArtifactPage(sessionID: nav.artifactSessionID ?? scopeID, relPath: relPath, scopeID: scopeID)
+                PhoneArtifactPage(
+                    sessionID: nav.artifactSessionID ?? scopeID,
+                    relPath: relPath,
+                    scopeID: scopeID,
+                    windowTopInset: windowTopInset
+                )
             }
         case .file(let ref):
             if !isTop, isDocPane(top) {
                 Color.paper
             } else {
-                PhoneFilePage(ref: ref, scopeID: scopeID)
-            }
-        case .reel:
-            if let swarm {
-                PhoneReelPage(swarm: swarm, scopeID: scopeID)
-            } else {
-                Color.paper
+                PhoneFilePage(ref: ref, scopeID: scopeID, windowTopInset: windowTopInset)
             }
         }
     }
@@ -157,42 +142,45 @@ struct MembersView: View {
     }
 
     private func topBar<Center: View>(overview isOverview: Bool = false, @ViewBuilder center: () -> Center) -> some View {
-        ZStack {
-            HStack(spacing: 8) {
-                Button {
-                    if isOverview { nav.close() } else { nav.phoneBack() }
-                } label: {
-                    Image(systemName: "chevron.left")
-                        .font(.system(size: PaneSafariBar.iconSize, weight: .semibold))
-                        .foregroundStyle(.primary)
-                        .frame(width: PaneSafariBar.circleSize, height: PaneSafariBar.circleSize)
-                        .glassControl(.circle)
+        ZStack(alignment: .top) {
+            TopEdgeBlur(depth: Self.topBarBlurDepth)
+
+            ZStack {
+                HStack(spacing: 8) {
+                    Button {
+                        if isOverview { nav.close() } else { nav.phoneBack() }
+                    } label: {
+                        Image(systemName: "chevron.left")
+                            .font(.system(size: PaneSafariBar.iconSize, weight: .semibold))
+                            .foregroundStyle(.primary)
+                            .frame(width: PaneSafariBar.circleSize, height: PaneSafariBar.circleSize)
+                            .glassControl(.circle)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(isOverview ? "Back to Chat" : backLabel)
+
+                    Spacer(minLength: 0)
+
+                    if isOverview {
+                        PaneOverviewAddMenu(scopeID: scopeID, titlebarInteractive: false)
+                    }
+
+                    PaneSidebarToggle(darkSurface: false)
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel(isOverview ? "Back to Chat" : backLabel)
 
-                Spacer(minLength: 0)
-
-                if isOverview {
-                    PaneOverviewAddMenu(scopeID: scopeID, titlebarInteractive: false)
-                }
-
-                PaneSidebarToggle(darkSurface: false)
+                center()
+                    .padding(.horizontal, isOverview ? (PaneSafariBar.circleSize * 2 + 20) : (PaneSafariBar.circleSize + 12))
             }
-
-            center()
-                .padding(.horizontal, isOverview ? (PaneSafariBar.circleSize * 2 + 20) : (PaneSafariBar.circleSize + 12))
+            .padding(.horizontal, Self.topBarHorizontalPad)
+            .padding(.top, Self.topBarTopPad)
+            .padding(.bottom, Self.topBarBottomPad)
+            .frame(height: Self.topBarHeight)
         }
-        .padding(.horizontal, Self.topBarHorizontalPad)
-        .padding(.top, Self.topBarTopPad)
-        .padding(.bottom, Self.topBarBottomPad)
-        .frame(height: Self.topBarHeight)
     }
 
     private func workerTitle(conversationID id: String) -> some View {
-        let member = swarm?.members.first(where: { $0.conversation == id })
-            ?? model.member(for: id)?.member
-        let name = member?.label ?? model.summary(id).map { plain($0.title) } ?? "Agent"
+        let peer = model.peer(for: id, in: scopeID)
+        let name = peer?.label ?? model.summary(id).map { plain($0.title) } ?? "Agent"
         return ChatHeader(title: name, height: PaneSafariBar.circleSize, fontSize: 15)
     }
 
@@ -208,21 +196,29 @@ struct MembersView: View {
     }
 }
 
+/// Clips only horizontally to `[rect.minX, rect.maxX]` so `phonePop` slides never leak sideways
+/// while subpages and `TopEdgeBlur` extending into the top/bottom safe areas are never hard-sliced
+/// at the status bar or home indicator edge (app-bugs#298).
+private struct HorizontalBoundsClip: Shape {
+    func path(in rect: CGRect) -> Path {
+        Path(rect.insetBy(dx: 0, dy: -10_000))
+    }
+}
+
 /// Compact iPhone in-place worker conversation hosted on `nav.paneHost` (strictly isolated from
 /// `nav.rootHost`) scrolling cleanly underneath `MembersView.topBar`.
 ///
 /// The chat ignores the top safe area, so its web view starts at the screen's top edge while the
-/// top bar sits below the status bar. The web view's own `env(safe-area-inset-top)` is 0 there
-/// (measured on build 425: the drawer's clipped stack hands it no top inset), so a fixed
-/// `topBarHeight + 6` left the first 62 pt of the transcript, the Earlier messages button with it,
-/// under the bar (app-bugs#130). The clearance is the whole distance from the screen's top to below
-/// the bar; `ChatWebHost` subtracts whatever safe area the web view does report, as on the iPad.
+/// top bar sits below the status bar. The web view's own `env(safe-area-inset-top)` can report 0
+/// there (measured on build 425), so a fixed `topBarHeight + 6` left the first 62 pt of the
+/// transcript, the Earlier messages button with it, under the bar (app-bugs#130). The clearance is
+/// the whole distance from the screen's top to below the bar; `ChatWebHost` subtracts whatever safe
+/// area the web view does report, as on the iPad.
 private struct PhoneMemberPane: View {
     @Environment(AppModel.self) private var model
     @Environment(Nav.self) private var nav
-    let swarm: SwarmDetail?
     let conversation: String
-    @State private var windowTopInset: CGFloat = WindowTopSafeAreaObserver.initialTopInset
+    let windowTopInset: CGFloat
 
     private func applyInsets() {
         nav.paneHost.minTopClearance = Double(windowTopInset + MembersView.topBarHeight + 6)
@@ -235,18 +231,8 @@ private struct PhoneMemberPane: View {
             sharedHost: nav.paneHost,
             inPane: true
         )
-        .background {
-            WindowTopSafeAreaObserver { top in
-                if abs(top - windowTopInset) > 0.5 { windowTopInset = top }
-            }
-        }
         .onAppear { applyInsets() }
         .onChange(of: conversation) { _, _ in applyInsets() }
         .onChange(of: windowTopInset) { _, _ in applyInsets() }
-        .task(id: swarm?.id ?? conversation) {
-            if let swarm, swarm.board.isEmpty {
-                await model.ensureSwarm(swarm.id)
-            }
-        }
     }
 }

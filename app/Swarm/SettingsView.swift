@@ -6,7 +6,7 @@ import UIKit
 // per pane. Both draw the same panes from the same rows (`SettingsSection`, `SettingsRow`).
 
 enum SettingsPane: String, CaseIterable, Identifiable {
-    case general, display, usage, connection, about
+    case general, display, connection, about
 
     var id: String { rawValue }
 
@@ -14,7 +14,6 @@ enum SettingsPane: String, CaseIterable, Identifiable {
         switch self {
         case .general: "General"
         case .display: "Display"
-        case .usage: "Usage"
         case .connection: "Connection"
         case .about: "About"
         }
@@ -24,7 +23,6 @@ enum SettingsPane: String, CaseIterable, Identifiable {
         switch self {
         case .general: "gearshape"
         case .display: "textformat.size"
-        case .usage: "gauge.with.dots.needle.67percent"
         case .connection: "network"
         case .about: "info.circle"
         }
@@ -35,7 +33,6 @@ enum SettingsPane: String, CaseIterable, Identifiable {
         switch self {
         case .general: .gray
         case .display: .blue
-        case .usage: .green
         case .connection: .orange
         case .about: .gray
         }
@@ -50,9 +47,12 @@ enum Prefs {
     static let showEvents = "showEvents"
     static let hideRevive = "hideRevive"
     static let showAgentMessages = "showAgentMessages"
+    static let voiceInputDeviceUID = "voiceInputDeviceUID"
+    static let sendAudioAttachment = "sendAudioAttachment"
     /// Kept on the runner and shared by every device (AppModel.syncSharedPrefs), where agents can change them too
-    /// (the board's `settings` tool).
-    static let shared = [appearance, textScale, hideThinking, showEvents, hideRevive, showAgentMessages]
+    /// (the board's `settings` tool). The microphone stays on each device.
+    static let shared = [appearance, textScale, hideThinking, showEvents, hideRevive, showAgentMessages,
+                         sendAudioAttachment]
 
     /// A shared setting as this device holds it; nil when it was never set here.
     static func value(_ key: String, in defaults: UserDefaults = .standard) -> PrefValue? {
@@ -74,31 +74,29 @@ enum Prefs {
         default: nil
         }
     }
+
+    static func userInterfaceStyle(_ value: String) -> UIUserInterfaceStyle {
+        switch value {
+        case "light": .light
+        case "dark": .dark
+        default: .unspecified
+        }
+    }
 }
 
-/// What the panes read from the runner: agy's settings and the quota, each loaded, failing and shown
-/// on its own (the hub's `/v1/usage` sums every machine and takes seconds, `/v1/settings` does not).
+/// What the panes read from the runner: agy's settings. The quota lives on Runtime > Usage.
 @MainActor
 final class SettingsData {
     let config = SharedFetch<AgyConfig>()
-    let usage = SharedFetch<Usage>()
 
     /// What is still missing (first open, or after a failure); joins requests already in flight.
     func loadOnce(_ model: AppModel) async {
         await load(model, refresh: false)
     }
 
-    /// Pull to refresh: fetches both again.
+    /// Pull to refresh: fetches them again.
     func load(_ model: AppModel, refresh: Bool = true) async {
-        let c = loadConfig(model, refresh: refresh)
-        let u = loadUsage(model, refresh: refresh)
-        await c?.value
-        await u?.value
-    }
-
-    @discardableResult
-    func loadUsage(_ model: AppModel, refresh: Bool) -> Task<Void, Never>? {
-        usage.load(refresh: refresh) { try await model.api.usage() }
+        await loadConfig(model, refresh: refresh)?.value
     }
 
     private func loadConfig(_ model: AppModel, refresh: Bool) -> Task<Void, Never>? {
@@ -134,9 +132,6 @@ final class SettingsData {
             }
         }
     }
-
-    /// The tightest of the limits that run out, for the Usage row's trailing value.
-    var lowest: UsageLimit? { usage.value?.accounts.flatMap(\.limits).filter(\.key).min { $0.remaining < $1.remaining } }
 }
 
 // MARK: iPhone and iPad
@@ -198,7 +193,6 @@ struct SettingsView: View {
 
     private func trailing(_ pane: SettingsPane) -> String {
         switch pane {
-        case .usage: data.lowest.map { "\(Int(($0.remaining * 100).rounded()))% left" } ?? ""
         case .connection: model.connected ? "Connected" : "Not connected"
         case .display:
             switch appearance {
@@ -224,7 +218,6 @@ struct SettingsPaneContent: View {
         switch pane {
         case .general: GeneralPane(data: data)
         case .display: DisplayPane()
-        case .usage: UsagePane(data: data)
         case .connection: ConnectionPane()
         case .about: AboutPane(data: data)
         }
@@ -239,7 +232,6 @@ struct SettingsPaneContent: View {
     private var error: String? {
         switch pane {
         case .general, .about: data.config.error
-        case .usage: data.usage.error
         case .display, .connection: nil
         }
     }
@@ -250,17 +242,24 @@ private struct GeneralPane: View {
     @Environment(\.scenePhase) private var scenePhase
     let data: SettingsData
     private var notifications: NotificationManager { NotificationManager.shared }
+    private var voiceInputs: VoiceInputDeviceManager { VoiceInputDeviceManager.shared }
+
+    @AppStorage(Prefs.sendAudioAttachment) private var sendAudioAttachment = false
 
     var body: some View {
         SettingsSection {
             notificationRow
+            microphoneRow
+            SettingsToggle("Send Audio as Attachment", isOn: $sendAudioAttachment)
         }
         .onAppear {
             notifications.refreshAuthorizationStatus()
+            voiceInputs.refresh()
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {
                 notifications.refreshAuthorizationStatus()
+                voiceInputs.refresh()
             }
         }
         if let config = data.config.value {
@@ -308,6 +307,21 @@ private struct GeneralPane: View {
                 .foregroundStyle(.primary)
             }
             .buttonStyle(.plain)
+        }
+    }
+
+    @ViewBuilder
+    private var microphoneRow: some View {
+        SettingsRow("Microphone") {
+            Picker("Microphone", selection: Binding(
+                get: { voiceInputs.effectiveSelectedUID },
+                set: { voiceInputs.select(uid: $0) }
+            )) {
+                Label(VoiceInputDeviceManager.defaultOptionTitle, systemImage: "mic").tag("")
+                ForEach(voiceInputs.devices) { device in
+                    Label(device.name, systemImage: "mic").tag(device.uid)
+                }
+            }
         }
     }
 
@@ -396,114 +410,6 @@ private struct DisplayPane: View {
             SettingsToggle("Hide revive messages", isOn: $hideRevive)
         }
     }
-}
-
-private struct UsagePane: View {
-    let data: SettingsData
-
-    var body: some View {
-        if let usage = data.usage.value {
-            ForEach(usage.accounts) { account in
-                UsageAccountSection(account: account)
-            }
-        } else {
-            SettingsLoading(error: data.usage.error)
-        }
-    }
-}
-
-/// One account: the limits that run out as full rows, the rest folded under Other Limits.
-private struct UsageAccountSection: View {
-    let account: UsageAccount
-    /// Screenshots: `-usageOpen YES` opens every account's Other Limits at launch.
-    @State private var open = UserDefaults.standard.bool(forKey: "usageOpen")
-
-    private var key: [UsageLimit] { account.limits.filter(\.key) }
-    private var other: [UsageLimit] { account.limits.filter { !$0.key } }
-
-    var body: some View {
-        SettingsSection(header: account.name, headerTrailing: account.plan, footer: account.note.flatMap { $0.isEmpty ? nil : $0 }) {
-            if let error = account.error {
-                Text(error).font(.footnote).foregroundStyle(.red)
-            }
-            ForEach(key) { limit in
-                if isMac {
-                    SettingsRow(limit.title) { QuotaBar(limit: limit) }
-                } else {
-                    QuotaBar(limit: limit, title: limit.title)
-                }
-            }
-            if !other.isEmpty {
-                OtherLimits(limits: other, open: $open)
-            }
-        }
-    }
-}
-
-/// The folded limits: one row with the lowest of them; opened, a thin bar each.
-private struct OtherLimits: View {
-    let limits: [UsageLimit]
-    @Binding var open: Bool
-
-    private var summary: String {
-        let low = Int(((limits.map(\.remaining).min() ?? 1) * 100).rounded())
-        return low >= 100 ? "100% left" : "\(low)% left or more"
-    }
-
-    var body: some View {
-        if isMac {
-            SettingsRow("") {
-                VStack(alignment: .leading, spacing: 6) {
-                    Button { withAnimation(Motion.standard) { open.toggle() } } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: "chevron.right").font(.caption2.weight(.semibold))
-                                .rotationEffect(.degrees(open ? 90 : 0))
-                            Text(open ? "Other limits" : "Other limits, \(summary)")
-                        }
-                        .font(.footnote).foregroundStyle(.secondary)
-                        .contentShape(.rect)
-                    }
-                    .buttonStyle(.plain)
-                    if open {
-                        ForEach(limits) { MiniQuota(limit: $0) }
-                    }
-                }
-            }
-        } else {
-            DisclosureGroup(isExpanded: $open) {
-                ForEach(limits) { MiniQuota(limit: $0) }
-            } label: {
-                LabeledContent("Other Limits") {
-                    if !open { Text(summary) }
-                }
-            }
-        }
-    }
-}
-
-/// A folded limit: its name, a thin bar and the percentage left.
-private struct MiniQuota: View {
-    let limit: UsageLimit
-
-    var body: some View {
-        HStack(spacing: 10) {
-            Text(limit.title).font(isMac ? .footnote : .subheadline).lineLimit(1)
-                .frame(width: isMac ? 150 : nil, alignment: .leading)
-            if !isMac { Spacer(minLength: 8) }
-            ProgressView(value: min(1, max(0, limit.remaining)))
-                .tint(quotaTint(limit.remaining))
-                .frame(width: isMac ? 110 : 56)
-            Text("\(Int((limit.remaining * 100).rounded()))%")
-                .font(isMac ? .footnote : .subheadline).monospacedDigit().foregroundStyle(.secondary)
-                .lineLimit(1).fixedSize()
-                .frame(minWidth: 40, alignment: .trailing)
-        }
-        .help(limit.reset.map { "Resets in \(until($0))" } ?? "")
-    }
-}
-
-private func quotaTint(_ remaining: Double) -> Color {
-    remaining < 0.15 ? .red : remaining < 0.4 ? .orange : .accentColor
 }
 
 private struct ConnectionPane: View {
@@ -601,39 +507,6 @@ private struct SettingsLoading: View {
         if error == nil {
             SettingsSection { ProgressView().frame(maxWidth: .infinity) }
         }
-    }
-}
-
-/// A limit that runs out: how much is left, a bar, and when it refills.
-private struct QuotaBar: View {
-    let limit: UsageLimit
-    /// iPhone: the limit's name leads the first line (the Mac shows it in the label column).
-    var title: String?
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .firstTextBaseline) {
-                if let title {
-                    Text(title)
-                    Spacer()
-                }
-                Text("\(Int((limit.remaining * 100).rounded()))% left").fontWeight(.semibold).monospacedDigit()
-                    .contentTransition(.numericText(value: limit.remaining))
-                    .animation(Motion.slow, value: limit.remaining)
-                if isMac, let reset = limit.reset {
-                    Spacer()
-                    Text("Resets in \(until(reset))").font(.footnote).foregroundStyle(.secondary)
-                }
-            }
-            ProgressView(value: min(1, max(0, limit.remaining)))
-                .tint(quotaTint(limit.remaining))
-            if !isMac, let reset = limit.reset {
-                Text("Resets in \(until(reset))").font(.footnote).foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .trailing)
-            }
-        }
-        .frame(maxWidth: isMac ? 300 : .infinity)
-        .padding(.vertical, 2)
     }
 }
 
@@ -869,9 +742,6 @@ struct MacSettingsWindow: View {
         .background(Color(.systemBackground))
         .background(SettingsWindowChrome(pane: pane, height: height) { paneID = $0.rawValue })
         .task { await data.loadOnce(model) }
-        .onChange(of: pane) { _, p in
-            if p == .usage { data.loadUsage(model, refresh: true) }
-        }
         .preferredColorScheme(Prefs.colorScheme(appearance))
         .background {
             Button("Close") { dismissWindow(id: "settings") }

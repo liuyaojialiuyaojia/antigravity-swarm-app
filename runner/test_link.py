@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import contextlib
 import hashlib
 import json
 import os
@@ -78,6 +79,7 @@ class Local(BaseHTTPRequestHandler):
     custom_items = None  # optional callable(sid, looks) -> (working, items)
     account = "claude-code"
     model_posts = []
+    message_posts = []
     error_posts = []
     model_status = 200  # what POST /model answers
 
@@ -143,6 +145,11 @@ class Local(BaseHTTPRequestHandler):
             self.send_response(200)
             self.end_headers()
             return self.wfile.write(b'{"ok": true}')
+        if self.path.endswith("/messages"):
+            Local.message_posts.append((self.path, json.loads(body)))
+            self.send_response(202)
+            self.end_headers()
+            return self.wfile.write(b'{"ok": true}')
         if self.path.endswith("/error"):
             Local.error_posts.append((self.path, json.loads(body)))
             self.send_response(200)
@@ -195,11 +202,15 @@ class LinkTest(unittest.IsolatedAsyncioTestCase):
         link.HOME = home
         link.SWARMD = "ws://127.0.0.1:%d" % self.server.sockets[0].getsockname()[1]
         link.LOCAL = ("127.0.0.1", self.local.server_address[1])
-        self.task = asyncio.create_task(link.Link("box").run())
+        self.link = link.Link("box")
+        self.task = asyncio.create_task(self.link.run())
         self.hello, _ = await self.hub.until("hello")
 
     async def asyncTearDown(self):
+        self.link.halt()
         self.task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await self.task
         self.server.close()
         self.local.shutdown()
         self.local.server_close()
@@ -234,17 +245,17 @@ class LinkTest(unittest.IsolatedAsyncioTestCase):
         steps = {m["key"]: (m["role"], m.get("tool"), m["text"]) for m in seen if m["type"] == "step"}
         self.assertEqual(steps, {"h-h1:s2": ("tool", "run", "run\nls"), "h-h1:s3": ("assistant", None, "done")})
 
-    async def test_spawned_worker_metadata_is_forwarded_to_new_session(self):
+    async def test_spawned_peer_title_is_forwarded_without_legacy_swarm_fields(self):
         Local.looks = 0
         self.hub.send({"type": "send", "agent": "w", "turn": 1, "engine": "claude-code", "cwd": self.dir.name,
                        "model": "default", "session_id": None, "text": "brief", "by": "brief",
                        "worker": True, "swarm": "S-LEAD", "title": "置顶任务", "pinned": True})
         end, _ = await self.hub.until("turn_end", 20)
         self.assertEqual(end["stop"], "end_turn")
-        self.assertEqual(Local.made.get("worker"), True)
-        self.assertEqual(Local.made.get("swarm"), "S-LEAD")
+        self.assertIsNone(Local.made.get("worker"))
+        self.assertIsNone(Local.made.get("swarm"))
         self.assertEqual(Local.made.get("title"), "置顶任务")
-        self.assertEqual(Local.made.get("pinned"), True)
+        self.assertIsNone(Local.made.get("pinned"))
 
     async def test_a_turn_whose_input_never_reached_the_runner_says_so(self):
         dead = socket.socket()
@@ -521,6 +532,23 @@ class LinkTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((end["stop"], end["error"]), ("end_turn", None))
         self.assertEqual([(m["key"], m["text"]) for m in seen if m["type"] == "step"], [("h-h1:s4", "done")])
 
+    async def test_reply_promoted_from_commentary_reaches_board_once(self):
+        self.addCleanup(setattr, Local, "custom_items", None)
+
+        def transcript(sid, looks):
+            active = looks < 4
+            return active, [
+                {"id": "s1", "kind": "inbox", "text": "board post"},
+                {"id": "s2", "kind": "commentary", "text": "Checking"},
+                {"id": "s3", "kind": "commentary" if active else "agent", "text": "Done"},
+            ]
+
+        Local.looks, Local.custom_items = 0, transcript
+        self.start(1, "hi")
+        end, seen = await self.hub.until("turn_end", 30)
+        self.assertEqual(end["stop"], "end_turn")
+        self.assertEqual([(m["key"], m["text"]) for m in seen if m["type"] == "step"], [("h-h1:s3", "Done")])
+
     async def test_an_error_seen_in_a_rest_between_attempts_does_not_fail_the_turn(self):
         self.addCleanup(setattr, Local, "custom_items", None)
 
@@ -574,7 +602,7 @@ class LinkTest(unittest.IsolatedAsyncioTestCase):
             if path == "/v1/meta":
                 return {"models": [], "claudeModels": [{"id": "default"}], "claudeModel": "default"}
             if path == "/v1/board":
-                return {"working": ["surviving-1"]}
+                return {"working": ["surviving-1"], "groups": ["g-stale", "g-live"]}
             return {}
 
         with mock.patch.object(link, "ask", side_effect=fake_ask), \
@@ -585,17 +613,218 @@ class LinkTest(unittest.IsolatedAsyncioTestCase):
                     break
                 await asyncio.sleep(0.01)
         self.assertEqual(hello["own"], ["surviving-1"])
+        self.assertNotIn("groups", hello)
         self.assertEqual(started, ["surviving-1"])
+
+    async def test_legacy_swarm_snapshots_are_ignored(self):
+        applied = []
+
+        def fake_show(m, path="/v1/board"):
+            applied.append((path, m.get("session")))
+
+        with mock.patch.object(self.link, "show", side_effect=fake_show):
+            self.hub.send({"type": "swarm", "session": "g-live", "members": [{"name": "w1", "session": "s1"}]})
+            self.hub.send({"type": "archived", "sessions": ["s-old"]})
+            await asyncio.sleep(0.15)
+        self.assertEqual(applied, [])
+
+    async def test_halt_silences_inflight_follow_without_reporting_error(self):
+        # During SIGUSR1 runner shutdown, link.halt() must stop in-flight follow() immediately without sending
+        # turn_end, own_end, error steps, or queueing state.save() even if the local runner returns errors/idle.
+        self.addCleanup(setattr, Local, "custom_items", None)
+        polling = threading.Event()
+        poisoned = threading.Event()
+
+        def working_then_poisoned(sid, looks):
+            polling.set()
+            if poisoned.is_set():
+                return False, [{"id": "s1", "kind": "inbox", "text": "go"},
+                               {"id": "s2", "kind": "error", "text": "agy restarted"}]
+            return True, [{"id": "s1", "kind": "inbox", "text": "go"}]
+
+        Local.looks, Local.custom_items = 0, working_then_poisoned
+        saved = []
+        with mock.patch.object(link.state, "save", side_effect=lambda sid: saved.append(sid)):
+            self.hub.send({"type": "send", "agent": "a", "turn": 1, "engine": "claude-code", "cwd": self.dir.name,
+                           "model": "default", "session_id": None, "text": "go", "by": "board"})
+            await self.hub.until("session", 10)
+            for _ in range(50):
+                if polling.is_set():
+                    break
+                await asyncio.sleep(0.05)
+            self.assertTrue(polling.is_set())
+
+            # Halt link, then flip Local to return a fake "agy restarted" error + working=False.
+            self.link.halt()
+            poisoned.set()
+            self.link.out({"type": "turn_end", "agent": "a", "turn": 1, "stop": "error", "error": "agy restarted"})
+            await asyncio.sleep(0.3)
+
+            # Drain anything queued on FakeSwarmd: no turn_end, no own_end, no error step, no state.save.
+            leaked = []
+            while not self.hub.received.empty():
+                leaked.append(self.hub.received.get_nowait())
+            self.assertFalse(any(m.get("type") in ("turn_end", "own_end") for m in leaked), leaked)
+            self.assertFalse(any(m.get("type") == "step" and "agy restarted" in (m.get("text") or "") for m in leaked), leaked)
+            self.assertEqual(saved, [])
+            self.assertEqual(self.link.backlog, [])
+
+    async def test_compact_at_forwarded_on_new_and_existing_session_turns(self):
+        Local.made = None
+        Local.message_posts = []
+        # New session turn carries compact_at in POST /v1/sessions.
+        self.hub.send({
+            "type": "send", "agent": "w1", "turn": 1, "engine": "claude-code", "model": "haiku",
+            "cwd": self.dir.name, "session_id": None, "text": "hello", "compact_at": 400000,
+        })
+        end1, _ = await self.hub.until("turn_end", timeout=15)
+        self.assertEqual(end1["agent"], "w1")
+        self.assertEqual((Local.made or {}).get("compact_at"), 400000)
+
+        # Existing session turn carries compact_at in POST /v1/sessions/<sid>/messages (including 0 to clear).
+        Local.looks = 0
+        self.hub.send({
+            "type": "send", "agent": "w1", "turn": 2, "engine": "claude-code", "model": "haiku",
+            "cwd": self.dir.name, "session_id": "h1", "text": "again", "compact_at": 0,
+        })
+        end2, _ = await self.hub.until("turn_end", timeout=15)
+        self.assertEqual((end2["agent"], end2["turn"]), ("w1", 2))
+        self.assertTrue(any(path == "/v1/sessions/h1/messages" and data.get("compact_at") == 0 for path, data in Local.message_posts))
+
+    async def test_codex_engine_forwarded_on_new_and_existing_sessions(self):
+        # Regression for app-bugs#378: spawn(..., model="codex/...") sent engine="codex" (or "codex-2")
+        # and link.py dropped it to None, causing runner.new_session to silently fall back to Antigravity.
+        for eng in ("codex", "codex-2"):
+            Local.made = None
+            Local.looks = 0
+            self.hub.send({
+                "type": "send", "agent": "cx-" + eng, "turn": 1, "engine": eng, "model": "gpt-6.3-astra@high",
+                "cwd": self.dir.name, "session_id": None, "text": "hello codex", "by": "board",
+            })
+            end, _ = await self.hub.until("turn_end", timeout=15)
+            self.assertEqual((end["agent"], end["turn"]), ("cx-" + eng, 1))
+            self.assertEqual((Local.made or {}).get("engine"), eng)
+            self.assertEqual((Local.made or {}).get("model"), "gpt-6.3-astra@high")
+
+        # Existing session switching Codex accounts must also include engine in POST /model.
+        Local.account = "codex"
+        Local.model_posts.clear()
+        Local.looks = 0
+        self.hub.send({
+            "type": "send", "agent": "cx-codex", "turn": 2, "engine": "codex-2", "model": "m",
+            "cwd": self.dir.name, "session_id": "h1", "text": "follow up", "by": "board",
+        })
+        end2, _ = await self.hub.until("turn_end", timeout=15)
+        self.assertEqual((end2["agent"], end2["turn"]), ("cx-codex", 2))
+        self.assertIn(("/v1/sessions/h1/model", {"model": "m", "engine": "codex-2"}), Local.model_posts)
+
+    async def test_connect_sends_hello_without_blocking_catch_up_and_supports_in_place_fast_path(self):
+        # 1) Cold start: restore() runs once before connect, and NO synchronous catch_up() runs between
+        #    Socket.connect() and hello/_receive().
+        order = []
+        cold_link = link.Link("mac")
+        self.addCleanup(cold_link.halt)
+
+        orig_connect = link.Socket.connect
+
+        async def traced_connect(url, key):
+            order.append("connect")
+            return await orig_connect(url, key)
+
+        with mock.patch.object(link.state, "consume_in_place_restart", return_value=(False, [])), \
+             mock.patch.object(link.state, "restore", side_effect=lambda: order.append("restore")), \
+             mock.patch.object(link.state, "catch_up", side_effect=lambda: order.append("catch_up")) as catch_up, \
+             mock.patch.object(link.Socket, "connect", side_effect=traced_connect):
+            hub2 = FakeSwarmd()
+            srv2 = await asyncio.start_server(hub2.serve, "127.0.0.1", 0)
+            self.addCleanup(srv2.close)
+            with mock.patch.object(link, "SWARMD", "ws://127.0.0.1:%d" % srv2.sockets[0].getsockname()[1]):
+                t = asyncio.create_task(cold_link.run())
+                hello, _ = await hub2.until("hello", timeout=10)
+                order.append("hello_received")
+                cold_link.halt()
+                t.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await t
+        self.assertEqual(hello["type"], "hello")
+        self.assertEqual(order, ["restore", "connect", "hello_received"])
+        catch_up.assert_not_called()
+
+        # 2) In-place SIGUSR1 restart: skips blocking restore() and catch_up(), sends hello immediately.
+        order2 = []
+        fast_link = link.Link("mac")
+        self.addCleanup(fast_link.halt)
+
+        async def traced_connect2(url, key):
+            order2.append("connect")
+            return await orig_connect(url, key)
+
+        with mock.patch.object(link.state, "consume_in_place_restart", return_value=(True, ["s1"])), \
+             mock.patch.object(link.state, "skip_restore_in_place", side_effect=lambda p: order2.append(("skip_restore", p))), \
+             mock.patch.object(link.state, "restore", side_effect=lambda: order2.append("restore")) as restore_mock, \
+             mock.patch.object(link.state, "catch_up", side_effect=lambda: order2.append("catch_up")) as catch_up2, \
+             mock.patch.object(link.Socket, "connect", side_effect=traced_connect2):
+            hub3 = FakeSwarmd()
+            srv3 = await asyncio.start_server(hub3.serve, "127.0.0.1", 0)
+            self.addCleanup(srv3.close)
+            with mock.patch.object(link, "SWARMD", "ws://127.0.0.1:%d" % srv3.sockets[0].getsockname()[1]):
+                t2 = asyncio.create_task(fast_link.run())
+                hello2, _ = await hub3.until("hello", timeout=10)
+                order2.append("hello_received")
+                fast_link.halt()
+                t2.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await t2
+        self.assertEqual(hello2["type"], "hello")
+        self.assertEqual(order2, [("skip_restore", ["s1"]), "connect", "hello_received"])
+        restore_mock.assert_not_called()
+        catch_up2.assert_not_called()
+
+        # 3) After a 409 fallback handoff refusal, once connect succeeds, hello is sent FIRST and catch_up
+        #    runs asynchronously in the background (never blocking the half-open socket).
+        catch_up_done = threading.Event()
+        attempts = [0]
+        handoff_link = link.Link("mac")
+        self.addCleanup(handoff_link.halt)
+
+        async def flaky_connect(url, key):
+            attempts[0] += 1
+            if attempts[0] == 1:
+                raise ConnectionError("swarmd refused: HTTP/1.1 409 Conflict")
+            return await orig_connect(url, key)
+
+        orig_sleep = asyncio.sleep
+
+        async def fast_sleep(secs):
+            await orig_sleep(0.02 if secs >= 1 else secs)
+
+        with mock.patch.object(link.state, "consume_in_place_restart", return_value=(False, [])), \
+             mock.patch.object(link.state, "restore"), \
+             mock.patch.object(link.state, "catch_up", side_effect=lambda: catch_up_done.set()), \
+             mock.patch.object(link.Socket, "connect", side_effect=flaky_connect), \
+             mock.patch.object(link.asyncio, "sleep", side_effect=fast_sleep):
+            hub4 = FakeSwarmd()
+            srv4 = await asyncio.start_server(hub4.serve, "127.0.0.1", 0)
+            self.addCleanup(srv4.close)
+            with mock.patch.object(link, "SWARMD", "ws://127.0.0.1:%d" % srv4.sockets[0].getsockname()[1]):
+                t3 = asyncio.create_task(handoff_link.run())
+                hello3, _ = await hub4.until("hello", timeout=10)
+                self.assertEqual(hello3["type"], "hello")
+                self.assertTrue(catch_up_done.wait(3))
+                handoff_link.halt()
+                t3.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await t3
 
 
 class ProxyTest(unittest.TestCase):
     def test_proxy_for_follows_env_and_no_proxy(self):
-        env = {"https_proxy": "http://127.0.0.1:7890", "no_proxy": "localhost,.corp.example.com"}
+        env = {"https_proxy": "http://127.0.0.1:7890", "no_proxy": "localhost,.corp.example"}
         with mock.patch.dict(os.environ, env, clear=True):
-            self.assertEqual(link.proxy_for("agentix.example.com"), ("127.0.0.1", 7890))
-            self.assertIsNone(link.proxy_for("internal.corp.example.com"))
+            self.assertEqual(link.proxy_for("hub.test"), ("127.0.0.1", 7890))
+            self.assertIsNone(link.proxy_for("km.corp.example"))
         with mock.patch.dict(os.environ, {}, clear=True):
-            self.assertIsNone(link.proxy_for("agentix.example.com"))
+            self.assertIsNone(link.proxy_for("hub.test"))
 
     def test_tunnel_speaks_connect(self):
         srv = socket.socket()
@@ -612,12 +841,12 @@ class ProxyTest(unittest.TestCase):
 
         t = threading.Thread(target=proxy)
         t.start()
-        sock = link.tunnel(srv.getsockname(), "agentix.example.com", 443)
+        sock = link.tunnel(srv.getsockname(), "hub.test", 443)
         sock.sendall(b"hello")
         t.join(5)
         sock.close()
         srv.close()
-        self.assertTrue(got[0].startswith(b"CONNECT agentix.example.com:443 HTTP/1.1\r\n"))
+        self.assertTrue(got[0].startswith(b"CONNECT hub.test:443 HTTP/1.1\r\n"))
         self.assertEqual(got[1], b"hello")
 
     def test_fire_ask_ignores_not_found(self):

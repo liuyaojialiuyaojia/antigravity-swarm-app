@@ -22,12 +22,10 @@ describe("AppState", () => {
     expect(state.dress(list)).toEqual(list);
   });
 
-  it("keeps its own settings and sections over any machine's", () => {
+  it("keeps its own settings over any machine's", () => {
     const state = makeState();
-    state.setSections({ sections: ["Date", "Work"] });
     state.setPrefs({ hideThinking: true, textScale: 1 });
-    const dressed = state.dress({ sessions: [1], sections: [], appPrefs: {} });
-    expect(dressed.sections).toEqual(["Date", "Work"]);
+    const dressed = state.dress({ sessions: [1], appPrefs: {} });
     expect(dressed.appPrefs).toEqual({ hideThinking: true, textScale: 1 });
     expect(dressed.sessions).toEqual([1]);
   });
@@ -43,23 +41,14 @@ describe("AppState", () => {
     expect(state.prefs()).toEqual({ showEvents: true, textScale: 1.16, hideThinking: true });
   });
 
-  it("keeps sections in order, each once, and renames one", () => {
-    const state = makeState();
-    expect(state.setSections({ sections: ["Work", 3, " Date ", "Work", ""] })).toEqual(["Work", "Date"]);
-    expect(state.setSections({ rename: "Work", to: "Lab" })).toEqual(["Lab", "Date"]);
-    expect(state.setSections({ rename: "Gone", to: "X" })).toEqual(["Lab", "Date"]);
-  });
-
-  it("answers its rows of the settings tool and changes them", () => {
+  it("answers its rows of the settings tool (without sections) and changes them", () => {
     const state = makeState();
     const rows = state.rows();
-    expect(rows.map((r) => r.key)).toEqual(["textScale", "hideThinking", "showEvents", "hideRevive", "showAgentMessages", "sections"]);
+    expect(rows.map((r) => r.key)).toEqual(["textScale", "hideThinking", "showEvents", "hideRevive", "showAgentMessages", "sendAudioAttachment"]);
     expect(rows[0]).toEqual({ key: "textScale", group: "App", label: "Text Size", value: 1, options: [0.85, 0.92, 1, 1.08, 1.16, 1.25, 1.35] });
     expect(state.change("hideThinking", false)).toEqual({ row: { key: "hideThinking", group: "App", label: "Hide Thinking", value: false }, path: "/v1/prefs", body: { hideThinking: false } });
-    expect(state.change("sections", ["A", "B"]).body).toEqual({ sections: ["A", "B"] });
-    expect(() => state.change("sections", "A")).toThrow(/list of names/);
     expect(() => state.change("textScale", "big")).toThrow(/one of/);
-    expect(AppState.owns("sections") && AppState.owns("textScale") && !AppState.owns("defaultModel")).toBe(true);
+    expect(AppState.owns("textScale") && !AppState.owns("sections") && !AppState.owns("defaultModel")).toBe(true);
   });
   it("keeps the default machine and when to start it on demand", () => {
     const state = makeState();

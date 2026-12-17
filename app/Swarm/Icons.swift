@@ -69,30 +69,29 @@ enum Looks {
              hex: s.color ?? Look.autoColor(agent ?? s.id))
     }
 
-    /// Every member's look, by name. Each part is the member's hand pick, else drawn from its name
-    /// (its board id) and nothing else, so an agent looks the same in every group, under any parent and
-    /// across restarts (the user, 2026-12-03). An Antigravity coordinator is round.
-    /// A subagent takes its parent's look, hollow (`coordinator` is the lead's own, when known).
-    static func members(_ all: [Member], coordinator: Look? = nil) -> [String: Look] {
+    /// Every peer's look, by name. Each part is the peer's hand pick, else drawn from its name
+    /// (its board id) and nothing else, so an agent looks the same everywhere across restarts
+    /// (the user, 2026-12-03). A subagent takes its parent's look, hollow.
+    static func peers(_ all: [PeerAgent], parentLook: Look? = nil) -> [String: Look] {
         var out: [String: Look] = [:]
-        for m in all where !m.isSubagent {
-            out[m.name] = Look(shape: Bloub.valid(shape: m.shape) ?? (m.role == "coordinator" ? Bloub.round : Look.firstWorkerShape(m.name)),
-                               face: Bloub.valid(face: m.face) ?? Look.autoFace(m.name),
-                               hex: m.color ?? Look.autoColor(m.name))
+        for p in all where !p.isSubagent {
+            out[p.name] = Look(shape: Bloub.valid(shape: p.shape) ?? Look.firstWorkerShape(p.name),
+                               face: Bloub.valid(face: p.face) ?? Look.autoFace(p.name),
+                               hex: p.color ?? Look.autoColor(p.name))
         }
-        for m in all where m.isSubagent {
-            let lead = coordinator ?? m.parentConversation.flatMap { sessionLook($0) }
-            var look = (m.parent == "coordinator" ? lead : m.parent.flatMap { out[$0] ?? last[$0] })
-                ?? Look(hex: Look.autoColor(m.parent ?? m.name))
+        for p in all where p.isSubagent {
+            let host = p.parentConversation.flatMap { sessionLook($0) } ?? parentLook
+            var look = (p.parent.flatMap { out[$0] ?? last[$0] }) ?? host
+                ?? Look(hex: Look.autoColor(p.parent ?? p.name))
             look.hollow = true
-            out[m.name] = look
+            out[p.name] = look
         }
         last.merge(out) { $1 }
         return out
     }
 
-    /// One member's look, for places that see one member alone.
-    static func member(_ m: Member) -> Look { members([m])[m.name]! }
+    /// One peer's look, for places that see one peer alone.
+    static func peer(_ p: PeerAgent, parentLook: Look? = nil) -> Look { peers([p], parentLook: parentLook)[p.name]! }
 
     private static var last: [String: Look] = [:]
 
@@ -158,19 +157,16 @@ struct NativeSpinner: UIViewRepresentable {
 }
 
 /// Every agent's and conversation's mark: its bloub in its color (the user picked "shape by role",
-/// 2026-11-28). Its eyes rest open, up and to the right; working, they look about; watching a
-/// background task, they look down at it; speaking (reply text streaming in), the bloub turns into
-/// three hopping dots. Waiting on the user it carries an orange dot; archived (stopped), it keeps its
-/// normal idle look with a system-green checkmark badge at the top-right corner (the user, 2026-12-03).
+/// 2026-11-28). Its eyes rest open, up and to the right; working, they look about with soft
+/// breathing; speaking (reply text streaming in), the bloub turns into three hopping dots.
+/// Waiting on the user it carries an orange dot; unread carries a blue dot. Working carries no corner
+/// spinner (the user, 2026-12-11).
 struct AgentIcon: View {
     let look: Look
     var size: CGFloat = 24
     var state: AgentState? = nil
     /// Unread: a blue dot at the same spot; a question waiting on you (orange) wins.
     var unread = false
-    /// A small spinner at the same spot while it works or speaks (after both dots). The badge is part
-    /// of the mark everywhere it shows (the user, 2026-11-28); the page draws the same (`Bloub.svg`).
-    var spinner = true
     var tier: Bloub.Tier = .flat
 
     var body: some View {
@@ -185,30 +181,6 @@ struct AgentIcon: View {
                         .frame(width: max(8, size * 0.32), height: max(8, size * 0.32))
                         .overlay(Circle().stroke(Color.paper, lineWidth: 2))
                         .offset(x: size * 0.06, y: -size * 0.06)
-                } else if spinner, state == .working || state == .speaking {
-                    let d = max(11, size * 0.5)
-                    NativeSpinner(size: d - 2)
-                        .frame(width: d, height: d)
-                        .background(Color.paper, in: .circle)
-                        .offset(x: size * 0.14, y: -size * 0.14)
-                } else if state == .stopped {
-                    let d = max(11, size * 0.5)
-                    let g = d - 2
-                    let ic = g * 0.72
-                    Circle().fill(Color.green)
-                        .frame(width: g, height: g)
-                        .overlay {
-                            Path { p in
-                                p.move(to: CGPoint(x: ic * 2.6 / 12, y: ic * 6.2 / 12))
-                                p.addLine(to: CGPoint(x: ic * 5.0 / 12, y: ic * 8.6 / 12))
-                                p.addLine(to: CGPoint(x: ic * 9.5 / 12, y: ic * 3.6 / 12))
-                            }
-                            .stroke(Color.white, style: StrokeStyle(lineWidth: max(1.3, ic * 2.1 / 12), lineCap: .round, lineJoin: .round))
-                            .frame(width: ic, height: ic)
-                        }
-                        .frame(width: d, height: d)
-                        .background(Color.paper, in: .circle)
-                        .offset(x: size * 0.14, y: -size * 0.14)
                 }
             }
             .accessibilityHidden(true)
@@ -218,9 +190,7 @@ struct AgentIcon: View {
         switch state {
         case .speaking: .speaking
         case .working: .working
-        case .watching: .watching
         case .asking: .asking
-        case .stopped: .stopped
         default: .still
         }
     }

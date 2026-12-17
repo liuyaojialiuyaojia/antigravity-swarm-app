@@ -34,11 +34,16 @@ final class PageWebHost {
         config.userContentController.add(handler, name: "page")
         webView = WKWebView(frame: .zero, configuration: config)
         BugReport.watch(webView, name: page)
+        webView.semanticContentAttribute = .forceLeftToRight
         webView.isOpaque = false
         webView.backgroundColor = .clear
+        webView.scrollView.semanticContentAttribute = .forceLeftToRight
         webView.scrollView.backgroundColor = .clear
         webView.scrollView.isScrollEnabled = false
+        webView.scrollView.showsVerticalScrollIndicator = false
+        webView.scrollView.showsHorizontalScrollIndicator = false
         webView.scrollView.contentInsetAdjustmentBehavior = .never
+        webView.scrollView.automaticallyAdjustsScrollIndicatorInsets = false
         // Hidden until the page has painted, then it fades in (DESIGN.md "Page transitions").
         webView.alpha = 0
 #if DEBUG
@@ -267,9 +272,11 @@ struct PageChrome: ViewModifier {
     }
 }
 
-/// Instructions: the global instruction files (Agentix ~/AGENTS.md, Gemini ~/.gemini/AGENTS.md,
-/// Claude ~/.claude/CLAUDE.md).
-struct InstructionsView: View {
+/// Wiki (the page was called Memory until 2026-12-04): a day strip of what was added and changed, the
+/// memory files as a tree, and the content of what is picked, each entry with the day it was added.
+/// The three instruction files (Agentix ~/AGENTS.md, Gemini ~/.gemini/AGENTS.md, Claude
+/// ~/.claude/CLAUDE.md) are items in the tree under Changes.
+struct MemoryView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.horizontalSizeClass) private var sizeClass
@@ -286,9 +293,17 @@ struct InstructionsView: View {
             }
         }
             .background(compact ? Color.pageGroup : Color.pageList)
-            .modifier(PageChrome(title: host?.detailTitle ?? "Instructions", back: pushed ? { host?.command("back") } : nil))
+            .modifier(PageChrome(title: host?.detailTitle ?? "Wiki", back: pushed ? { host?.command("back") } : nil))
+            .toolbar {
+                if !pushed {
+                    ToolbarItemGroup(placement: .primaryAction) {
+                        Button("Search Wiki", systemImage: "magnifyingglass") { host?.command("search") }
+                        Button("New File", systemImage: "plus") { host?.command("new") }
+                    }
+                }
+            }
             .onAppear {
-                let h = host ?? PageWebHost(page: "instructions", tab: "")
+                let h = host ?? PageWebHost(page: "memory", tab: "")
                 host = h
                 h.api = { [model] in model.api }
                 h.setTheme(colorScheme == .dark ? "dark" : "light")
@@ -301,21 +316,23 @@ struct InstructionsView: View {
     }
 }
 
-/// Environment: what the agents' runtime container holds (cloud-move, 2026-12-03; the user picked A, the
-/// segmented sections). Plugins are the agy plugins with live checks and their tools' calls; Repositories
-/// and Settings edit swarmd's `environment` config file, with each repository's clone as the container
-/// last reported it.
+/// Runtime: how the agents' machines are doing, one section per thing (2026-12-15, runtime-page; the user: "基本上
+///每一页都是关于某个东西的状态"). Usage: the accounts' quota and each agent's share of the metered cost. Plugins: one
+/// table by calls with the week's calls, failures and checks. Processes: memory, load and disk, and what holds the
+/// memory by kind. Settings: swarmd's `environment` config with the repositories and plugin switches, which change
+/// rarely and so sit last.
 struct EnvironmentView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.horizontalSizeClass) private var sizeClass
-    @AppStorage("environmentTab") private var tab = "plugins"
+    @AppStorage("environmentTab") private var tab = "usage"
     @State private var host: PageWebHost?
 
     private var sections: some View {
         Picker("Section", selection: $tab) {
+            Text("Usage").tag("usage")
             Text("Plugins").tag("plugins")
-            Text("Repositories").tag("repos")
+            Text("Processes").tag("processes")
             Text("Settings").tag("settings")
         }
         .pickerStyle(.segmented)
@@ -362,7 +379,7 @@ struct EnvironmentView: View {
             }
 #endif
             .background(Color.toolsCanvas)
-            .modifier(PageChrome(title: host?.detailTitle ?? "Environment", back: pushed ? { host?.command("back") } : nil))
+            .modifier(PageChrome(title: host?.detailTitle ?? "Runtime", back: pushed ? { host?.command("back") } : nil))
 #if targetEnvironment(macCatalyst)
             .toolbar(removing: (!compact && !pushed) ? .title : nil)
 #endif
@@ -377,14 +394,17 @@ struct EnvironmentView: View {
                         if tab == "plugins" {
                             Button("Search Plugins", systemImage: "magnifyingglass") { host?.command("search") }
                             Button("Run All Checks", systemImage: "arrow.clockwise") { host?.command("checkAll") }
-                        } else if tab == "repos" {
+                        } else if tab == "settings" {
                             Button("Add Repository", systemImage: "plus") { host?.command("new") }
+                        } else {
+                            Button("Refresh", systemImage: "arrow.clockwise") { host?.command("refresh") }
                         }
                     }
                 }
             }
             .onAppear {
                 if let v = UserDefaults.standard.string(forKey: "envTab") { tab = v }
+                if tab == "repos" { tab = "settings" }  // Repositories moved into Settings
                 let h = host ?? PageWebHost(page: "plugins", tab: tab)
                 host = h
                 h.api = { [model] in model.api }

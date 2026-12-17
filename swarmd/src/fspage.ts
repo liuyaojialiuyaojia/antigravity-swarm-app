@@ -8,8 +8,8 @@
 //     machine is in the address rather than the cookie, so a page's relative files (`./app.js`, `img/a.png`)
 //     land back on /__fs/<machine>/… by themselves and this stays stateless across instances and restarts.
 //
-// Before this the app sent such pages through `localhost proxy`, which only reaches machines that
-// run a remote agent; `cloud` only connects to swarmd, so every file:// page on it answered 502 "The machine is
+// Before this the app sent such pages through a port proxy, which only reaches machines that
+// run its agent; `cloud` only connects to swarmd, so every file:// page on it answered 502 "The machine is
 // not connected." (app-bugs#118). Only file:// pages moved here: `http://localhost:<port>` still goes through
 // the ports site.
 //
@@ -26,7 +26,7 @@ export interface FsEnv {
 export const FS_COOKIE = "fs_auth";
 const COOKIE_DAYS = 30;
 const MACHINE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
-/** `~/artifacts/<scope>/<rel>` (or legacy `~/durable/<scope>/<rel>`) on any machine (`/home/alice` on Linux, `/Users/alice` on Mac). */
+/** `~/artifacts/<scope>/<rel>` (or legacy `~/durable/<scope>/<rel>`) on any machine (`/home/<user>` on Linux, `/Users/<user>` on Mac). */
 const ARTIFACT_PATH = /^\/(?:home|Users)\/[^/]+\/(?:artifacts|durable)\/(.+)$/;
 const ARTIFACT_ROOT = /^\/(?:home|Users)\/[^/]+\/(?:artifacts|durable)$/;
 

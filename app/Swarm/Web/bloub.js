@@ -383,8 +383,7 @@
   // --- motion (Bloub.swift has the same, step for step) --------------------------------------
   // At rest the eyes look up and to the right and stay still. Working, the head turns unhurriedly to
   // look about, overshoots a touch and settles, drifts while it holds, leans toward where it looks
-  // and bobs at each turn, often blinking as it turns. Watching a background task, it looks down at
-  // it, follows it slowly and blinks now and then. Speaking, it becomes three hopping dots.
+  // and bobs at each turn, often blinking as it turns. Speaking, it becomes three hopping dots.
   const hash = (s) => { let h = 2166136261; for (const c of s) { h ^= c.codePointAt(0); h = Math.imul(h, 16777619); } return h >>> 0; };
   function rnd(seed, i, j) {
     let x = (seed ^ Math.imul(i + 1013, 0x9e3779b1) ^ Math.imul(j + 7, 0x85ebca77)) >>> 0;
@@ -392,7 +391,6 @@
     return (x >>> 0) / 4294967296;
   }
   const WORKING = { hold: 0.9, spread: 1.4, turn: 0.65, back: 0.6, drift: 1 };
-  const WATCHING = { hold: 2.2, spread: 1.4, turn: 0.8, back: 0, drift: 0.5 };
   function slot(s, seed, t) {
     const mean = s.hold + s.spread / 2;
     const start = (j) => j * mean + rnd(seed, j, 2) * (mean - s.turn) * 0.8;
@@ -408,18 +406,13 @@
     const lane = seed % LANES, cycle = LANE * LANES;
     return Math.ceil((at - lane * LANE) / cycle) * cycle + lane * LANE;
   };
-  function blink(m, seed, t) {
-    if (m === "working") {
-      // most turns blink, in the first lane after the turn starts (which can fall in the next hold)
-      const [i, , s0] = slot(WORKING, seed, t);
-      let out = rnd(seed, i, 11) < 0.6 ? lid((t - inLane(seed, s0)) / BLINK) : 1;
-      const [, , p0] = slot(WORKING, seed, s0 - 0.01);
-      if (rnd(seed, i - 1, 11) < 0.6) out = Math.min(out, lid((t - inLane(seed, p0)) / BLINK));
-      return out;
-    }
-    const len = 4.6, i = Math.floor(t / len);
-    if (rnd(seed, i, 12) > 0.85) return 1;
-    return lid((t - inLane(seed, i * len + 0.2 + rnd(seed, i, 13) * (len - 3.8))) / BLINK);
+  function blink(seed, t) {
+    // most turns blink, in the first lane after the turn starts (which can fall in the next hold)
+    const [i, , s0] = slot(WORKING, seed, t);
+    let out = rnd(seed, i, 11) < 0.6 ? lid((t - inLane(seed, s0)) / BLINK) : 1;
+    const [, , p0] = slot(WORKING, seed, s0 - 0.01);
+    if (rnd(seed, i - 1, 11) < 0.6) out = Math.min(out, lid((t - inLane(seed, p0)) / BLINK));
+    return out;
   }
   // Eye shapes (the user, after Grok Bot: plain capsule eyes that keep changing shape, like the lenses
   // of a Spider-Man or Deadpool mask). Each eye is its capsule with two lids cut into it: `top` and
@@ -433,7 +426,6 @@
     focus: BOTH(E(0.28, 0.34, 0, 0, 1.3)),      // working: narrowed, brows down toward the nose
     think: BOTH(E(0, 0, 0, 0, 1.35, 0.42)),       // working: a squint
     curious: [E(0, 0, 0, 0, 1.15, 1.12), E(0.4, -0.22, 0, 0, 1.3)], // working: one eye wide, the other half shut
-    peer: BOTH(E(0, 0, 0.34, 0, 1.35, 0.8)),          // watching: lower lids up, peering down at it
     happy: BOTH(E(0, 0, 0, 0.55, 1.6, 0.7)),       // just finished: ^ ^
     ask: BOTH(E(0.04, -0.24, 0, 0, 1.2, 1.12)),    // waiting on you: wide, brows up at the nose
   };
@@ -449,15 +441,6 @@
     if (r < 0.915) return FACES.think;
     return rnd(seed, i, 21) < 0.5 ? FACES.curious : [FACES.curious[1], FACES.curious[0]];
   }
-  /** Watching (eyes down on a background task) mostly keeps plain eyes, now and then another face. */
-  function watchingFace(seed, i) {
-    const r = rnd(seed, i, 22);
-    if (r < 0.8) return FACES.plain;
-    if (r < 0.875) return FACES.peer;
-    if (r < 0.935) return FACES.think;
-    if (r < 0.99) return rnd(seed, i, 21) < 0.5 ? FACES.curious : [FACES.curious[1], FACES.curious[0]];
-    return FACES.focus;
-  }
   const CHEER = 1.6; // seconds of ^ ^ after finishing a turn
   const smoothstep = (u) => { const c = Math.max(0, Math.min(1, u)); return c * c * (3 - 2 * c); };
   const plushPress = (dt, dur) => {
@@ -468,12 +451,11 @@
 
   /** {gaze: [yaw, pitch], lid, lean: [x, y], bob, rot, shear, face} at time t (seconds since 2001). */
   function pose(m, seed, t, f, k) {
-    if (m !== "working" && m !== "watching") {
+    if (m !== "working") {
       return { gaze: REST, lid: 1, lean: [0, 0], bob: 0, rot: 0, shear: 0, face: m === "asking" ? FACES.ask : FACES.plain };
     }
-    const s = m === "working" ? WORKING : WATCHING;
+    const s = WORKING;
     const target = (i) => {
-      if (m === "watching") return i % 2 ? [-14, -28] : [14, -26];
       let yaw = -38 + rnd(seed, i, 6) * 76, pitch = -30 + rnd(seed, i, 7) * 68;
       const r = Math.hypot(yaw, pitch);
       if (r > 40) { yaw *= 40 / r; pitch *= 40 / r; }
@@ -488,29 +470,26 @@
       a[0] + (b[0] - a[0]) * q + (3.5 * Math.sin(t * 1.64 + ph) + 1.5 * Math.sin(t * 3.9 + ph * 2)) * s.drift,
       a[1] + (b[1] - a[1]) * q + (2.5 * Math.sin(t * 1.3 + ph * 3) + 1.2 * Math.sin(t * 3.2 + ph)) * s.drift,
     ];
-    const pick = m === "watching" ? watchingFace : workingFace;
-    const face = mixFace(pick(seed, i - 1), pick(seed, i), 1 - Math.pow(1 - Math.min(1, fr / (m === "watching" ? 0.5 : 0.3)), 3));
-    const open = blink(m, seed, t);
+    const face = mixFace(workingFace(seed, i - 1), workingFace(seed, i), 1 - Math.pow(1 - Math.min(1, fr / 0.3), 3));
+    const open = blink(seed, t);
 
     // Soft Breathing motion (the user picked S1 original speed × 0.75 softness, 2026-12-06;
     // identical math to Marks.swift).
-    const isWatch = m === "watching";
-    const watchScale = isWatch ? 0.55 : 1.0;
     const qBody = smoothstep((fr - 0.06) / 0.72);
     const bodyYaw = a[0] + (b[0] - a[0]) * qBody;
     const bodyPitch = a[1] + (b[1] - a[1]) * qBody;
     const turnDir = Math.max(-1, Math.min(1, (b[0] - a[0]) / 36));
     const turnMag = Math.min(1, Math.hypot(b[0] - a[0], b[1] - a[1]) / 34);
 
-    const breath = 0.036 * (isWatch ? 0.7 : 1.0) * Math.sin(t * Math.PI + ph);
-    const tSquish = 0.0525 * (0.5 + 0.5 * turnMag) * watchScale * plushPress(fr - 0.024, 0.72);
+    const breath = 0.036 * Math.sin(t * Math.PI + ph);
+    const tSquish = 0.0525 * (0.5 + 0.5 * turnMag) * plushPress(fr - 0.024, 0.72);
     const bSquish = (1 - open) * 0.027;
     const bob = breath + tSquish + bSquish;
 
-    const fluidSway = 0.675 * (isWatch ? 0.55 : 1.0) * Math.cos(t * Math.PI + ph);
+    const fluidSway = 0.675 * Math.cos(t * Math.PI + ph);
     const dyaw = bodyYaw - REST[0], dpitch = bodyPitch - REST[1];
-    const shear = dyaw * 0.04875 * watchScale + turnDir * 1.5 * watchScale * plushPress(fr - 0.015, 0.72) + fluidSway;
-    const rot = Math.max(-3.75, Math.min(3.75, dyaw * 0.0825 * watchScale)) + fluidSway * 0.3;
+    const shear = dyaw * 0.04875 + turnDir * 1.5 * plushPress(fr - 0.015, 0.72) + fluidSway;
+    const rot = Math.max(-3.75, Math.min(3.75, dyaw * 0.0825)) + fluidSway * 0.3;
 
     return {
       face, gaze, lid: open,
@@ -536,20 +515,20 @@
     return id ? `@${id}` : keyOf(look);
   };
   const EYE_SCALES = [1, 1.2, 1.35];
-  const MOTION_RANK = { stopped: 0, still: 1, watching: 2, asking: 3, working: 4, speaking: 5 };
+  const MOTION_RANK = { still: 1, asking: 2, working: 3, speaking: 4 };
   const live = new Map(); // stateKey -> {m: motion, look, from: {[k]: pose} | null, at, cheer, settled, fixed}
   const now = () => Date.now() / 1000 - 978307200;
   const SETTLE = 0.45;
-  const isActiveMotion = (m) => m === "working" || m === "watching" || m === "speaking";
+  const isActiveMotion = (m) => m === "working" || m === "speaking";
   const settleSpan = (entry) => (entry.cheer ? CHEER + 0.4 : SETTLE);
 
-  /** speaking, working, watching (a background task, or parked in a wait or an alarm), still or stopped, from a member's state and pose (AgentState). */
+  /** speaking, working (including active waits on background tasks / short runs), asking, or still. */
   function motionOf(member) {
     switch (member.state) {
       case "working": return member.pose === "speaking" ? "speaking" : "working";
       case "asking": return "asking";
-      case "waiting": return member.pose === "watching" || member.pose === "parked" ? "watching" : "still";
-      default: return member.state ? "stopped" : "still";
+      case "waiting": return member.pose === "working" ? "working" : "still";
+      default: return "still";
     }
   }
 
@@ -716,7 +695,8 @@
   }
 
   /** `look`: {shape, face, color} and whose mark it is (conversation, id or name, as the app sent the
-   *  member). Without a shape (or the tables), a plain disc in the color. */
+   *  member). Without a shape (or the tables), a plain disc in the color. `opts`: `tier`, `badge: false`
+   *  (no corner badge). */
   function svg(look, size, opts) {
     const color = look.color || "#8E8E93";
     const tier = normalizeTier(opts && opts.tier);
@@ -735,33 +715,22 @@
     const l = { shape: look.shape, face: look.face, color, hollow: !!look.hollow }, key = keyOf(l);
     const sk = stateKeyOf(Object.assign({}, look, l));
     const attr = (v) => String(v).replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
+    const fr = computeFrame(l, size, now(), sk, tier);
     const badgeHtml = l.hollow || (opts && opts.badge === false)
       ? ""
       : `<span class="bloub-badge" data-bb="${attr(sk)}" data-size="${size}">${badge(sk, size)}</span>`;
     return `<span class="bloub-mark" style="width:${size}px;height:${size}px">` +
-      `<svg class="bloub" ${box} data-bk="${key}" data-sk="${attr(sk)}" data-size="${size}" data-tier="${tier}"${l.hollow ? ' data-hollow="1"' : ""}>${renderFrameHtml(computeFrame(l, size, now(), sk, tier))}</svg>` +
+      `<svg class="bloub" ${box} data-bk="${key}" data-sk="${attr(sk)}" data-size="${size}" data-tier="${tier}"${l.hollow ? ' data-hollow="1"' : ""}>${renderFrameHtml(fr)}</svg>` +
       `${badgeHtml}</span>`;
   }
 
   // The corner badge is part of the mark, as in the native rows: an orange dot while it waits on
-  // you, a small spinner while it works or speaks, and a green checkmark when archived.
+  // you. Working carries no corner spinner (the user, 2026-12-11).
   function badge(key, size) {
     const m = (live.get(key) || {}).m;
     if (m === "asking") {
       const d = Math.max(8, size * 0.32), o = r1(-size * 0.06);
       return `<i class="bloub-ask" style="width:${r1(d)}px;height:${r1(d)}px;right:${o}px;top:${o}px"></i>`;
-    }
-    if (m === "working" || m === "speaking") {
-      const d = Math.max(11, size * 0.5), o = r1(-size * 0.14);
-      return `<i class="bloub-spin" style="width:${r1(d)}px;height:${r1(d)}px;right:${o}px;top:${o}px">` +
-        `<span class="spinner" style="width:${r1(d - 2)}px;height:${r1(d - 2)}px"></span></i>`;
-    }
-    if (m === "stopped") {
-      const d = Math.max(11, size * 0.5), g = d - 2, o = r1(-size * 0.14), ic = r1(g * 0.72);
-      return `<i class="bloub-done" style="width:${r1(d)}px;height:${r1(d)}px;right:${o}px;top:${o}px">` +
-        `<span class="bloub-done-dot" style="width:${r1(g)}px;height:${r1(g)}px">` +
-        `<svg width="${ic}" height="${ic}" viewBox="0 0 12 12" fill="none" aria-hidden="true">` +
-        `<path d="M2.6 6.2L5.0 8.6L9.5 3.6" stroke="#fff" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/></svg></span></i>`;
     }
     return "";
   }
@@ -915,14 +884,6 @@
       if (!hollow) {
         for (const el of document.querySelectorAll(".bloub-badge[data-bb]")) {
           if (el.dataset.bb === sk) el.innerHTML = badge(sk, +el.dataset.size);
-        }
-      }
-      if (mo === "stopped" || (old && old.m === "stopped")) {
-        // a still mark changes look: redraw it once
-        for (const el of document.querySelectorAll("svg.bloub[data-sk]")) {
-          if (el.dataset.sk === sk) {
-            updateSvg(el, computeFrame(Object.assign({ hollow }, look), +el.dataset.size, t, sk, el.dataset.tier));
-          }
         }
       }
     }

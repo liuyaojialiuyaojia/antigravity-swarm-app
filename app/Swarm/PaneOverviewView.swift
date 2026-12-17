@@ -2,770 +2,495 @@ import SwiftUI
 import UIKit
 
 // Native SwiftUI Level 1 Overview shared across Mac/iPad right pane and iPhone drawer.
-// Overview order (clean Apple hierarchy, optional sections omitted when empty):
-//   1. Attention (swarm only, when non-empty)
-//   2. Swarm card (swarm only): the map (the live members in one row, bridges arcing above and
-//      below) over the lead's progress (when it keeps one); a member tapped on the map takes the
-//      progress's place until it is tapped again or empty map space is.
-//   3. Progress (a conversation that is not a swarm's lead, when it keeps one)
-//   4. Agents + Archived (swarm only, when non-empty; archived collapsed by default)
-//   5. Activity (swarm only): Board, Progress Reel (when frames exist)
-//   6. Artifacts (single chat & swarm, when non-empty)
-//   7. Webpages (only when openWebTabs is non-empty)
-//   8. Remote Desktop (only when active/open desktop sessions exist in scope)
+// Five focused blocks (each omitted when empty):
+//   1. Agent card (`AgentScanCard`)
+//   2. Progress (this conversation's `WorkProgress`)
+//   3. Agents (peers this conversation interacted with + direct subagents; top 6 + Show all)
+//   4. Webpages (and active Remote Desktop sessions in scope)
+//   5. Artifacts (this conversation's deliverables; file-backed items open in FileViewer)
 
 struct PaneOverviewView: View {
     @Environment(AppModel.self) private var model
     @Environment(Nav.self) private var nav
-    let swarm: SwarmDetail?
     let scopeID: String
     let current: String
     var topPadding: CGFloat = 0
-    let onOpenBoard: () -> Void
-    let onOpenMember: (Member) -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let onOpenPeer: (String) -> Void
 
-    @State private var showStopped = false
-    /// The steps of a progress opened to their detail (`-openStep <id>` opens one for a screenshot).
-    @State private var openSteps: Set<String> = Set(UserDefaults.standard.string(forKey: "openStep").map { [$0] } ?? [])
-    @State private var expandAttention = false
+    private static let initialAgentLimit = 6
+
+    @State private var showAllAgents = false
     @State private var picking: IconPickerTarget?
     /// The Agents list's order (`AgentOrder`), taken when the Overview appears and again on a new
-    /// post, a member coming or going, or one changing state; never while an agent streams.
+    /// peer, interaction timestamp, or state change; never while an agent streams.
     @State private var agentRank: [String] = []
+    @State private var rankTime = Date().timeIntervalSince1970
+    /// Restrained one-shot highlight pulse when focused from the chat Progress card's expand row.
+    @State private var highlightProgress = false
+    @State private var progressFocusToken: UUID?
+
+    /// The agent this pane is about: the conversation in the main column.
+    private var focusID: String { current.isEmpty ? scopeID : current }
+
+    private var focusPeer: PeerAgent? { model.peer(for: focusID) }
+
+    private var focusProgress: WorkProgress? { model.progress(for: focusID) }
+
+    private var rawPeers: [PeerAgent] { model.peers(for: focusID) }
 
     private var openWebTabs: [WebTab] {
         nav.webTabs(in: scopeID)
     }
 
-    private var hasOverviewContent: Bool {
-        swarm != nil
-            || focusProgress != nil
-            || model.summary(focusID) != nil
-            || !sessionArtifacts.isEmpty
-            || !openWebTabs.isEmpty
-    }
-
     private var artifactOwnerID: String {
         if !current.isEmpty, !model.artifacts(for: current).isEmpty { return current }
         if !model.artifacts(for: scopeID).isEmpty { return scopeID }
-        // A worker in the main column with no artifacts of its own shows its swarm's.
-        if let id = swarm?.id, !model.artifacts(for: id).isEmpty { return id }
-        return current.isEmpty ? scopeID : current
+        return focusID
     }
 
     private var sessionArtifacts: [ArtifactSummary] {
         model.artifacts(for: artifactOwnerID).filter { $0.userFacing ?? true }
     }
 
-    private var attentionItems: [SwarmAttention] {
-        swarm?.attention ?? []
+    private var hasOverviewContent: Bool {
+        model.summary(focusID) != nil
+            || focusPeer != nil
+            || focusProgress != nil
+            || !listedAgents.isEmpty
+            || !openWebTabs.isEmpty
+            || !sessionArtifacts.isEmpty
     }
 
-    /// The agent this pane is about: the conversation in the main column.
-    private var focusID: String { current.isEmpty ? scopeID : current }
-
-    /// The focused agent as a member of its swarm; nil for the lead and for a chat of its own.
-    private var focusMember: Member? {
-        guard let swarm, focusID != swarm.id else { return nil }
-        return swarm.members.first { !$0.isSubagent && $0.conversation == focusID }
+    /// Direct subagents nested under another peer in `rawPeers`, keyed by parent session id.
+    private var subagentsByParentConv: [String: [PeerAgent]] {
+        var out: [String: [PeerAgent]] = [:]
+        for p in rawPeers where p.isSubagent {
+            if let parentConv = p.parentConversation, parentConv != focusID {
+                out[parentConv, default: []].append(p)
+            }
+        }
+        return out
     }
 
-    /// The focused agent's own progress (never its parent's: that one shows on the parent's row).
-    private var focusProgress: WorkProgress? { model.progress(for: focusID) }
-
-    /// The swarm's lead as a member row, made from its session.
-    private var leadMember: Member? {
-        guard let swarm, let coord = model.summary(swarm.id) else { return nil }
-        return Member(
-            name: "coordinator",
-            conversation: swarm.id,
-            state: model.agentState(swarm.id).map(\.wire.state) ?? "waiting",
-            pose: model.agentState(swarm.id)?.wire.pose,
-            lastPost: nil,
-            activity: coord.title,
-            updated: coord.updated,
-            shape: model.look(of: swarm.id).shape,
-            face: model.look(of: swarm.id).face,
-            color: model.look(of: swarm.id).hex
-        )
-    }
-
-    /// Who the focused agent sits under: the worker that started it, else the lead.
-    private var parentAgent: Member? {
-        guard let me = focusMember else { return nil }
-        if let p = me.parent, let m = swarm?.members.first(where: { !$0.isSubagent && $0.name == p }) { return m }
-        return leadMember
-    }
-
-    /// A worker is the main chat: the pane then lists no archived workers of its coordinator.
-    private var mainIsWorker: Bool {
-        guard let swarm, current != swarm.id else { return false }
-        return swarm.members.contains { $0.conversation == current }
-    }
-
-    /// Subagents running under each member, by the parent's name ("coordinator" for the lead).
-    private var subagentsByParent: [String: [Member]] {
-        Dictionary(grouping: (swarm?.members ?? []).filter(\.isSubagent), by: { $0.parent ?? "coordinator" })
-    }
-
-    /// Under Progress: the parent first, then every regular worker and direct subagent the focused one
-    /// started (the user 2026-12-03 & 2026-12-04, app-bugs#85: one list of all agents). The parent stays
-    /// first; then pinned workers in pin order (as in the chat list), then remaining workers and direct
-    /// subagents by `agentRank`, where a member not ranked yet (just started) goes first.
-    private var listedAgents: [Member] {
-        guard let swarm else { return [] }
-        let mine = focusMember?.name ?? "coordinator"
-        let pins = (model.pinnedWorkers[swarm.id] ?? []).map(\.id)
-        return AgentOrder.overviewList(
-            members: swarm.members,
-            focusName: mine,
-            parent: parentAgent,
-            pinnedIDs: pins,
+    /// Flat list of agents this conversation interacted with (plus its own running subagents),
+    /// using the @ menus’ worker priorities before the interaction and open-frequency tie break.
+    private var listedAgents: [PeerAgent] {
+        AgentOrder.overviewList(
+            peers: rawPeers,
+            selfSessionID: focusID,
+            selfBoardID: model.boardIDs[focusID],
             rank: agentRank,
-            isStopped: { model.agentState($0) == .stopped }
+            now: rankTime,
+            isActive: { peer in
+                let st = model.agentState(peer)
+                return st.isBusy || st == .asking
+            }
         )
     }
 
-    /// What re-sorts the Agents list: a post, a member (worker or subagent) coming or going, a change of state.
     private var agentRankSignature: String {
-        AgentOrder.rankSignature(for: swarm?.members ?? [])
+        AgentOrder.rankSignature(for: rawPeers)
+    }
+
+    // Wake only at the next window boundary, even if this Overview stays open with no events.
+    private var nextExpiry: Double? {
+        rawPeers.compactMap(\.lastWork).map { $0 + AgentOrder.workWindow }.filter { $0 >= rankTime }.min()
     }
 
     private func rerankAgents() {
-        let rows = AgentOrder.rankRows(for: swarm?.members ?? [])
-        agentRank = AgentOrder.rank(rows, opens: AgentOrder.recentOpens(), now: Date().timeIntervalSince1970)
+        rankTime = Date().timeIntervalSince1970
+        let rows = AgentOrder.rankRows(for: rawPeers)
+        agentRank = AgentOrder.rank(rows, opens: AgentOrder.recentOpens(now: rankTime), now: rankTime)
     }
 
-    private var stoppedAgents: [Member] {
-        guard let swarm, !mainIsWorker else { return [] }
-        return swarm.members.filter { !$0.isSubagent && model.agentState($0) == .stopped }
+    private var peerLooks: [String: Look] {
+        model.looks(of: rawPeers, parentID: focusID)
     }
 
-    private var memberLooks: [String: Look] {
-        guard let swarm else { return [:] }
-        return model.looks(of: swarm)
+    private func resolvedLook(for peer: PeerAgent, in looks: [String: Look]) -> Look {
+        if let hit = looks[peer.name] { return hit }
+        return model.look(of: peer.id)
     }
 
     var body: some View {
         let _ = Perf.count("body.PaneOverviewView")
         let pages = openWebTabs
-        ScrollView {
-            if hasOverviewContent {
-                LazyVStack(alignment: .leading, spacing: 18) {
-                    if !attentionItems.isEmpty {
-                        attentionBar(attentionItems)
-                    }
-                    scanCard
-                    if let progress = focusProgress {
-                        VStack(alignment: .leading, spacing: 6) {
-                            sectionHeader("Progress")
-                            OverviewCard { progressBody(progress) }
+        ScrollViewReader { proxy in
+            ScrollView {
+                if hasOverviewContent {
+                    LazyVStack(alignment: .leading, spacing: 18) {
+                        // 1. Agent card
+                        scanCard
+
+                        // 2. Progress
+                        if let progress = focusProgress {
+                            VStack(alignment: .leading, spacing: 6) {
+                                sectionHeader("Progress")
+                                OverviewCard { progressBody(progress) }
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: Corner.card, style: .continuous)
+                                            .fill(Color.accentColor.opacity(highlightProgress ? 0.06 : 0))
+                                            .allowsHitTesting(false)
+                                    )
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: Corner.card, style: .continuous)
+                                            .strokeBorder(Color.accentColor.opacity(highlightProgress ? 0.55 : 0), lineWidth: 1.5)
+                                            .allowsHitTesting(false)
+                                    )
+                                    .animation(Motion.slow, value: highlightProgress)
+                            }
+                            .id(Nav.OverviewFocus.Section.progress)
+                        }
+
+                        // 3. Interacted Agents
+                        if !listedAgents.isEmpty {
+                            agentsSection
+                        }
+
+                        // 4. Browser tabs
+                        if !pages.isEmpty {
+                            webpagesSection(pages)
+                        }
+
+                        // 5. Artifacts
+                        if !sessionArtifacts.isEmpty {
+                            artifactsSection(sessionArtifacts)
                         }
                     }
-                    if !listedAgents.isEmpty || !stoppedAgents.isEmpty {
-                        VStack(alignment: .leading, spacing: 10) {
-                            if !listedAgents.isEmpty {
-                                agentsSection
-                            }
-                            if !stoppedAgents.isEmpty {
-                                stoppedAgentsSection
-                            }
-                        }
-                    }
-                    if let swarm {
-                        activitySection(swarm)
-                    }
-                    if !sessionArtifacts.isEmpty {
-                        artifactsSection(sessionArtifacts)
-                    }
-                    if !pages.isEmpty {
-                        webpagesSection(pages)
-                    }
-                }
-                .padding(.horizontal, 16)
-                .padding(.top, topPadding)
-                .padding(.bottom, 34)
-            } else {
-                ContentUnavailableView("Nothing Open", systemImage: "square.grid.2x2")
-                    .frame(maxWidth: .infinity)
-                    .padding(.top, topPadding + 56)
-                    .padding(.horizontal, 24)
-            }
-        }
-        .background(Color.paper)
-#if targetEnvironment(macCatalyst)
-        .scrollEdgeEffectHidden(true, for: .top)
-#endif
-        .iconPicker($picking)
-        .onChange(of: swarm?.id) { _, _ in
-            showStopped = false
-            expandAttention = false
-        }
-        .onAppear { rerankAgents() }
-        .onChange(of: agentRankSignature) { _, _ in rerankAgents() }
-        .task(id: "\(scopeID)|\(current)") {
-            if !current.isEmpty, model.artifacts(for: current).isEmpty {
-                Task { await model.loadArtifacts(current) }
-            }
-            if scopeID != current, model.artifacts(for: scopeID).isEmpty {
-                Task { await model.loadArtifacts(scopeID) }
-            }
-            guard let swarm else { return }
-            if swarm.id != scopeID, model.artifacts(for: swarm.id).isEmpty {
-                Task { await model.loadArtifacts(swarm.id) }
-            }
-            model.prefetchWorkers(for: swarm.id, excluding: current)
-            if swarm.board.isEmpty {
-                await model.ensureSwarm(swarm.id)
-            }
-            // Launch argument for screenshots: -icon <member name> opens that member's icon picker.
-            if let name = UserDefaults.standard.string(forKey: "icon") {
-                for _ in 0..<30 {
-                    try? await Task.sleep(for: .seconds(1))
-                    if let m = model.swarms[swarm.id]?.members.first(where: { $0.name == name }),
-                       let conv = m.conversation {
-                        picking = IconPickerTarget(
-                            id: conv,
-                            name: m.label,
-                            look: model.look(of: conv),
-                            custom: [m.shape, m.face, m.color].contains { $0 != nil }
-                        )
-                        break
-                    }
-                }
-            }
-        }
-    }
-
-    // MARK: 0. Attention
-
-    private func attentionBar(_ items: [SwarmAttention]) -> some View {
-        let primary = items[0]
-        let isHigh = items.contains { $0.severity == "high" || $0.kind == "error" || $0.kind == "quota" }
-        let tint: Color = isHigh ? .red : .orange
-
-        return VStack(spacing: 0) {
-            Button {
-                guard !nav.isIgnoringDrawerTap else { return }
-                if items.count > 1 {
-                    withAnimation(Motion.standard) { expandAttention.toggle() }
+                    .animation(reduceMotion ? nil : Motion.slow, value: focusProgress != nil)
+                    .padding(.horizontal, 16)
+                    .padding(.top, topPadding)
+                    .padding(.bottom, 34)
                 } else {
-                    openAttention(primary)
+                    ContentUnavailableView("Nothing Open", systemImage: "square.grid.2x2")
+                        .frame(maxWidth: .infinity)
+                        .padding(.top, topPadding + 56)
+                        .padding(.horizontal, 24)
                 }
-            } label: {
-                HStack(spacing: 9) {
-                    Image(systemName: isHigh ? "exclamationmark.circle.fill" : "exclamationmark.triangle.fill")
-                        .font(.system(size: ui(15), weight: .semibold))
-                        .foregroundStyle(tint)
-                    Text(items.count == 1 ? attentionTitle(primary) : "\(items.count) items need attention")
-                        .font(.ui(size: 14.5, weight: .semibold))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                    Spacer(minLength: 6)
-                    Image(systemName: items.count > 1 ? (expandAttention ? "chevron.down" : "chevron.right") : "chevron.right")
-                        .font(.system(size: ui(12), weight: .semibold))
-                        .foregroundStyle(Color.ink2)
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 9)
-                .hitArea(.rect)
             }
-            .buttonStyle(OverviewRowButtonStyle())
-
-            if expandAttention, items.count > 1 {
-                ForEach(items) { item in
-                    Divider().padding(.leading, 38).padding(.trailing, 12)
-                    Button {
-                        guard !nav.isIgnoringDrawerTap else { return }
-                        openAttention(item)
-                    } label: {
-                        HStack(spacing: 9) {
-                            Circle()
-                                .fill((item.severity == "high" || item.kind == "error") ? Color.red : Color.orange)
-                                .frame(width: 7, height: 7)
-                                .padding(.horizontal, 5)
-                            Text(attentionTitle(item))
-                                .font(.ui(size: 14))
-                                .foregroundStyle(.primary)
-                                .lineLimit(1)
-                            Spacer(minLength: 6)
-                            Image(systemName: "chevron.right")
-                                .font(.system(size: ui(11.5), weight: .semibold))
-                                .foregroundStyle(Color.ink2)
+            .background(Color.paper)
+#if targetEnvironment(macCatalyst)
+            .scrollEdgeEffectHidden(true, for: .top)
+#endif
+            .iconPicker($picking)
+            .onChange(of: focusID) { _, _ in
+                showAllAgents = false
+                highlightProgress = false
+                progressFocusToken = nil
+            }
+            .onAppear {
+                rerankAgents()
+                applyOverviewFocus(nav.overviewFocus, proxy: proxy, animated: false)
+            }
+            .onChange(of: nav.overviewFocus) { _, next in
+                applyOverviewFocus(next, proxy: proxy, animated: true)
+            }
+            .onChange(of: focusProgress != nil) { _, hasProgress in
+                if hasProgress {
+                    applyOverviewFocus(nav.overviewFocus, proxy: proxy, animated: true)
+                }
+            }
+            .onChange(of: agentRankSignature) { _, _ in rerankAgents() }
+            .task(id: nextExpiry) {
+                guard let expiry = nextExpiry else { return }
+                let delay = max(0, expiry - Date().timeIntervalSince1970)
+                try? await Task.sleep(for: .seconds(delay + 0.01))
+                if !Task.isCancelled { rerankAgents() }
+            }
+            .task(id: progressFocusToken) {
+                guard progressFocusToken != nil else { return }
+                try? await Task.sleep(for: .milliseconds(120))
+                guard !Task.isCancelled else { return }
+                withAnimation(Motion.standard) { highlightProgress = true }
+                try? await Task.sleep(for: .milliseconds(750))
+                guard !Task.isCancelled else { return }
+                withAnimation(Motion.slow) { highlightProgress = false }
+            }
+            .task(id: "\(scopeID)|\(current)") {
+                await model.loadPeers(focusID)
+                if !current.isEmpty, model.artifacts(for: current).isEmpty {
+                    Task { await model.loadArtifacts(current) }
+                }
+                if scopeID != current, model.artifacts(for: scopeID).isEmpty {
+                    Task { await model.loadArtifacts(scopeID) }
+                }
+                // Launch argument for screenshots: -icon <peer name> opens that agent's icon picker.
+                if let name = UserDefaults.standard.string(forKey: "icon") {
+                    for _ in 0..<30 {
+                        try? await Task.sleep(for: .seconds(1))
+                        if let p = model.peers(for: focusID).first(where: { $0.name == name }),
+                           let conv = p.session {
+                            picking = IconPickerTarget(
+                                id: conv,
+                                name: p.label,
+                                look: model.look(of: conv),
+                                custom: [p.shape, p.face, p.color].contains { $0 != nil }
+                            )
+                            break
                         }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 8)
-                        .hitArea(.rect)
                     }
-                    .buttonStyle(OverviewRowButtonStyle())
                 }
             }
         }
-        .background(tint.opacity(0.1), in: .rect(cornerRadius: Corner.card))
-        .overlay(
-            RoundedRectangle(cornerRadius: Corner.card)
-                .strokeBorder(tint.opacity(0.28), lineWidth: 0.5)
-        )
-        .clipShape(.rect(cornerRadius: Corner.card))
     }
 
-    /// The banner line, naming the agent the way every other place does (the runner's own title
-    /// carries its id).
-    private func attentionTitle(_ item: SwarmAttention) -> String {
-        guard let agent = item.agent else { return item.title }
-        let name = model.agentLabel(agent, in: swarm)
-        switch item.kind {
-        case "asking": return "\(name) needs your input"
-        case "quota": return "\(name) hit quota limit"
-        case "error": return "\(name) hit an error"
-        default: return item.title
+    private func applyOverviewFocus(_ request: Nav.OverviewFocus?, proxy: ScrollViewProxy, animated: Bool) {
+        guard let request, request.section == .progress else { return }
+        guard request.sessionID.isEmpty || request.sessionID == focusID else { return }
+        guard focusProgress != nil else { return }
+        nav.overviewFocus = nil
+        progressFocusToken = request.id
+        let anchor = UnitPoint(x: 0.5, y: 0.18)
+        if animated {
+            withAnimation(Motion.slow) {
+                proxy.scrollTo(Nav.OverviewFocus.Section.progress, anchor: anchor)
+            }
+        } else {
+            proxy.scrollTo(Nav.OverviewFocus.Section.progress, anchor: anchor)
         }
     }
 
-    /// An agent's question or error opens that agent's conversation; a stalled swarm opens the board
-    /// at the monitor's post.
-    private func openAttention(_ item: SwarmAttention) {
-        if item.kind != "stall", let agent = item.agent, let conv = model.agentConversation(agent, in: swarm) {
-            nav.openMember(conv)
-            return
-        }
-        if let seq = item.seq {
-            nav.openBoard(seq: seq)
-            return
-        }
-        onOpenBoard()
-    }
-
-    // MARK: 1. The agent itself
+    // MARK: 1. Agent Card
 
     private var scanCard: some View {
-        let looks = memberLooks
-        let me = focusMember
-        let summary = model.summary(focusID)
-        let look = me.map { looks[$0.name] ?? Looks.member($0) } ?? model.look(of: focusID)
-        let name = me?.label ?? (summary?.title).flatMap { $0.isEmpty ? nil : plain($0) } ?? "Agent"
+        let look = model.look(of: focusID)
         return OverviewCard {
             AgentScanCard(
                 id: focusID,
-                name: name,
                 look: look,
-                state: me.map { model.agentState($0) } ?? model.agentState(focusID) ?? .idle
+                state: model.agentState(focusID) ?? focusPeer.map { model.agentState($0) } ?? .idle
             )
         }
         .contextMenu { AgentMenu(id: focusID) }
     }
 
-    private func sessionLook(of m: Member) -> Look? {
-        m.conversation.map { model.look(of: $0) }
-    }
+    // MARK: 2. Progress
 
-    // MARK: Progress (the same card as in the conversation)
-
-    /// A step's line in the Overview: taller than in the conversation's live card (a tool line
-    /// there), short of a 38 pt menu row (the user 2026-12-03: 38 "间隙太大", a tool line too tight here).
+    // Matched to the Composer checklist by design-lint.js.
     private enum StepRow {
+        static let glyph: CGFloat = 16
 #if targetEnvironment(macCatalyst)
-        static let height: CGFloat = 28
+        static let height: CGFloat = 30
+        static let font: CGFloat = 14
+        static let mark: CGFloat = 20
 #else
-        static let height: CGFloat = 32
+        static let height: CGFloat = 36
+        static let font: CGFloat = 16
+        static let mark: CGFloat = 24
 #endif
     }
 
-    /// A progress as one list: a line per top-level step with its state, its output's icon and the
-    /// marks of the agents on it. A step opens to what is under it: its figure, the steps set
-    /// under it, the agents with what each one does, and its output.
+    /// The conversation's latest checklist from its engine, one flat list.
     private func progressBody(_ progress: WorkProgress) -> some View {
-        let byName = Dictionary((swarm?.members ?? []).map { ($0.name, $0) }, uniquingKeysWith: { a, _ in a })
-        let looks = memberLooks
-        let groups = progress.nonEmptyGroups
-        let showHeader = progress.showsGroupHeaders
-        return VStack(spacing: 0) {
-            ForEach(Array(groups.enumerated()), id: \.offset) { index, group in
-                if index > 0 { Divider() }
-                progressGroup(group, showHeader: showHeader, membersByName: byName, looks: looks)
-            }
-        }
-    }
-
-    private func progressGroup(_ group: WorkProgress.Group, showHeader: Bool, membersByName: [String: Member], looks: [String: Look]) -> some View {
-        let tally = group.tally
-        // The steps set under a top-level one go with it.
-        var rows: [(step: WorkProgress.Step, subs: [WorkProgress.Step])] = []
-        for step in group.steps {
-            if (step.indent ?? 0) > 0, !rows.isEmpty { rows[rows.count - 1].subs.append(step) } else { rows.append((step, [])) }
-        }
-        return VStack(spacing: 0) {
-            if showHeader {
-                HStack(spacing: 8) {
-                    Text(group.title ?? "")
-                        .lineLimit(1)
-                    Spacer(minLength: 8)
-                    if tally.total > 0 {
-                        Text("\(tally.done)/\(tally.total)")
-                            .fontWeight(.semibold)
-                            .monospacedDigit()
-                            .contentTransition(.numericText(value: Double(tally.done)))
-                            .animation(Motion.slow, value: tally.done)
-                    }
-                }
-                .font(.ui(size: 15))
-                .foregroundStyle(Color.ink2)
-                .padding(.bottom, 4)
-            }
-
-            ForEach(rows, id: \.step.id) { row in
-                progressStepRow(row.step, subs: row.subs, membersByName: membersByName, looks: looks)
+        VStack(spacing: 0) {
+            ForEach(progress.groups.flatMap(\.steps)) { step in
+                progressStepRow(step)
             }
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
     }
 
-    private func progressStepRow(_ step: WorkProgress.Step, subs: [WorkProgress.Step], membersByName: [String: Member], looks: [String: Look]) -> some View {
-        let members = (step.involved ?? []).compactMap { membersByName[$0] }
-        let path = step.path.flatMap { $0.isEmpty ? nil : $0 }
-        let hasDetail = step.indicatorText != nil || step.etaText != nil || !subs.isEmpty || !members.isEmpty || path != nil
-        let open = hasDetail && openSteps.contains(step.id)
-        let quiet = step.status != "working"
-        let title = step.title
-        return VStack(alignment: .leading, spacing: 0) {
-            Button {
-                guard !nav.isIgnoringDrawerTap else { return }
-                withAnimation(Motion.quick) {
-                    if openSteps.contains(step.id) { openSteps.remove(step.id) } else { openSteps.insert(step.id) }
-                }
-            } label: {
-                // One line always. Where the whole title and the agents' names fit (the Mac and iPad
-                // pane), the names show beside it; otherwise only the marks, and the step opens to the names.
-                ViewThatFits(in: .horizontal) {
-                    stepLine(step, title: title, quiet: quiet, members: members, looks: looks, path: path, hasDetail: hasDetail, open: open, named: true)
-                    stepLine(step, title: title, quiet: quiet, members: members, looks: looks, path: path, hasDetail: hasDetail, open: open, named: false)
-                }
-                .frame(minHeight: StepRow.height)
-                .hitArea(.rect)
-            }
-            .buttonStyle(.plain)
-            // Not `.disabled`: that would grey a step that has nothing under it.
-            .allowsHitTesting(hasDetail)
-            .accessibilityValue(open ? "Expanded" : hasDetail ? "Collapsed" : "")
-
-            if open {
-                VStack(alignment: .leading, spacing: 0) {
-                    if let figure = step.indicatorText { progressFact("Progress", figure) }
-                    if let eta = step.etaText { progressFact("Expected", eta) }
-                    ForEach(subs) { sub in
-                        HStack(spacing: 8) {
-                            StepGlyph(step: sub)
-                            Text(sub.title)
-                                .strikethrough(sub.status == "cancelled")
-                                .foregroundStyle(sub.status == "working" ? Color.primary : Color.ink2)
-                                .lineLimit(1)
-                            Spacer(minLength: 6)
-                            if let figure = sub.indicatorText {
-                                Text(figure).monospacedDigit().foregroundStyle(Color.ink2)
-                            }
-                        }
-                        .frame(minHeight: StepRow.height)
-                    }
-                    ForEach(members) { m in
-                        progressMemberRow(m, look: looks[m.name] ?? Looks.member(m))
-                    }
-                    if let path { progressOutputRow(path) }
-                }
-                .font(.ui(size: 15))
-                .padding(.leading, 26)
-                .padding(.bottom, 8)
-                .transition(.opacity)
-            }
-        }
-    }
-
-    private func stepLine(_ step: WorkProgress.Step, title: String, quiet: Bool, members: [Member], looks: [String: Look],
-                          path: String?, hasDetail: Bool, open: Bool, named: Bool) -> some View {
-        HStack(spacing: 10) {
-            StepGlyph(step: step, size: 16)
-            Text(title)
-                .font(.ui(size: 17, weight: quiet ? .regular : .medium))
-                .strikethrough(step.status == "cancelled")
-                .foregroundStyle(step.status == "cancelled" ? Color(.tertiaryLabel) : quiet ? Color.ink2 : Color.primary)
-                .lineLimit(1)
-                .fixedSize(horizontal: named, vertical: false)
-            Spacer(minLength: 6)
-            if let path {
-                if named {
-                    HStack(spacing: 5) {
-                        progressOutputIcon(path)
-                        Text(progressOutputParts(path).name)
-                            .font(.ui(size: 13))
-                            .foregroundStyle(Color.accentColor)
-                            .lineLimit(1)
-                    }
-                    .padding(.leading, 7)
-                    .padding(.trailing, 9)
-                    .frame(height: 20)
-                    .background(Color(.tertiarySystemFill), in: Capsule())
-                    .fixedSize()
-                    .allowsHitTesting(false)
-                } else {
-                    progressOutputIcon(path).allowsHitTesting(false)
-                }
-            }
-            if !members.isEmpty {
-                HStack(spacing: named ? 4 : 2) {
-                    ForEach(members.prefix(4)) { m in
-                        let look = looks[m.name] ?? Looks.member(m)
-                        if named {
-                            AgentSpan(look: look, name: m.label, size: 13, height: 20, state: model.agentState(m))
-                                .fixedSize()
-                        } else {
-                            AgentIcon(look: look, size: 18, state: model.agentState(m))
-                        }
-                    }
-                }
-            }
-            if hasDetail {
-                Image(systemName: "chevron.right")
-                    .font(.system(size: ui(11), weight: .semibold))
-                    .foregroundStyle(Color(.tertiaryLabel))
-                    .rotationEffect(.degrees(open ? 90 : 0))
-                    .frame(width: 16, height: 16)
-            }
-        }
-        .frame(minHeight: StepRow.height)
-        .hitArea(.rect)
-    }
-
-    private func progressFact(_ label: String, _ value: String) -> some View {
+    private func progressStepRow(_ step: WorkProgress.Step) -> some View {
         HStack(spacing: 8) {
-            Text(label).foregroundStyle(Color.ink2)
-            Spacer(minLength: 6)
-            Text(value).monospacedDigit().foregroundStyle(Color.primary)
+            StepGlyph(step: step, size: StepRow.glyph)
+                .frame(width: StepRow.mark)
+            Text(step.title)
+                .font(.system(size: StepRow.font, weight: step.status == "working" ? .medium : .regular))
+                .strikethrough(step.status == "cancelled")
+                .foregroundStyle(step.status == "cancelled" ? Color(.tertiaryLabel) : step.status == "working" ? Color.primary : Color.ink2)
+                .lineLimit(1)
+            Spacer(minLength: 0)
         }
         .frame(minHeight: StepRow.height)
     }
 
-    private func progressOutputParts(_ path: String) -> (url: URL?, file: String, name: String) {
-        let url = URL(string: path).flatMap { ["http", "https"].contains($0.scheme?.lowercased() ?? "") ? $0 : nil }
-        let file = path.replacingOccurrences(of: "file://", with: "")
-        let name = url.map { ($0.host ?? "") + ($0.path == "/" ? "" : $0.path) } ?? (file as NSString).lastPathComponent
-        return (url, file, name)
-    }
+    // MARK: 3. Interacted Agents
 
-    /// A step's output as one small icon: a link's favicon (else a link mark), an image's thumbnail,
-    /// any other file's mark.
-    private func progressOutputIcon(_ path: String) -> some View {
-        let (url, file, _) = progressOutputParts(path)
-        let isImage = url == nil && ["png", "jpg", "jpeg", "gif", "webp", "heic"].contains((file as NSString).pathExtension.lowercased())
-        return Group {
-            if let url, let host = url.host, let icon = URL(string: "https://\(host)/favicon.ico") {
-                AsyncImage(url: icon) { phase in
-                    if let image = phase.image {
-                        image.resizable().aspectRatio(contentMode: .fit)
-                    } else {
-                        Image(systemName: "link").font(.system(size: ui(11), weight: .semibold)).foregroundStyle(Color.accentColor)
-                    }
-                }
-            } else if isImage {
-                SwarmAsyncImage(path: "/v1/fs" + (file.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? file), contentMode: .fill)
-            } else {
-                Image(systemName: url == nil ? "doc.text" : "link")
-                    .font(.system(size: ui(11), weight: .semibold))
-                    .foregroundStyle(Color.accentColor)
-            }
-        }
-        .frame(width: 16, height: 16)
-        .clipShape(RoundedRectangle(cornerRadius: Corner.mark, style: .continuous))
-    }
+    private var agentsSection: some View {
+        let rows = listedAgents
+        let looks = peerLooks
+        let nestedSubs = subagentsByParentConv
+        let visible = showAllAgents ? rows : Array(rows.prefix(Self.initialAgentLimit))
+        let hasMore = rows.count > Self.initialAgentLimit
 
-    /// The output under an open step: its icon and its name. A file opens beside the conversation,
-    /// a link as a web page.
-    private func progressOutputRow(_ path: String) -> some View {
-        let (url, file, name) = progressOutputParts(path)
-        return Button {
-            guard !nav.isIgnoringDrawerTap else { return }
-            if let url {
-                nav.openWeb(url, in: scopeID)
-            } else {
-                nav.openFile(FileRef(path: file), in: scopeID)
-            }
-        } label: {
-            HStack(spacing: 8) {
-                progressOutputIcon(path)
-                Text(name)
-                    .foregroundStyle(Color.accentColor)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                Spacer(minLength: 0)
-            }
-            .frame(minHeight: StepRow.height)
-            .hitArea(.rect)
-        }
-        .buttonStyle(.plain)
-    }
-
-    /// An agent on an open step: its mark, its name and what it does on one line.
-    private func progressMemberRow(_ m: Member, look: Look) -> some View {
-        let state = model.agentState(m)
-        let gone = state == .stopped
-        return Button {
-            guard !nav.isIgnoringDrawerTap else { return }
-            onOpenMember(m)
-        } label: {
-            HStack(spacing: 8) {
-                AgentIcon(look: look, size: 18, state: state)
-                Text(m.label)
-                    .fontWeight(.medium)
-                    .foregroundStyle(gone ? Color.ink2 : Color.primary)
-                    .lineLimit(1)
-                    .layoutPriority(1)
-                if let role = m.subtitle {
-                    Text(role)
-                        .foregroundStyle(Color.ink2)
-                        .lineLimit(1)
-                }
-                Spacer(minLength: 0)
-            }
-            .frame(minHeight: StepRow.height)
-            .hitArea(.rect)
-        }
-        .buttonStyle(.plain)
-        .disabled(m.conversation == nil)
-    }
-
-    // MARK: 2. Swarm Activity (Board, Progress Reel)
-
-    private func activitySection(_ swarm: SwarmDetail) -> some View {
-        let frames = swarm.frames ?? []
         return VStack(alignment: .leading, spacing: 6) {
-            sectionHeader("Activity")
+            sectionHeader("Agents")
             OverviewCard {
-                VStack(spacing: 0) {
-                    Button {
-                        guard !nav.isIgnoringDrawerTap else { return }
-                        onOpenBoard()
-                    } label: {
-                        HStack(spacing: 11) {
-                            tile(symbol: "list.bullet.rectangle")
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("Board")
-                                    .font(.ui(size: 16, weight: .semibold))
-                                    .foregroundStyle(.primary)
-                                if let post = swarm.board.last {
-                                    model.agentText(plain(post.title ?? post.text), size: 13.5)
-                                        .font(.ui(size: 13.5))
-                                        .foregroundStyle(Color.ink2)
-                                        .lineLimit(1)
-                                        .agentSpans()
-                                }
+                LazyVStack(spacing: 0) {
+                    ForEach(Array(visible.enumerated()), id: \.element.id) { index, peer in
+                        if index > 0 { rowDivider }
+                        let look = resolvedLook(for: peer, in: looks)
+                        peerRow(peer, look: look)
+                        if !peer.isSubagent, let conv = peer.session, let mine = nestedSubs[conv], !mine.isEmpty {
+                            ForEach(Array(mine.enumerated()), id: \.element.id) { k, sub in
+                                subagentRow(sub, look: resolvedLook(for: sub, in: looks), last: k == mine.count - 1, stem: 26)
                             }
-                            Spacer(minLength: 6)
-                            disclosureChevron
                         }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 10)
-                        .hitArea(.rect)
                     }
-                    .buttonStyle(OverviewRowButtonStyle())
-                    if !frames.isEmpty {
+                    if hasMore {
                         rowDivider
                         Button {
                             guard !nav.isIgnoringDrawerTap else { return }
-                            nav.openReel()
+                            withAnimation(Motion.standard) { showAllAgents.toggle() }
                         } label: {
-                            VStack(alignment: .leading, spacing: 8) {
-                                HStack(spacing: 11) {
-                                    tile(symbol: "photo.stack")
-                                    Text("Progress Reel")
-                                        .font(.ui(size: 16, weight: .semibold))
-                                        .foregroundStyle(.primary)
-                                        .lineLimit(1)
-                                    Spacer(minLength: 6)
-                                    countBadge(frames.count)
-                                    disclosureChevron
-                                }
-                                HStack(spacing: 6) {
-                                    ForEach(Array(frames.suffix(4))) { frame in
-                                        SwarmAsyncImage(path: frame.thumbUrl ?? frame.url, contentMode: .fill)
-                                            .frame(height: 44)
-                                            .frame(maxWidth: .infinity)
-                                            .background(Color.paper)
-                                            .clipShape(.rect(cornerRadius: Corner.row))
-                                            .overlay(
-                                                RoundedRectangle(cornerRadius: Corner.row)
-                                                    .strokeBorder(Color.line.opacity(0.55), lineWidth: 0.5)
-                                            )
-                                    }
-                                }
-                                .padding(.leading, 41)
+                            HStack(spacing: 6) {
+                                Text(showAllAgents ? "Show less" : "Show all (\(rows.count))")
+                                    .font(.ui(size: 14.5, weight: .medium))
+                                    .foregroundStyle(Color.accentColor)
+                                Spacer(minLength: 0)
+                                Image(systemName: showAllAgents ? "chevron.up" : "chevron.down")
+                                    .font(.system(size: ui(11.5), weight: .semibold))
+                                    .foregroundStyle(Color.ink2)
                             }
-                            .padding(.horizontal, 12)
+                            .padding(.horizontal, 14)
                             .padding(.vertical, 10)
                             .hitArea(.rect)
                         }
                         .buttonStyle(OverviewRowButtonStyle())
                     }
                 }
+                .animation(reduceMotion ? nil : Motion.slow, value: visible.map(\.id))
             }
         }
     }
 
-    private func countBadge(_ count: Int) -> some View {
-        Text("\(count)")
-            .font(.ui(size: 13, weight: .semibold))
-            .monospacedDigit()
-            .foregroundStyle(Color.ink2)
-            .padding(.horizontal, 7)
-            .padding(.vertical, 2)
-            .background(Color.paper, in: .capsule)
-            .overlay(Capsule().strokeBorder(Color.line.opacity(0.6), lineWidth: 0.5))
-    }
+    private func peerRow(_ p: PeerAgent, look: Look) -> some View {
+        let isCurrent = p.session == current
+        let role = p.isSubagent ? nil : p.subtitle
+        let doing = p.isSubagent ? p.activity.flatMap { $0.isEmpty ? nil : $0 } : nil
+        let badge: String? = p.isSubagent ? "Subagent" : nil
+        let hasSecondLine = role != nil || doing != nil
 
-    // MARK: 3. Artifacts (Single Chat & Swarm)
-
-    private func artifactsSection(_ artifacts: [ArtifactSummary]) -> some View {
-        let owner = artifactOwnerID
-        return VStack(alignment: .leading, spacing: 6) {
-            sectionHeader("Artifacts")
-            OverviewCard {
-                VStack(spacing: 0) {
-                    ForEach(Array(artifacts.enumerated()), id: \.element.id) { index, item in
-                        if index > 0 { rowDivider }
-                        Button {
-                            guard !nav.isIgnoringDrawerTap else { return }
-                            nav.openArtifact(item.relPath, in: owner)
-                        } label: {
-                            HStack(spacing: 11) {
-                                tile(symbol: item.symbolName)
-                                Text(item.name)
-                                    .font(.ui(size: 16, weight: .semibold))
-                                    .foregroundStyle(.primary)
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
-                                Spacer(minLength: 6)
-                                if item.needsReview {
-                                    HStack(spacing: 5) {
-                                        Circle()
-                                            .fill(Color.orange)
-                                            .frame(width: 7, height: 7)
-                                        Text("Review")
-                                            .font(.ui(size: 13, weight: .semibold))
-                                            .foregroundStyle(Color.orange)
-                                    }
-                                }
-                                disclosureChevron
-                            }
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 10)
-                            .hitArea(.rect)
+        return Button {
+            guard !nav.isIgnoringDrawerTap else { return }
+            if let session = p.session { onOpenPeer(session) }
+        } label: {
+            HStack(alignment: hasSecondLine ? .top : .center, spacing: 11) {
+                AgentIcon(look: look, size: 28, state: model.agentState(p), tier: .page)
+                    .padding(.top, hasSecondLine ? 1 : 0)
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text(p.label)
+                            .font(.ui(size: 16, weight: .semibold))
+                            .foregroundStyle(Color.primary)
+                            .lineLimit(1)
+                        if let badge {
+                            Text(badge)
+                                .font(.ui(size: 12, weight: .semibold))
+                                .foregroundStyle(Color.ink2)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 1)
+                                .background(Color(.tertiarySystemFill), in: Capsule())
+                                .fixedSize()
                         }
-                        .buttonStyle(OverviewRowButtonStyle())
+                        if !p.isSubagent, let conv = p.session, model.isPinned(conv) {
+                            Image(systemName: "pin.fill")
+                                .font(.system(size: ui(11), weight: .semibold))
+                                .foregroundStyle(Color.ink2)
+                                .accessibilityLabel("Pinned")
+                        }
+                    }
+                    if let role {
+                        Text(role)
+                            .font(.ui(size: 14))
+                            .foregroundStyle(Color.primary.opacity(0.8))
+                            .lineLimit(1)
+                    }
+                    if let doing {
+                        model.agentText(plain(doing), size: 14)
+                            .font(.ui(size: 14))
+                            .foregroundStyle(Color.ink2)
+                            .lineLimit(1)
+                            .agentSpans()
                     }
                 }
+                Spacer(minLength: 6)
+                HStack(spacing: 5) {
+                    if p.isSubagent, let since = p.since, since > 0 {
+                        Text(Self.ran(since))
+                            .font(.ui(size: 13))
+                            .monospacedDigit()
+                            .foregroundStyle(Color.ink2)
+                    } else if p.effectiveTs > 0 {
+                        Text(ago(p.effectiveTs))
+                            .font(.ui(size: 13))
+                            .monospacedDigit()
+                            .foregroundStyle(Color.ink2)
+                    }
+                    if !p.isSubagent || p.session != nil {
+                        disclosureChevron
+                    }
+                }
+                .padding(.top, hasSecondLine ? 2 : 0)
             }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .background(isCurrent ? Color.primary.opacity(0.06) : Color.clear)
+            .hitArea(.rect)
+        }
+        .buttonStyle(OverviewRowButtonStyle())
+        .disabled(p.session == nil)
+        .contextMenu {
+            if let conv = p.session { AgentMenu(id: conv) }
         }
     }
 
-    // MARK: 6. Webpages (Shown Only When Open)
+    private func subagentRow(_ p: PeerAgent, look: Look, last: Bool, stem: CGFloat) -> some View {
+        Button {
+            guard !nav.isIgnoringDrawerTap, p.session != nil else { return }
+            if let session = p.session { onOpenPeer(session) }
+        } label: {
+            HStack(spacing: 9) {
+                AgentIcon(look: look, size: 18, state: model.agentState(p))
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(p.label)
+                        .font(.ui(size: 14.5, weight: .medium))
+                        .foregroundStyle(Color.primary)
+                        .lineLimit(1)
+                    if let doing = p.activity, !doing.isEmpty {
+                        model.agentText(plain(doing), size: 13)
+                            .font(.ui(size: 13))
+                            .foregroundStyle(Color.ink2)
+                            .lineLimit(1)
+                            .agentSpans()
+                    }
+                }
+                Spacer(minLength: 6)
+                if let since = p.since, since > 0 {
+                    Text(Self.ran(since))
+                        .font(.ui(size: 13))
+                        .monospacedDigit()
+                        .foregroundStyle(Color.ink2)
+                }
+            }
+            .padding(.leading, stem + 20)
+            .padding(.trailing, 12)
+            .padding(.vertical, 7)
+            .background(alignment: .leading) {
+                SubagentStem(last: last)
+                    .stroke(Color(.separator), style: StrokeStyle(lineWidth: 1.5, lineCap: .round))
+                    .frame(width: 14)
+                    .padding(.leading, stem)
+            }
+            .hitArea(.rect)
+        }
+        .buttonStyle(OverviewRowButtonStyle())
+        .contextMenu {
+            if let conv = p.session { AgentMenu(id: conv) }
+        }
+    }
+
+    /// How long a subagent has run: "40 s", "3 min", "1 h 5 min".
+    private static func ran(_ since: Double) -> String {
+        let s = max(0, Int(Date().timeIntervalSince1970 - since))
+        if s < 60 { return "\(s) s" }
+        if s < 3600 { return "\(s / 60) min" }
+        return "\(s / 3600) h \(s % 3600 / 60) min"
+    }
+
+    // MARK: 4. Webpages & Remote Desktop (Shown Only When Open)
 
     private func webpagesSection(_ pages: [WebTab]) -> some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -797,233 +522,53 @@ struct PaneOverviewView: View {
         }
     }
 
-    // MARK: 3. Agents
+    // MARK: 5. Artifacts
 
-    /// The parent, tagged and with the step it gave this agent, then every agent this one started,
-    /// each with its subagents hung under it.
-    private var agentsSection: some View {
-        let rows = listedAgents
-        let looks = memberLooks
-        let parent = parentAgent
+    private func artifactsSection(_ artifacts: [ArtifactSummary]) -> some View {
+        let owner = artifactOwnerID
         return VStack(alignment: .leading, spacing: 6) {
-            sectionHeader("Agents")
+            sectionHeader("Artifacts")
             OverviewCard {
                 VStack(spacing: 0) {
-                    let kids = subagentsByParent
-                    ForEach(Array(rows.enumerated()), id: \.element.id) { index, m in
+                    ForEach(Array(artifacts.enumerated()), id: \.element.id) { index, item in
                         if index > 0 { rowDivider }
-                        let isParent = m.id == parent?.id
-                        let look = m.name == "coordinator" ? (sessionLook(of: m) ?? Looks.member(m)) : (looks[m.name] ?? Looks.member(m))
-                        agentRow(m, look: look, stopped: false, parentStep: isParent ? parentStep(m) : nil, isParent: isParent)
-                        if !isParent, !m.isSubagent {
-                            let mine = kids[m.name] ?? []
-                            ForEach(Array(mine.enumerated()), id: \.element.id) { k, sub in
-                                subagentRow(sub, look: looks[sub.name] ?? Looks.member(sub), last: k == mine.count - 1, stem: 26)
+                        Button {
+                            guard !nav.isIgnoringDrawerTap else { return }
+                            if item.opensAsFile, let path = item.path {
+                                nav.openFile(FileRef(path: path, machine: item.machine), in: scopeID)
+                            } else {
+                                nav.openArtifact(item.relPath, in: owner)
                             }
+                        } label: {
+                            HStack(spacing: 11) {
+                                tile(symbol: item.symbolName)
+                                Text(item.name)
+                                    .font(.ui(size: 16, weight: .semibold))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                Spacer(minLength: 6)
+                                if item.needsReview {
+                                    HStack(spacing: 5) {
+                                        Circle()
+                                            .fill(Color.orange)
+                                            .frame(width: 7, height: 7)
+                                        Text("Review")
+                                            .font(.ui(size: 13, weight: .semibold))
+                                            .foregroundStyle(Color.orange)
+                                    }
+                                }
+                                disclosureChevron
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 10)
+                            .hitArea(.rect)
                         }
+                        .buttonStyle(OverviewRowButtonStyle())
                     }
                 }
             }
         }
-    }
-
-    /// The step of the parent's progress that names the focused agent.
-    private func parentStep(_ parent: Member) -> WorkProgress.Step? {
-        guard let conv = parent.conversation, let me = focusMember else { return nil }
-        return model.progress(for: conv)?.groups.flatMap(\.steps).first { ($0.involved ?? []).contains(me.name) }
-    }
-
-    private func foldHeader(_ title: String, open: Binding<Bool>) -> some View {
-        Button {
-            guard !nav.isIgnoringDrawerTap else { return }
-            withAnimation(Motion.standard) { open.wrappedValue.toggle() }
-        } label: {
-            HStack(spacing: 5) {
-                Image(systemName: open.wrappedValue ? "chevron.down" : "chevron.right")
-                    .font(.system(size: ui(11.5), weight: .semibold))
-                    .frame(width: 12)
-                Text(title)
-                Spacer(minLength: 0)
-            }
-            .font(.ui(size: 14, weight: .semibold))
-            .foregroundStyle(Color.ink2)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 2)
-            .hitArea(.rect)
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(title)
-    }
-
-    // MARK: 5. Archived (workers archived by the user or by their lead)
-
-    private var stoppedAgentsSection: some View {
-        let rows = stoppedAgents
-        let looks = memberLooks
-        return VStack(alignment: .leading, spacing: 6) {
-            foldHeader("Archived \(rows.count)", open: $showStopped)
-
-            if showStopped {
-                OverviewCard {
-                    VStack(spacing: 0) {
-                        ForEach(Array(rows.enumerated()), id: \.element.id) { index, m in
-                            if index > 0 { rowDivider }
-                            agentRow(m, look: looks[m.name] ?? Looks.member(m), stopped: true)
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    /// A member in two lines: its mark and name, then its brief title (or newest step for a direct
-    /// subagent). The parent's row carries a Parent tag and, in place of the brief, the step of its
-    /// progress that is this agent's; a direct subagent carries a Subagent tag and its running duration.
-    private func agentRow(_ m: Member, look: Look, stopped: Bool, parentStep: WorkProgress.Step? = nil, isParent: Bool = false) -> some View {
-        let isCurrent = m.conversation == current
-        let role = (isParent || m.isSubagent) ? nil : m.subtitle
-        let doing = m.isSubagent ? m.activity.flatMap { $0.isEmpty ? nil : $0 } : nil
-        let label = m.name == "coordinator" ? model.agentLabel("coordinator", in: swarm) : m.label
-        let badge: String? = isParent ? "Parent" : (m.isSubagent ? "Subagent" : nil)
-        let hasSecondLine = parentStep != nil || role != nil || doing != nil
-
-        return Button {
-            guard !nav.isIgnoringDrawerTap else { return }
-            onOpenMember(m)
-        } label: {
-            HStack(alignment: hasSecondLine ? .top : .center, spacing: 11) {
-                AgentIcon(look: look, size: 28, state: model.agentState(m), tier: .page)
-                    .padding(.top, hasSecondLine ? 1 : 0)
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 6) {
-                        Text(label)
-                            .font(.ui(size: 16, weight: .semibold))
-                            .foregroundStyle(stopped ? Color.ink2 : Color.primary)
-                            .lineLimit(1)
-                        if let badge {
-                            Text(badge)
-                                .font(.ui(size: 12, weight: .semibold))
-                                .foregroundStyle(Color.ink2)
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 1)
-                                .background(Color(.tertiarySystemFill), in: Capsule())
-                                .fixedSize()
-                        }
-                        if !stopped, !m.isSubagent, let swarmID = swarm?.id, let conv = m.conversation,
-                           model.isPinnedWorker(conv, in: swarmID) {
-                            Image(systemName: "pin.fill")
-                                .font(.system(size: ui(11), weight: .semibold))
-                                .foregroundStyle(Color.ink2)
-                                .accessibilityLabel("Pinned")
-                        }
-                    }
-                    if let parentStep {
-                        HStack(spacing: 6) {
-                            StepGlyph(step: parentStep, size: 14)
-                            Text(parentStep.title).lineLimit(1)
-                        }
-                        .font(.ui(size: 14))
-                        .foregroundStyle(Color.ink2)
-                    }
-                    if let role {
-                        Text(role)
-                            .font(.ui(size: 14))
-                            .foregroundStyle(stopped ? Color.ink2 : Color.primary.opacity(0.8))
-                            .lineLimit(1)
-                    }
-                    if let doing {
-                        model.agentText(plain(doing), size: 14)
-                            .font(.ui(size: 14))
-                            .foregroundStyle(Color.ink2)
-                            .lineLimit(1)
-                            .agentSpans()
-                    }
-                }
-                Spacer(minLength: 6)
-                HStack(spacing: 5) {
-                    if m.isSubagent, let since = m.since, since > 0 {
-                        Text(Self.ran(since))
-                            .font(.ui(size: 13))
-                            .monospacedDigit()
-                            .foregroundStyle(Color.ink2)
-                    } else if let u = m.updated, u > 0 {
-                        Text(ago(u))
-                            .font(.ui(size: 13))
-                            .monospacedDigit()
-                            .foregroundStyle(Color.ink2)
-                    }
-                    if !m.isSubagent || m.conversation != nil {
-                        disclosureChevron
-                    }
-                }
-                .padding(.top, hasSecondLine ? 2 : 0)
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 10)
-            .background(isCurrent ? Color.primary.opacity(0.06) : Color.clear)
-            .hitArea(.rect)
-        }
-        .buttonStyle(OverviewRowButtonStyle())
-        .disabled(m.conversation == nil)
-        .contextMenu {
-            if let conv = m.conversation { AgentMenu(id: conv) }
-        }
-    }
-
-    /// A subagent running under the row above: hung from it on a right-angle line (the map's rail),
-    /// its hollow mark, its name, its newest step and how long it has run. No menu of the usual kind and
-    /// no chevron: it opens read-only, and is gone once its parent's call returns.
-    private func subagentRow(_ m: Member, look: Look, last: Bool, stem: CGFloat) -> some View {
-        Button {
-            guard !nav.isIgnoringDrawerTap, m.conversation != nil else { return }
-            onOpenMember(m)
-        } label: {
-            HStack(spacing: 9) {
-                AgentIcon(look: look, size: 18, state: model.agentState(m), spinner: false)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(m.label)
-                        .font(.ui(size: 14.5, weight: .medium))
-                        .foregroundStyle(Color.primary)
-                        .lineLimit(1)
-                    if let doing = m.activity, !doing.isEmpty {
-                        model.agentText(plain(doing), size: 13)
-                            .font(.ui(size: 13))
-                            .foregroundStyle(Color.ink2)
-                            .lineLimit(1)
-                            .agentSpans()
-                    }
-                }
-                Spacer(minLength: 6)
-                if let since = m.since, since > 0 {
-                    Text(Self.ran(since))
-                        .font(.ui(size: 13))
-                        .monospacedDigit()
-                        .foregroundStyle(Color.ink2)
-                }
-            }
-            .padding(.leading, stem + 20)
-            .padding(.trailing, 12)
-            .padding(.vertical, 7)
-            .background(alignment: .leading) {
-                SubagentStem(last: last)
-                    .stroke(Color(.separator), style: StrokeStyle(lineWidth: 1.5, lineCap: .round))
-                    .frame(width: 14)
-                    .padding(.leading, stem)
-            }
-            .hitArea(.rect)
-        }
-        .buttonStyle(OverviewRowButtonStyle())
-        .contextMenu {
-            if let conv = m.conversation { AgentMenu(id: conv) }
-        }
-    }
-
-    /// How long a subagent has run: "40 s", "3 min", "1 h 5 min".
-    private static func ran(_ since: Double) -> String {
-        let s = max(0, Int(Date().timeIntervalSince1970 - since))
-        if s < 60 { return "\(s) s" }
-        if s < 3600 { return "\(s / 60) min" }
-        return "\(s / 3600) h \(s % 3600 / 60) min"
     }
 
     // MARK: Shared Card Primitives
@@ -1233,7 +778,7 @@ private struct OverviewRowButtonStyle: ButtonStyle {
 }
 
 /// The mark of a step's state, the same in every state: a 14pt circle in a 16pt box. Not started is
-/// a hollow circle, working a ring filled as far as its figure goes or, with no figure, a spinner,
+/// a hollow circle, working a spinner,
 /// done a filled circle with a check, cancelled a circle with a bar. The transcript draws the same.
 struct StepGlyph: View {
     let step: WorkProgress.Step
@@ -1241,9 +786,8 @@ struct StepGlyph: View {
     var size: CGFloat = 16
 
     var body: some View {
-        // A change of state pops the new mark in (a step ticking off, starting, being cancelled).
         Group {
-            if step.status == "working", step.fraction == nil {
+            if step.status == "working" {
                 NativeSpinner(size: max(10, size * 0.875))
                     .frame(width: size, height: size)
             } else {
@@ -1274,16 +818,6 @@ struct StepGlyph: View {
             case "cancelled":
                 Circle().stroke(Color(.tertiaryLabel), lineWidth: 1.5).frame(width: 12.5, height: 12.5)
                     .overlay { Capsule().fill(Color(.tertiaryLabel)).frame(width: 6.9, height: 1.5) }
-            case "working":
-                if let f = step.fraction {
-                    ZStack {
-                        Circle().stroke(Color.accentColor.opacity(0.2), lineWidth: 2.2)
-                        Circle().trim(from: 0, to: max(0.04, CGFloat(f)))
-                            .stroke(Color.accentColor, style: StrokeStyle(lineWidth: 2.2, lineCap: .round))
-                            .rotationEffect(.degrees(-90))
-                    }
-                    .frame(width: 11.8, height: 11.8)
-                }
             default:
                 Circle().stroke(Color(.tertiaryLabel), lineWidth: 1.5).frame(width: 12.5, height: 12.5)
             }
@@ -1292,9 +826,8 @@ struct StepGlyph: View {
     }
 }
 
-
 /// The line a subagent's row hangs from: down from the row above, turning right into the row's middle
-/// (7 pt radius, the map's bend), and on down to the next subagent unless this is the last.
+/// (7 pt radius), and on down to the next subagent unless this is the last.
 struct SubagentStem: Shape {
     let last: Bool
 
@@ -1310,5 +843,52 @@ struct SubagentStem: Shape {
             p.addLine(to: CGPoint(x: r.minX, y: r.maxY))
         }
         return p
+    }
+}
+
+/// Loads an authenticated Swarm image path via `ChatMediaCache` (used for progress step image thumbnails).
+struct SwarmAsyncImage: View {
+    @Environment(AppModel.self) private var model
+    let path: String
+    var contentMode: ContentMode = .fit
+
+    @State private var image: UIImage?
+    @State private var failed = false
+
+    var body: some View {
+        Group {
+            if let image {
+                Image(uiImage: image)
+                    .resizable()
+                    .aspectRatio(contentMode: contentMode)
+                    .transition(.arrive)
+            } else if failed {
+                Image(systemName: "photo")
+                    .font(.system(size: 20, weight: .regular))
+                    .foregroundStyle(Color.ink2)
+            } else {
+                WaitSpinner(small: true)
+            }
+        }
+        .animation(Motion.arrive, value: image != nil)
+        .task(id: path) {
+            await load()
+        }
+    }
+
+    private func load() async {
+        failed = false
+        guard let data = await ChatMediaCache.shared.loadImageData(for: path, api: model.api) else {
+            failed = true
+            return
+        }
+        let decoded = await Task.detached(priority: .userInitiated) {
+            UIImage(data: data)?.preparingForDisplay()
+        }.value
+        if let decoded {
+            image = decoded
+        } else {
+            failed = true
+        }
     }
 }

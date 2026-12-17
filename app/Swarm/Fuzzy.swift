@@ -208,12 +208,11 @@ enum Fuzzy {
 
     /// Toneless pinyin with ü written as v ("lv", "nve").
     static func pinyin(_ ch: Character) -> String? {
-        let s = NSMutableString(string: String(ch))
-        guard CFStringTransform(s, nil, kCFStringTransformMandarinLatin, false) else { return nil }
+        guard let s = String(ch).applyingTransform(.mandarinToLatin, reverse: false) else { return nil }
         // Scalar by scalar: ǚ decomposes to u, U+0308, U+030C, and a string search for "ü" does not
         // see inside that cluster.
         var plain = ""
-        for scalar in (s as String).decomposedStringWithCanonicalMapping.unicodeScalars {
+        for scalar in s.decomposedStringWithCanonicalMapping.unicodeScalars {
             if scalar.value == 0x308, plain.last == "u" {
                 plain.removeLast()
                 plain.append("v")
