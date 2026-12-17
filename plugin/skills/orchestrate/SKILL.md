@@ -54,8 +54,8 @@ when the user tells you to stop coordinating and do something yourself. If your 
   `codex/gpt-6.3-astra@high` (the end of `agents` lists the exact IDs). Not Sonnet, Haiku, Fable, Carbon or Hydrogen.
   Use `high` for real work and `medium` or `low` for clear routine tasks. Follow any engine choice the user set for a
   project; otherwise pick by task and remaining quota.
-- Pin a peer (`pin: "<your-id>"` or `"toplevel"`) when the user should read or steer it themselves, such as a proposal or a
-  major track; leave background helpers unpinned.
+- A peer shows under you in the user's sidebar unless you say otherwise, and the user hides the ones they do not want to
+  watch. Pass `pin: "toplevel"` for a proposal or a major track the user should steer themselves; do not pass `pin: "none"`.
 
 ## While the work runs
 

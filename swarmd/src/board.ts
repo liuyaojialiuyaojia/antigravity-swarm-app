@@ -197,6 +197,17 @@ export class Board {
     return String(host.name);
   }
 
+  /** Where a peer started by `creator` shows when `spawn` names no pin: under the creator when it is
+   *  pinned at top level, under the creator's host when the creator is itself a child, else hidden.
+   *  A host without a session has no row in the app, so nothing is pinned under it. */
+  private pinUnderCreator(creator: Row): string {
+    if (!creator.session_id) return "none";
+    if (creator.pin === "toplevel") return String(creator.name);
+    if (!creator.pin || creator.pin === "none") return "none";
+    const host = this.agent(String(creator.pin));
+    return host?.session_id && host.pin === "toplevel" ? String(host.name) : "none";
+  }
+
   /** App Pin only. Resolve against the same board that commits the move. A stale menu or
    *  duplicate request must not override a manual move. Hosts without a session have no row. */
   pinByCreator(a: Row): Row {
@@ -1891,7 +1902,9 @@ export class Board {
       const compactAt = parseCompactAt(args.compact_at) ?? COMPACT_AT_DEFAULT;
 
       // Resolve pin target before inserting so invalid pin targets refuse cleanly.
-      let pinTarget = "none";
+      // With no `pin`, the peer shows under whoever started it (or under that agent's own host: one
+      // level only), so the person sees it without asking; `pin: "none"` hides it.
+      let pinTarget = this.pinUnderCreator(me);
       if (args.pin !== undefined && args.pin !== null && String(args.pin).trim() !== "") {
         pinTarget = this.resolvePinTarget("", args.pin);
       }

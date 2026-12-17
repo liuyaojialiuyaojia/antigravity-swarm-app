@@ -1449,11 +1449,11 @@ describe("auto-resume on restart", () => {
     const t = setup();
     t.board.start({ name: "lead", text: "go", cwd: "mac:~/w", model: "claude-code" });
     t.board.receive("mac", { type: "session", agent: "lead", session_id: "L1" });
-    t.call("lead", "spawn", { id: "old-w", name: "Old", channel: "shared-ch", brief_title: "Done", brief: "finished", repo: "none" });
+    t.call("lead", "spawn", { id: "old-w", name: "Old", channel: "shared-ch", brief_title: "Done", brief: "finished", repo: "none", pin: "none" });
     t.end("old-w");
     // Advance clock past 7-day recent window; old-w is unpinned and idle with no subs/wakes.
     t.tick(10 * 86400_000);
-    t.call("lead", "spawn", { id: "active-w", name: "Active", channel: "shared-ch", brief_title: "Working", brief: "keep going", repo: "none" });
+    t.call("lead", "spawn", { id: "active-w", name: "Active", channel: "shared-ch", brief_title: "Working", brief: "keep going", repo: "none", pin: "none" });
 
     const def = t.call("lead", "agents").text;
     expect(def).toContain("@active-w");

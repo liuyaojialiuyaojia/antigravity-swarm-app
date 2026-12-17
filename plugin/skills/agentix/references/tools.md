@@ -78,7 +78,7 @@ Parameters:
 - `repo` (`string`, required): A repository from `environment.repos` (listed by `agents`), or `"none"` for non-code tasks. A repo gives it an isolated worktree at `~/worktrees/<id>/<repo>` as its working directory. Always pass explicitly.
 - `model` (`string`, optional): `engine/model` (claude-code/opus, codex/gpt-6.3-astra@high), a bare model for your engine, or a bare engine for its default. Default: yours. Leave unset unless the user asked for another or the task clearly calls for one.
 - `compact_at` (`integer`, optional): Auto-compact threshold in tokens, 350000-800000; default 500000, 0 resets. Leave unset unless a very light always-on monitor (350000-400000) or deep research or a large refactor (650000-800000).
-- `pin` (`string`, optional): `"none"` (default, silent), `"toplevel"`, or `"<host>"` (under a `toplevel` agent). Only pinned, unfolded agents notify the user.
+- `pin` (`string`, optional): Left out, the peer shows under you (or under your host if you are pinned under one). `"none"` hides it (silent), `"toplevel"` puts it beside you, `"<host>"` under another `toplevel` agent. Only pinned, unfolded agents notify the user.
 
 ### `agents`
 

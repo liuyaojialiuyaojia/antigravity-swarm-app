@@ -214,6 +214,33 @@ describe("flat-arch reserved names", () => {
 });
 
 describe("flat-arch pin invariants, cascade promotion, reorder & fold-aware notifications", () => {
+  it("shows a peer under whoever started it when spawn names no pin", () => {
+    const t = makeBoard();
+    t.board.start({ name: "lead", text: "hi", model: "claude-code/opus" });
+    t.board.receive("cloud", { type: "session", agent: "lead", session_id: "S-LEAD" });
+    const spawn = (by: string, id: string, extra: Record<string, unknown> = {}) =>
+      t.call(by, "spawn", { id, name: id, channel: "ch", brief_title: id, brief: "b", repo: "none", ...extra });
+
+    // A top-level starter hosts its peer.
+    expect(spawn("lead", "kid").text).toContain("Pinned under @lead");
+    expect(t.board.agent("kid")).toMatchObject({ pin: "lead" });
+    t.board.receive("cloud", { type: "session", agent: "kid", session_id: "S-KID" });
+
+    // A child's own peer joins the same host: one level only.
+    expect(spawn("kid", "grandkid").text).toContain("Pinned under @lead");
+    expect(t.board.agent("grandkid")).toMatchObject({ pin: "lead" });
+
+    // An explicit pin still decides, "none" included.
+    expect(spawn("lead", "quiet", { pin: "none" }).text).toContain("Not pinned");
+    expect(t.board.agent("quiet")).toMatchObject({ pin: "none" });
+    expect(spawn("lead", "beside", { pin: "toplevel" }).text).toContain("Pinned at top level");
+
+    // A hidden starter has no row to hang a peer under.
+    t.board.receive("cloud", { type: "session", agent: "quiet", session_id: "S-QUIET" });
+    spawn("quiet", "helper");
+    expect(t.board.agent("helper")).toMatchObject({ pin: "none" });
+  });
+
   it("enforces max 1 layer nesting, cascades children to toplevel tail on host unpin/demote, and syncs notify", () => {
     const t = makeBoard();
     t.board.start({ name: "host-a", text: "hi a", model: "claude-code/opus" });
@@ -224,7 +251,7 @@ describe("flat-arch pin invariants, cascade promotion, reorder & fold-aware noti
     t.board.receive("cloud", { type: "session", agent: "c1", session_id: "S-C1" });
     t.call("host-a", "spawn", { id: "c2", name: "C2", channel: "ch", brief_title: "C2", brief: "b", repo: "none", pin: "host-a" });
     t.board.receive("cloud", { type: "session", agent: "c2", session_id: "S-C2" });
-    t.call("host-a", "spawn", { id: "bg", name: "BG", channel: "ch", brief_title: "BG", brief: "b", repo: "none" });
+    t.call("host-a", "spawn", { id: "bg", name: "BG", channel: "ch", brief_title: "BG", brief: "b", repo: "none", pin: "none" });
     t.board.receive("cloud", { type: "session", agent: "bg", session_id: "S-BG" });
 
     // Refuses self-pin and 2nd-level pin under child or unpinned agent.
