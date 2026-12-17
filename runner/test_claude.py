@@ -939,6 +939,39 @@ class ConfigDirAccountTest(unittest.TestCase):
                 self.assertEqual(runner.claude_env("claude-code").get("CLAUDE_SECURESTORAGE_CONFIG_DIR"), os.path.join(tmp, "slot"))
 
 
+class KeepVersionTest(unittest.TestCase):
+    """The hourly Claude Code update: `claude update`, or `claude install <pin>` when ~/.config/agentix/claude-version
+    names a version the binary is not at."""
+
+    def run_with(self, pin, have="2.1.345"):
+        with tempfile.TemporaryDirectory() as tmp:
+            exe, calls = os.path.join(tmp, "claude"), os.path.join(tmp, "calls")
+            with open(exe, "w") as f:
+                f.write("#!/bin/sh\necho \"$@\" >> %s\n[ \"$1\" = --version ] && echo '%s (Claude Code)' || echo \"Version: $2\"\n"
+                        % (calls, have))
+            os.chmod(exe, 0o700)
+            with mock.patch.dict(runner.CLAUDE_ENV, {"CLAUDE_CODE_EXECUTABLE": exe}), \
+                    mock.patch.object(runner, "_agentix_setting", lambda name: pin if name == "claude-version" else ""):
+                line = runner.claude_keep_version()
+            with open(calls) as f:
+                return line, f.read().split("\n")[:-1]
+
+    def test_no_pin_updates(self):
+        line, calls = self.run_with("")
+        self.assertEqual(calls, ["update"])
+        self.assertEqual(line, "Version: ")
+
+    def test_pin_elsewhere_installs_it(self):
+        line, calls = self.run_with("2.1.351")
+        self.assertEqual(calls, ["--version", "install 2.1.351"])
+        self.assertEqual(line, "Version: 2.1.351")
+
+    def test_pin_in_place_does_nothing(self):
+        line, calls = self.run_with("2.1.345")
+        self.assertEqual(calls, ["--version"])
+        self.assertEqual(line, "Claude Code pinned at 2.1.345")
+
+
 class DualClaudeAccountsTest(unittest.TestCase):
     """Multiple Claude Code accounts: isolated keychain/socket/env per account."""
 

@@ -1972,12 +1972,7 @@ class AgyUpdater:
                     # Claude Code the same way: `claude -p` under the ACP adapter never updates itself
                     # (2.1.284 stayed for two months and hung on read-only Bash commands). New Claude
                     # conversations start the new binary; running ones keep theirs.
-                    # In the default account's config dir: with claude_home that is the account's own folder, not
-                    # ~/.claude (which on a shared machine may be somebody else's login).
-                    r = subprocess.run([CLAUDE_ENV["CLAUDE_CODE_EXECUTABLE"], "update"], env=claude_env(),
-                                       capture_output=True, text=True, timeout=600)
-                    lines = (r.stdout + r.stderr).strip().splitlines()
-                    log("claude update:", lines[-1] if lines else r.returncode)
+                    log("claude update:", claude_keep_version())
                 if ACP.stale() and STORE.idle_for(self.QUIET):
                     log("agy binary changed: restarting acp on", agy_version())
                     TELEMETRY.record("agy_update", version=agy_version())
@@ -5391,6 +5386,24 @@ def claude_env(account_id=None):
     if token:
         env["CLAUDE_CODE_OAUTH_TOKEN"] = token
     return env
+
+
+def claude_keep_version():
+    """Hourly: Claude Code at the version ~/.config/agentix/claude-version pins (`claude install <version>` whenever
+    the binary differs, so the update channel cannot move it; 2026-12-17: the lab server stays on the Mac's version),
+    else `claude update`. In the default account's config dir: with claude_home that is the account's own folder,
+    not ~/.claude, which on a shared machine may be somebody else's login. Returns the line to log."""
+    exe, env = CLAUDE_ENV["CLAUDE_CODE_EXECUTABLE"], claude_env()
+    pin = _agentix_setting("claude-version")
+    if pin:
+        have = subprocess.run([exe, "--version"], env=env, capture_output=True, text=True, timeout=60).stdout.split()
+        if have and have[0] == pin:
+            return "Claude Code pinned at %s" % pin
+        r = subprocess.run([exe, "install", pin], env=env, capture_output=True, text=True, timeout=600)
+    else:
+        r = subprocess.run([exe, "update"], env=env, capture_output=True, text=True, timeout=600)
+    lines = (r.stdout + r.stderr).strip().splitlines()
+    return lines[-1] if lines else str(r.returncode)
 
 
 def claude_token(acc):
