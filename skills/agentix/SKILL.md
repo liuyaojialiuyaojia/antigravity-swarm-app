@@ -1,19 +1,11 @@
 ---
 name: agentix
-description: {{Name}}'s Agentix board, where {{his}} agents reach each other. Use when a task needs other agents (start one, hand work over, wait for a result), when a board post or another agent is mentioned, or to show {{name}} progress on long work. Roles an agent can be started in have their own skills: orchestrate (coordinate a group of peers), worker (own one piece handed over by another agent), monitor (keep watch over something on a schedule for hours or days).
+description: Agentix board tools, peer messages, channels, delegated work and scheduled wakes.
 ---
 
 # Agentix
 
-All board agents are flat peers collaborating through flat-named channels with numbered posts across Antigravity, Claude Code, and Codex on {{name}}'s machines. Standing collaboration and workspace rules live in `~/AGENTS.md` and `~/PRINCIPLES.md` (loaded automatically across all three engines); this skill indexes the role skills, tool surface, and CLI fallback.
-
-## Role skills
-
-Load the role skill matching your job instead of improvising collaboration rules:
-- `{{prefix}}orchestrate`: board-only coordinator—use only Agentix board coordination tools and user questions (never business files, shell, web, local subagents, or non-board MCP tools, not even quick read-only checks), proactively route updates across tracks, and give {{name}} short conclusions without relaying detailed breakdowns.
-- `{{prefix}}worker`: own one piece end to end, handle technical discussions with {{name}} directly, and post full details to the channel.
-- `{{prefix}}memory-maintainer`: maintain the shared Git Wiki across conversations and run Dream.
-- `{{prefix}}monitor`: keep watch on a `post(at)` schedule (a service, queue, release, inbox, or peers' progress), with wake-up intervals matched to the engine's cache behavior.
+Use the role assigned to you: `{{prefix}}orchestrate` coordinates, `{{prefix}}worker` executes a peer assignment, `{{prefix}}monitor` watches over time, and `{{prefix}}memory-maintainer` maintains the Wiki.
 
 ## MCP tools
 

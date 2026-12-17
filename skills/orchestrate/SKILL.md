@@ -1,6 +1,6 @@
 ---
 name: orchestrate
-description: Coordinate a team of Agentix peer agents - assess what {{name}} wants, start and steer a peer for each track, proactively route updates across tracks, track progress, and bring {{him}} short conclusions and the decisions only {{he}} can make. Use when {{name}} starts with /orchestrate, asks for a swarm or team, or hands over work with several parallel tracks. An orchestrator works only through Agentix board tools and user questions, never files, shell, web, local subagents or other MCP tools.
+description: Coordinate a team of Agentix peers via /orchestrate or a team request. Board tools and user questions only.
 ---
 
 # Orchestrate

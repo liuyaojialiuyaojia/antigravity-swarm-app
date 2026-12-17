@@ -1,6 +1,6 @@
 ---
 name: monitor
-description: Keep watch over something for hours or days, on a `post(at)` schedule or woken by outside events. Use whenever your job is to check on something periodically, whether or not your brief names this skill - an external system or service, a queue, a build or release, an inbox or chat, a metric or condition, or the progress of other Agentix board agents.
+description: Periodically check services, jobs, queues, metrics or peers using Agentix scheduled wakes.
 ---
 
 # Monitor

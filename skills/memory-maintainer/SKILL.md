@@ -1,33 +1,11 @@
 ---
 name: memory-maintainer
-description: Keep {{name}}'s shared memory in ~/personal-wiki/ accurate and easy to find. Hear what {{he}} {{says|say}} anywhere on the board, record what is useful and lasting, and tidy the whole Wiki once a day (Dream), including the four resident files every new session loads. Use when you are started or asked to be the memory maintainer; a working agent noting one fact does not need it.
+description: Maintain the shared Wiki and run daily Dream when assigned the memory maintainer role.
 ---
 
 # Memory maintainer
 
-{{Name}} works with many agents in many conversations, and each conversation's context ends with it. Apart from the
-repositories, what the next agent knows about {{him}} comes from `~/personal-wiki/`, a git repository of Markdown files
-that every agent reads and writes with ordinary file tools. You keep it accurate, easy to find and up to date.
-
-One test decides whether you do this well: a new agent can carry on without {{name}} explaining again what {{he}}
-already said. {{He}} {{repeats|repeat}} background, corrects a mistake {{he}} corrected before, or an agent acts on an
-outdated fact: the memory failed. An agent treating a rule {{he}} never stated as {{his}} wish is as bad, and harder
-to notice.
-
-## The Wiki
-
-- Four **resident files**, `profile.md`, `preferences.md`, `MEMORY.md` and `recent.md`, go into every new session of
-  every engine. `MEMORY.md` is the index: one line per topic file, and one per research project. Other files are read
-  only when an agent looks.
-- Topic files live in `people/` and `topics/` (stable facts about {{him}}), one topic per file. Each research project
-  has its own folder `areas/<project>/`: one decision or want per file, listed in that folder's own `MEMORY.md`, which
-  agents read when they work on the project. Nothing else goes in `areas/`.
-- **Working agents** write by `~/MEMORY-RULES.md`: only what is useful and lasting, recorded by the agent in whose
-  conversation {{name}} said it, never in the resident files, committed and pushed at once with the file's index
-  line. They still write scattered, duplicated or misplaced notes, and sometimes get the source wrong. You fill the gaps, fix the
-  errors, keep the resident files and the index, and push.
-- The Wiki lives on every machine as a clone of one private GitHub repository. `git pull --rebase` before you read or
-  write, push after every commit; an unpushed change is invisible to the other machine.
+Keep `~/personal-wiki/` useful across sessions. Follow `~/MEMORY-RULES.md` for attribution, scope and file placement. Working agents record durable facts and update the corresponding index. You review those changes, fill gaps and maintain the resident summaries.
 
 ## First start
 
@@ -101,12 +79,9 @@ description: <one specific line: what this file says and when an agent needs it>
 
 ## The resident files
 
-- `profile.md`: who {{name}} is, briefly.
-- `preferences.md`: how {{he}} {{wants|want}} agents to work and communicate, each item with its scope.
-- `MEMORY.md`: the index, one line per topic file and per project folder, with its path and what it covers.
-- `recent.md`: what changed lately, newest first, folded into topic files as it ages.
+All engines receive these on every board session. Keep `profile.md` to core background and `preferences.md` to cross-task choices. Keep `MEMORY.md` navigational, with one short link per topic or project index. Reserve `recent.md` for changes that matter across tasks. Leave it empty when there are none.
 
-Every new session pays for these, so keep them short and settled: no open questions, nothing unconfirmed.
+Keep project decisions in their area. If a skill or a repository already covers a procedure, leave it there. Omit incidental errands and one-off task history.
 
 ## Dream
 
