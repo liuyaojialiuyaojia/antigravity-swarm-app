@@ -21,6 +21,7 @@ import { Readable } from "node:stream";
 import { DatabaseSync } from "node:sqlite";
 import { WebSocketServer, type WebSocket as NodeSocket } from "ws";
 import { Hub } from "./hub";
+import { fsPage } from "./fspage";
 import { feedResponse } from "./feed";
 import { setPerson } from "./text";
 import { setAblation } from "./ablation";
@@ -305,8 +306,10 @@ export function start(options: HostOptions): { server: http.Server; token: strin
       url.pathname = "/mcp";
       return hub.fetch(new Request(url, request) as any);
     }
+    // The `file://` pages an agent links (HTML, PDF, SVG), signed in by their own cookie (src/fspage.ts); no R2 here.
+    if (p.startsWith("/__fs/")) return fsPage(request, { APP_KEY: token, HUB_KEY: token }, url, (inner) => hub.fetch(inner as any) as any);
     const known = ["/exec/", "/sync/", "/api/", "/v1/"].some((prefix) => p.startsWith(prefix));
-    if (!known) return new Response(p.startsWith("/state/") || p.startsWith("/__fs/") ? "not available on this host\n" : "agentix\n", { status: p === "/" ? 200 : 404 });
+    if (!known) return new Response(p.startsWith("/state/") ? "not available on this host\n" : "agentix\n", { status: p === "/" ? 200 : 404 });
     if (!authorized(request, url)) return new Response("unauthorized\n", { status: 401 });
     if (request.method === "GET" && p === "/v1/events") {
       const headers = new Headers(request.headers);

@@ -139,13 +139,15 @@ function open(env: FsEnv, url: URL): Response {
   if (!MACHINE.test(machine) || !split) return text(400, "Bad machine or path.");
   if (!signedIn(env, token)) return text(401, "Not signed in.");
   const location = `/__fs/${encodeURIComponent(machine)}${encodePath(split.path)}${split.query}`;
+  // WebKit drops a Secure cookie set over plain http, which is how the Node hub is reached.
+  const secure = url.protocol === "https:" ? " Secure;" : "";
   return new Response(null, {
     status: 302,
     headers: {
       Location: location,
       "Cache-Control": "no-store",
       // Scoped to /__fs/ so the pages' cookie never rides on /v1 or /api.
-      "Set-Cookie": `${FS_COOKIE}=${encodeURIComponent(token)}; Path=/__fs/; Max-Age=${COOKIE_DAYS * 86400}; Secure; HttpOnly; SameSite=Lax`,
+      "Set-Cookie": `${FS_COOKIE}=${encodeURIComponent(token)}; Path=/__fs/; Max-Age=${COOKIE_DAYS * 86400};${secure} HttpOnly; SameSite=Lax`,
     },
   });
 }
