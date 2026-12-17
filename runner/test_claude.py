@@ -896,7 +896,7 @@ class ConfigDirAccountTest(unittest.TestCase):
                 self.assertEqual((acc["dir"], acc["config_dir"]), (slot, slot))
                 env = runner.claude_env("claude-code")
                 self.assertEqual(env["CLAUDE_CONFIG_DIR"], slot)
-                self.assertNotIn("CLAUDE_SECURESTORAGE_CONFIG_DIR", env)
+                self.assertEqual(env["CLAUDE_SECURESTORAGE_CONFIG_DIR"], slot)  # the hello's account_dir, see wrong_account
                 # Configuration comes from ~/.claude; skills and plugins entry by entry, never Claude Code's `synced`.
                 self.assertEqual(os.readlink(os.path.join(slot, "settings.json")), os.path.join(base, "settings.json"))
                 self.assertEqual(os.readlink(os.path.join(slot, "hooks")), os.path.join(base, "hooks"))

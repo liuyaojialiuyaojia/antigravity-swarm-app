@@ -1972,7 +1972,9 @@ class AgyUpdater:
                     # Claude Code the same way: `claude -p` under the ACP adapter never updates itself
                     # (2.1.284 stayed for two months and hung on read-only Bash commands). New Claude
                     # conversations start the new binary; running ones keep theirs.
-                    r = subprocess.run([CLAUDE_ENV["CLAUDE_CODE_EXECUTABLE"], "update"], env=CLAUDE_ENV,
+                    # In the default account's config dir: with claude_home that is the account's own folder, not
+                    # ~/.claude (which on a shared machine may be somebody else's login).
+                    r = subprocess.run([CLAUDE_ENV["CLAUDE_CODE_EXECUTABLE"], "update"], env=claude_env(),
                                        capture_output=True, text=True, timeout=600)
                     lines = (r.stdout + r.stderr).strip().splitlines()
                     log("claude update:", lines[-1] if lines else r.returncode)
@@ -5381,7 +5383,9 @@ def claude_env(account_id=None):
     home = claude_home(acc)
     if home:
         env["CLAUDE_CONFIG_DIR"] = home
-    elif acc.get("dir"):
+    if acc.get("dir"):
+        # Also for a config-dir account (the same folder): the host reports this slot in its hello, and
+        # wrong_account() compares it with the account's `dir`.
         env["CLAUDE_SECURESTORAGE_CONFIG_DIR"] = acc["dir"]
     token = claude_token(acc)
     if token:
