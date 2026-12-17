@@ -715,7 +715,7 @@ describe("mirror", () => {
     expect(doc).toContain("NO_REPLY");
     expect(doc).toContain("unfinished");
     expect(doc).toContain("post(at)");
-    // The ban on native timers and the NO_REPLY rule live once, in ~/AGENTS.md (prompt-slim, 2026-12-14).
+    // The NO_REPLY rule lives once, here (2026-12-17); the ban on native timers is post(at)'s description.
     expect(doc).not.toContain("ScheduleWakeup");
     expect(doc).toContain("~/AGENTS.md");
     expect(doc).not.toContain("post to ada");
