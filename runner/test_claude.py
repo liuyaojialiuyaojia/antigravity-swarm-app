@@ -870,6 +870,75 @@ class ClaudeMcpServersTest(unittest.TestCase):
                 runner.PLUGINS_DIR = old_dir
 
 
+class ConfigDirAccountTest(unittest.TestCase):
+    """An account of auth kind claude-config-dir keeps every file of Claude Code's in its own folder; only the
+    configuration of ~/.claude is linked in (2026-12-17: the lab server, whose ~/.claude holds another login)."""
+
+    def test_config_dir_account_is_isolated(self):
+        with tempfile.TemporaryDirectory() as t:
+            tmp = os.path.realpath(t)
+            home = os.path.join(tmp, "home")
+            base = os.path.join(home, ".claude")
+            for d in ("skills/mine", "skills/synced", "plugins/cache", "hooks", "projects"):
+                os.makedirs(os.path.join(base, d))
+            for name in ("settings.json", "plugins/installed_plugins.json"):
+                with open(os.path.join(base, name), "w") as f:
+                    f.write("{}")
+            with open(os.path.join(home, ".claude.json"), "w") as f:
+                f.write("{}")
+            slot = os.path.join(home, "slot")
+            cfg = os.path.join(tmp, "accounts.json")
+            with open(cfg, "w") as f:
+                json.dump([{"id": "claude-code", "name": "Mine", "auth": {"kind": "claude-config-dir", "dir": slot}}], f)
+            with mock.patch.object(runner, "HOME", home), mock.patch.object(runner, "CLAUDE_ACCOUNTS_FILE", cfg), \
+                    mock.patch.object(runner, "CLAUDE_PROJECTS", os.path.join(base, "projects")):
+                acc = runner.claude_account_by_id("claude-code")
+                self.assertEqual((acc["dir"], acc["config_dir"]), (slot, slot))
+                env = runner.claude_env("claude-code")
+                self.assertEqual(env["CLAUDE_CONFIG_DIR"], slot)
+                self.assertNotIn("CLAUDE_SECURESTORAGE_CONFIG_DIR", env)
+                # Configuration comes from ~/.claude; skills and plugins entry by entry, never Claude Code's `synced`.
+                self.assertEqual(os.readlink(os.path.join(slot, "settings.json")), os.path.join(base, "settings.json"))
+                self.assertEqual(os.readlink(os.path.join(slot, "hooks")), os.path.join(base, "hooks"))
+                self.assertFalse(os.path.lexists(os.path.join(slot, "rules")))  # ~/.claude has none
+                self.assertFalse(os.path.islink(os.path.join(slot, "skills")))
+                self.assertEqual(os.readlink(os.path.join(slot, "skills", "mine")), os.path.join(base, "skills", "mine"))
+                self.assertFalse(os.path.lexists(os.path.join(slot, "skills", "synced")))
+                self.assertEqual(os.readlink(os.path.join(slot, "plugins", "installed_plugins.json")),
+                                 os.path.join(base, "plugins", "installed_plugins.json"))
+                # The login, the account file and the transcripts are the account's own.
+                self.assertFalse(os.path.lexists(os.path.join(slot, ".claude.json")))
+                self.assertFalse(os.path.lexists(os.path.join(slot, ".credentials.json")))
+                self.assertTrue(os.path.isdir(os.path.join(slot, "projects")))
+                self.assertFalse(os.path.islink(os.path.join(slot, "projects")))
+                self.assertEqual(runner.claude_project_roots(), [os.path.join(base, "projects"), os.path.join(slot, "projects")])
+                pdir = runner.claude_project_dir(os.path.join(tmp, "w"), "claude-code")
+                self.assertEqual(pdir, os.path.join(slot, "projects", os.path.join(tmp, "w").replace("/", "-")))
+                self.assertEqual(runner.claude_project_dir(os.path.join(tmp, "w")), pdir)  # the default account
+                os.makedirs(pdir)
+                with open(os.path.join(pdir, "abc").rstrip() + ".jsonl", "w") as f:
+                    f.write('{"id": "toolu_123"}\n')
+                self.assertEqual(runner.claude_session_of("toolu_123"), "abc")
+                # A skill removed from ~/.claude loses its link on the next build; a stale `rules` link goes too.
+                shutil.rmtree(os.path.join(base, "skills", "mine"))
+                os.symlink(os.path.join(base, "rules"), os.path.join(slot, "rules"))
+                runner.claude_home(acc)
+                self.assertFalse(os.path.lexists(os.path.join(slot, "skills", "mine")))
+                self.assertFalse(os.path.lexists(os.path.join(slot, "rules")))
+
+    def test_other_accounts_have_no_config_dir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = os.path.join(tmp, "accounts.json")
+            with open(cfg, "w") as f:
+                json.dump([{"id": "claude-code", "name": "Slot", "dir": os.path.join(tmp, "slot")}], f)
+            with mock.patch.object(runner, "CLAUDE_ACCOUNTS_FILE", cfg):
+                acc = runner.claude_account_by_id("claude-code")
+                self.assertNotIn("config_dir", acc)
+                self.assertIsNone(runner.claude_home(acc))
+                self.assertEqual(runner.claude_project_roots(), [runner.CLAUDE_PROJECTS])
+                self.assertEqual(runner.claude_env("claude-code").get("CLAUDE_SECURESTORAGE_CONFIG_DIR"), os.path.join(tmp, "slot"))
+
+
 class DualClaudeAccountsTest(unittest.TestCase):
     """Multiple Claude Code accounts: isolated keychain/socket/env per account."""
 

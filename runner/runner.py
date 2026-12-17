@@ -5163,6 +5163,68 @@ CLAUDE_ROUTE_VARS = ("ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_AP
     for suffix in ("", "_NAME", "_DESCRIPTION", "_SUPPORTED_CAPABILITIES"))
 
 
+# Shared configuration a config-dir account (claude_home) links from ~/.claude: files and folders as they are, and the
+# entries of these folders one by one, so Claude Code's own `synced` entry (skills and plugins of the signed-in
+# claude.ai account) stays the account's.
+CLAUDE_HOME_SHARED = ("CLAUDE.md", "settings.json", "settings.local.json", "keybindings.json", "rules", "hooks", "agents",
+                      "commands")
+CLAUDE_HOME_SHARED_DIRS = ("skills", "plugins")
+
+
+def claude_home(acc):
+    """The config dir of an account whose auth kind is claude-config-dir (`config_dir`, same as its `dir`): Claude Code
+    runs with CLAUDE_CONFIG_DIR there, so its login (.credentials.json, .claude.json), transcripts (projects), history,
+    todos, telemetry and backups never touch ~/.claude, which may hold somebody else's login (2026-12-17: the lab
+    server). Only configuration is linked in from ~/.claude (CLAUDE_HOME_SHARED*), rebuilt on every call: links only.
+    None for every other account."""
+    home = (acc or {}).get("config_dir")
+    if not home:
+        return None
+    base = os.path.join(HOME, ".claude")
+    os.makedirs(home, mode=0o700, exist_ok=True)
+    os.makedirs(os.path.join(home, "projects"), exist_ok=True)
+
+    def link(path, target):
+        if os.path.islink(path):
+            if os.readlink(path) == target:
+                return
+            os.unlink(path)
+        elif os.path.exists(path):
+            return  # something real that Claude Code wrote here: leave it
+        os.symlink(target, path)
+
+    for name in CLAUDE_HOME_SHARED:
+        path, target = os.path.join(home, name), os.path.join(base, name)
+        if os.path.exists(target):
+            link(path, target)
+        elif os.path.islink(path):
+            os.unlink(path)
+    for sub in CLAUDE_HOME_SHARED_DIRS:
+        folder = os.path.join(home, sub)
+        if os.path.islink(folder):
+            os.unlink(folder)
+        os.makedirs(folder, exist_ok=True)
+        src = os.path.join(base, sub)
+        wanted = {name: os.path.join(src, name) for name in (os.listdir(src) if os.path.isdir(src) else [])
+                  if name != "synced"}
+        for name, target in wanted.items():
+            link(os.path.join(folder, name), target)
+        for name in os.listdir(folder):
+            path = os.path.join(folder, name)
+            if name not in wanted and os.path.islink(path):
+                os.unlink(path)
+    return home
+
+
+def claude_project_roots():
+    """Where transcripts are: ~/.claude/projects, then the `projects` of every account with its own config dir."""
+    roots = [CLAUDE_PROJECTS]
+    for acc in claude_accounts():
+        if acc.get("config_dir"):
+            roots.append(os.path.join(acc["config_dir"], "projects"))
+    return roots
+
+
 def claude_gateway(acc):
     gw = (acc or {}).get("gateway")
     return gw if isinstance(gw, dict) and gw.get("base_url") and gw.get("model") else None
@@ -5316,7 +5378,10 @@ def claude_env(account_id=None):
     if claude_gateway(acc):
         env.update(gateway_env(acc, env))
         return env
-    if acc.get("dir"):
+    home = claude_home(acc)
+    if home:
+        env["CLAUDE_CONFIG_DIR"] = home
+    elif acc.get("dir"):
         env["CLAUDE_SECURESTORAGE_CONFIG_DIR"] = acc["dir"]
     token = claude_token(acc)
     if token:
@@ -5477,9 +5542,12 @@ CLAUDE_AS_AGY = {"AskUserQuestion": "ask_question", "TodoWrite": "update_steps"}
 CLAUDE_TODO_STATUS = {"pending": "pending", "in_progress": "in_progress", "completed": "done"}
 
 
-def claude_project_dir(cwd):
-    """Claude Code's folder for a working directory: the real path with every other character a dash."""
-    return os.path.join(CLAUDE_PROJECTS, re.sub(r"[^A-Za-z0-9]", "-", os.path.realpath(cwd or HOME)))
+def claude_project_dir(cwd, account=None):
+    """Claude Code's folder for a working directory: the real path with every other character a dash, under the
+    projects of `account` (an id or the account; the default account when None), see claude_project_roots."""
+    acc = claude_account_find(account)
+    root = os.path.join(acc["config_dir"], "projects") if acc and acc.get("config_dir") else CLAUDE_PROJECTS
+    return os.path.join(root, re.sub(r"[^A-Za-z0-9]", "-", os.path.realpath(cwd or HOME)))
 
 
 def iso_seconds(text):
@@ -5689,17 +5757,18 @@ class ClaudeSession(Session):
     def db_path(self):
         if self._path and os.path.exists(self._path):
             return self._path
-        path = os.path.join(claude_project_dir(self.cwd), self.id + ".jsonl")
+        path = os.path.join(claude_project_dir(self.cwd, self.account), self.id + ".jsonl")
         if not os.path.exists(path):
-            hits = [p for p in (os.path.join(CLAUDE_PROJECTS, d, self.id + ".jsonl") for d in self._dirs()) if os.path.exists(p)]
+            hits = [p for p in (os.path.join(root, d, self.id + ".jsonl") for root in claude_project_roots()
+                                for d in self._dirs(root)) if os.path.exists(p)]
             path = hits[0] if hits else path
         self._path = path
         return path
 
     @staticmethod
-    def _dirs():
+    def _dirs(root=None):
         try:
-            return os.listdir(CLAUDE_PROJECTS)
+            return os.listdir(root or CLAUDE_PROJECTS)
         except OSError:
             return []
 
@@ -6998,11 +7067,12 @@ def claude_session_of(tool_use_id):
     transcripts written in the last 15 minutes are looked at, newest first, each from its last 1 MB."""
     needle, cutoff = tool_use_id.encode(), time.time() - 900
     files = []
-    for path in glob.glob(os.path.join(CLAUDE_PROJECTS, "*", "*.jsonl")):
-        with contextlib.suppress(OSError):
-            mtime = os.path.getmtime(path)
-            if mtime >= cutoff:
-                files.append((mtime, path))
+    for root in claude_project_roots():
+        for path in glob.glob(os.path.join(root, "*", "*.jsonl")):
+            with contextlib.suppress(OSError):
+                mtime = os.path.getmtime(path)
+                if mtime >= cutoff:
+                    files.append((mtime, path))
     for _, path in sorted(files, reverse=True):
         with contextlib.suppress(OSError), open(path, "rb") as f:
             f.seek(0, os.SEEK_END)
@@ -10957,7 +11027,7 @@ class Store:
         if not worktree_restore:
             os.makedirs(cwd, exist_ok=True)
         aid = claude_account_by_id(engine or meta.get("account"))["id"]
-        moving.unpack(blob, claude_project_dir(cwd), sid, cwd)
+        moving.unpack(blob, claude_project_dir(cwd, aid), sid, cwd)
         with self.lock:
             entry = {"cwd": cwd, "created": meta.get("created") or now()}
             if aid != "claude-code":

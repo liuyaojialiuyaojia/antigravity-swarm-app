@@ -52,6 +52,7 @@ SCRUB_ENV_EXACT = frozenset({
     "CLAUDE_EFFORT",
     "CLAUDE_PID",
     "CLAUDE_SECURESTORAGE_CONFIG_DIR",
+    "CLAUDE_CONFIG_DIR",
     "CODEX_HOME",
     "CODEX_API_KEY",
     "CODEX_CONFIG",
@@ -419,6 +420,8 @@ def to_legacy_agy(acc):
 
 
 GATEWAY_KIND = "anthropic-gateway"
+# A Claude login that keeps every file of Claude Code's to itself (CLAUDE_CONFIG_DIR = `dir`): see runner.claude_home.
+CONFIG_DIR_KIND = "claude-config-dir"
 GATEWAY_KEYS = ("base_url", "key_env", "model", "context")
 
 
@@ -444,6 +447,8 @@ def to_legacy_claude(acc):
         "dir": acc["auth"].get("dir"),
         "default": acc["default"],
     }
+    if acc["auth"].get("kind") == CONFIG_DIR_KIND and acc["auth"].get("dir"):
+        out["config_dir"] = acc["auth"]["dir"]
     if acc["auth"].get("token_file"):
         out["token_file"] = acc["auth"]["token_file"]
     if acc["auth"].get("kind") == GATEWAY_KIND:
