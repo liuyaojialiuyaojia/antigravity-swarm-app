@@ -13653,6 +13653,26 @@ def claude_account(account=None):
     return out
 
 
+def claude_profile_email_from(raw):
+    """The account email in /api/oauth/profile's answer, or ""."""
+    account = raw.get("account") if isinstance(raw, dict) else None
+    email = account.get("email") if isinstance(account, dict) else None
+    return str(email or "").strip().lower()
+
+
+def claude_profile_email(access):
+    """Which Claude account a token belongs to, so the hub can match the same login across machines (the usage
+    endpoint does not say). Asked once per token; "" when Anthropic does not answer."""
+    req = urllib.request.Request("https://api.anthropic.com/api/oauth/profile", headers={
+        "Authorization": "Bearer " + access, "anthropic-beta": "oauth-2025-04-20",
+        "User-Agent": "claude-code/agentix-runner"})
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            return claude_profile_email_from(json.loads(r.read()))
+    except (OSError, ValueError):
+        return ""
+
+
 def claude_usage_fetch(acc, creds, error=None):
     """/api/oauth/usage for one account's credentials (or `error` without asking Anthropic).
     Cached 5 min and persisted across restarts; respects Retry-After on 429 and falls back to the
@@ -13745,10 +13765,12 @@ def claude_usage_fetch(acc, creds, error=None):
             return dict(base, error=err)
 
         now = time.time()
-        data = dict(base, limits=limits, facts=facts)
+        email = base["email"] or (cached or {}).get("email") or (last_good or {}).get("email") or claude_profile_email(access)
+        data = dict(base, email=email, note=base["note"] or email, limits=limits, facts=facts)
         if credits:
             data["credits"] = credits
-        CLAUDE_USAGE[aid] = {"token_fp": fp, "at": now, "data": data, "retry_at": 0, "error": None, "transient": False}
+        CLAUDE_USAGE[aid] = {"token_fp": fp, "at": now, "data": data, "retry_at": 0, "error": None, "transient": False,
+                             "email": email}
         _save_claude_usage_locked()
         return snapshot(data, now)
 

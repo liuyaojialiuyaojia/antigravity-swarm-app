@@ -183,6 +183,11 @@ class CodexEngineTests(unittest.TestCase):
         self.assertEqual(codex_engine.codex_facts({"credits": {"has_credits": False, "balance": "0"}}), [])
         self.assertEqual(codex_engine.codex_facts({"credits": {"unlimited": True}})[0]["value"], "unlimited")
 
+    def test_codex_identity_is_the_signed_in_email(self):
+        self.assertEqual(codex_engine.codex_identity({"email": " MarkLuka428@gmail.com "}), "markluka428@gmail.com")
+        self.assertEqual(codex_engine.codex_identity({}), "")
+        self.assertEqual(codex_engine.codex_identity(None), "")
+
     def test_codex_credits_marker(self):
         self.assertEqual(codex_engine.codex_credits({"credits": {"has_credits": True, "balance": "30903.08"}}),
                          {"label": "30,903 credits", "balance": 30903.08})

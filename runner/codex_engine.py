@@ -686,6 +686,13 @@ def codex_credits(data):
     return {"label": "{:,.0f} credits".format(balance), "balance": balance}
 
 
+def codex_identity(data):
+    """The signed-in email ChatGPT's /wham/usage reports: how the hub tells one Codex login from another across
+    machines (a slot without an email in accounts.json would otherwise be keyed by its per-machine id)."""
+    email = data.get("email") if isinstance(data, dict) else None
+    return str(email or "").strip().lower()
+
+
 def codex_account_usage(acc, timeout=15):
     """Fetch ChatGPT /wham/usage for one Codex account with 5-minute cache and 429 backoff."""
     aid = acc.get("account_id") or acc.get("id") or "codex"
@@ -765,7 +772,9 @@ def codex_account_usage(acc, timeout=15):
         return dict(base_row, error="Codex quota unavailable: %s" % e)
 
     plan, limits = parse_codex_usage(data)
-    row = dict(base_row, plan=plan, limits=limits, facts=codex_facts(data), updated=int(now_t))
+    email = base_row["email"] or codex_identity(data)
+    row = dict(base_row, email=email, note=base_row["note"] or email, plan=plan, limits=limits, facts=codex_facts(data),
+               updated=int(now_t))
     credits = codex_credits(data)
     if credits:
         row["credits"] = credits

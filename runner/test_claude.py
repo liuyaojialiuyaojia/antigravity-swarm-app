@@ -1626,6 +1626,11 @@ class GatewayAccountTest(unittest.TestCase):
 
 
 class ClaudeFactsTest(unittest.TestCase):
+
+    def test_profile_email(self):
+        self.assertEqual(runner.claude_profile_email_from({"account": {"email": "Who@Example.com "}}), "who@example.com")
+        self.assertEqual(runner.claude_profile_email_from({"account": {}}), "")
+        self.assertEqual(runner.claude_profile_email_from(None), "")
     def test_extra_usage_rows(self):
         self.assertEqual(runner.claude_facts({}), [])
         self.assertEqual(runner.claude_facts({"extra_usage": {"is_enabled": False}})[0]["value"], "off")
