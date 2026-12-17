@@ -959,7 +959,7 @@ class KeepVersionTest(unittest.TestCase):
     def test_no_pin_updates(self):
         line, calls = self.run_with("")
         self.assertEqual(calls, ["update"])
-        self.assertEqual(line, "Version: ")
+        self.assertEqual(line, "Version:")
 
     def test_pin_elsewhere_installs_it(self):
         line, calls = self.run_with("2.1.351")
