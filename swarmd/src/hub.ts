@@ -433,11 +433,11 @@ export class Hub implements DurableObject {
   /** Builds the sidebar session list from Board's authoritative pin tree, enriched with live runner summaries and Mirror fallback. */
   private buildSessionList(runnerLists: any[], answered: string[], head: number): Row {
     const summaryById = new Map<string, Row>();
-    for (const list of runnerLists) {
+    for (const [i, list] of runnerLists.entries()) {
       if (!Array.isArray(list?.sessions)) continue;
       for (const row of list.sessions) {
         const id = typeof row?.id === "string" ? row.id : "";
-        if (id && !summaryById.has(id)) summaryById.set(id, row);
+        if (id && !summaryById.has(id)) summaryById.set(id, { ...row, machine: answered[i] });
       }
     }
     for (const [id, sum] of this.mirror.allSummaries(answered)) {
@@ -472,6 +472,7 @@ export class Hub implements DurableObject {
         id: sid,
         title: String(base.title || a.display_name || a.name),
         cwd: base.cwd ?? a.cwd ?? "~/workspace",
+        machine: base.machine ?? (a.machine ? String(a.machine) : null),
         source: base.source ?? (String(a.engine || "").startsWith("claude") ? "claude" : String(a.engine || "").startsWith("codex") ? "codex" : "cli"),
         working,
         pose: base.pose ?? (working ? "working" : "idle"),
@@ -720,6 +721,8 @@ export class Hub implements DurableObject {
       const answers = await this.askAll("GET", "/v1/processes");
       return json({ machines: answers.map(([machine, a]) => ({ ...a, machine })) });
     }
+    // The machines a new conversation can start on, online or not.
+    if (request.method === "GET" && parts.length === 1 && parts[0] === "machines") return json({ machines: this.machineList() });
     if (request.method === "POST" && parts.length === 1 && parts[0] === "reports") return this.report(request, url, copied);
     if (request.method === "GET" && parts.length === 1 && parts[0] === "events") return this.feed(request, url);
     if (request.method === "GET" && parts.length === 1 && parts[0] === "search") {
@@ -757,14 +760,23 @@ export class Hub implements DurableObject {
     }
     let sent: Uint8Array = request.body ? new Uint8Array(await request.arrayBuffer()) : new Uint8Array();
     if (request.method === "POST" && parts.length === 1 && parts[0] === "sessions") {
-      // Every new conversation starts in the default cloud machine's ~/workspace, ignoring any cwd from older app builds.
+      // A new conversation starts on the machine the app named (`machine`), else the usual choice (newSocket), in
+      // the folder the app named (`cwd`, expanded by the runner), else ~/workspace.
       let body: Record<string, unknown> = {};
       try {
         const parsed = JSON.parse(new TextDecoder().decode(sent) || "{}");
         if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) body = parsed;
       } catch { /* fall through to runner validation */ }
-      socket = this.newSocket() ?? socket;
-      const rewritten = new TextEncoder().encode(JSON.stringify({ ...body, cwd: "~/workspace" }));
+      const { machine: wanted, ...forwarded } = body;
+      if (typeof wanted === "string" && wanted) {
+        const named = this.live(wanted);
+        if (!named) return json({ error: `machine ${wanted} is offline` }, 503);
+        socket = named;
+      } else {
+        socket = this.newSocket() ?? socket;
+      }
+      const cwd = typeof body.cwd === "string" && body.cwd ? body.cwd : "~/workspace";
+      const rewritten = new TextEncoder().encode(JSON.stringify({ ...forwarded, cwd }));
       const response = await this.carry(socket, "POST", url.pathname + url.search, request.headers.get("Content-Type") || "application/json", rewritten, copied);
       if (response.ok) {
         const machine = this.ctx.getTags(socket)[0];
@@ -779,7 +791,7 @@ export class Hub implements DurableObject {
               : (made.session.engine === "claude" ? "claude-code" : made.session.engine === "codex" ? "codex" : "antigravity");
             const adopted = this.board.adopt(machine, {
               session_id: sid,
-              cwd: "~/workspace",
+              cwd,
               engine: rawEng,
               model: typeof made.session.model === "string" ? made.session.model : "",
               pin: "toplevel",
@@ -797,13 +809,22 @@ export class Hub implements DurableObject {
     }
     const carry = (to: WebSocket, path = url.pathname + url.search) => this.carry(to, request.method, path, request.headers.get("Content-Type"), sent, copied);
     if (request.method === "GET" && parts.length === 1 && parts[0] === "meta") {
-      // Meta comes solely from the default cloud machine; no folder list is offered for new conversations.
-      const target = this.newSocket() ?? socket;
+      // Meta from the machine the app asks about (`?machine=`), else from where a new conversation would start;
+      // `folders` are that machine's own (~/.config/agentix/folders on it).
+      const wanted = url.searchParams.get("machine");
+      let target: WebSocket;
+      if (wanted) {
+        const named = this.live(wanted);
+        if (!named) return json({ error: `machine ${wanted} is offline` }, 503);
+        target = named;
+      } else {
+        target = this.newSocket() ?? socket;
+      }
       const answer = await carry(target);
       if (!answer.ok) return answer;
       const meta: any = await answer.json();
       meta.machine = this.ctx.getTags(target)[0];
-      meta.folders = [];
+      meta.folders = Array.isArray(meta.folders) ? meta.folders : [];
       return json(meta);
     }
     if (request.method !== "GET" || parts.length !== 1 || parts[0] !== "sessions") return carry(socket);
@@ -919,6 +940,19 @@ export class Hub implements DurableObject {
       }
     }
     return json(merged);
+  }
+
+  /** Every machine known (mirrored conversations or a connected runner): the default first, then by name. */
+  private machineList(): { name: string; online: boolean; default: boolean; always_on: boolean; last: boolean }[] {
+    const def = this.appState.defaultMachine();
+    const last = this.appState.lastMachine();
+    const names = [...new Set([...this.mirror.machines(), ...this.runners().map((ws) => this.ctx.getTags(ws)[0])])];
+    const rows = names.map((name) => {
+      const ws = this.live(name);
+      const st = ws ? this.state(ws) : {} as RunnerState;
+      return { name, online: !!ws, default: name === def || Boolean(st.default), always_on: Boolean(st.always_on), last: name === last };
+    });
+    return rows.sort((a, b) => (a.default === b.default ? a.name.localeCompare(b.name) : a.default ? -1 : 1));
   }
 
   /** Each online runner, named: the machines that stay on (their hello said `always_on`) first, and among either kind

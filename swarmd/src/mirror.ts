@@ -172,7 +172,7 @@ export class Mirror {
       .filter((r) => !except.includes(r.machine));
     for (const r of rows) {
       const { asking_workers: _, pinned_workers: _p, ...summary } = JSON.parse(r.summary);
-      out.set(String(r.id), summary);
+      out.set(String(r.id), { ...summary, machine: String(r.machine) });
     }
     return out;
   }

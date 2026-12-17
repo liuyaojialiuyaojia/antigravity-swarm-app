@@ -1711,6 +1711,30 @@ class SwarmdMediaTest(_SwarmdHTTPTestBase):
             time.sleep(0.05)
         self.assertTrue(any(m == "session/prompt" for m, _ in self.acp_calls))
 
+    def test_meta_reports_folders_from_config_file(self):
+        home = os.path.join(self.root, "home")
+        os.makedirs(os.path.join(home, ".config", "agentix"))
+        os.makedirs(os.path.join(home, "Research", "paper"))
+        os.makedirs(os.path.join(home, "Documents"))
+        abs_dir = os.path.join(self.root, "abs folder")
+        os.makedirs(abs_dir)
+        with mock.patch.object(runner, "HOME", home):
+            # Without the file: ~/workspace only (listed even though it does not exist here).
+            code, _, raw = self.request("GET", "/v1/meta")
+            self.assertEqual(code, 200)
+            self.assertEqual(json.loads(raw)["folders"], [{"path": "~/workspace", "name": "workspace"}])
+            with open(os.path.join(home, ".config", "agentix", "folders"), "w") as f:
+                f.write("# my folders\n\n~/Research/paper\nNotes = ~/Documents\n~/missing\n"
+                        f"Abs = {abs_dir}\n~/workspace\n")
+            code, _, raw = self.request("GET", "/v1/meta")
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(raw)["folders"], [
+            {"path": "~/workspace", "name": "workspace"},
+            {"path": "~/Research/paper", "name": "paper"},
+            {"path": "~/Documents", "name": "Notes"},
+            {"path": abs_dir, "name": "Abs"},
+        ])
+
     def test_two_explicitly_queued_messages_dispatch_one_by_one_and_meta_reports_steering(self):
         # /v1/meta reports the current steering setting so the app predicts queue vs steer accurately.
         code, _, raw = self.request("GET", "/v1/meta")

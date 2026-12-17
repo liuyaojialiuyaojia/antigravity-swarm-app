@@ -115,18 +115,18 @@ function makeHub(env: Record<string, unknown> = {}) {
 }
 
 describe("Hub /v1/sessions and /v1/meta", () => {
-  it("POST /v1/sessions always routes to the default cloud runner with cwd ~ (including legacy app cwd values)", async () => {
+  it("POST /v1/sessions routes to the default cloud runner and forwards cwd as given (~/workspace when absent)", async () => {
     const { hub, requests, connectRunner } = makeHub();
     connectRunner("mac", { always_on: false, default: false }, () => ({ body: { session: { id: "mac-s" } } }));
     connectRunner("cloud", { always_on: true, default: true }, (req) => ({ body: { session: { id: "cloud-s" }, seen: JSON.parse(req.body || "{}") } }));
 
-    for (const payload of [
-      { text: "hello" },
-      { text: "empty cwd", cwd: "" },
-      { text: "tilde cwd", cwd: "~" },
-      { text: "legacy mac folder", cwd: "mac:~/Projects/infra" },
-      { text: "legacy abs path", cwd: "/Users/ada/Projects/infra" },
-    ]) {
+    for (const [payload, cwd] of [
+      [{ text: "hello" }, "~/workspace"],
+      [{ text: "empty cwd", cwd: "" }, "~/workspace"],
+      [{ text: "tilde cwd", cwd: "~" }, "~"],
+      [{ text: "named folder", cwd: "~/Research/paper" }, "~/Research/paper"],
+      [{ text: "abs path", cwd: "/Users/ada/Projects/infra" }, "/Users/ada/Projects/infra"],
+    ] as [Record<string, unknown>, string][]) {
       const res = await hub.fetch(new Request("https://hub.test/v1/sessions", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -135,9 +135,40 @@ describe("Hub /v1/sessions and /v1/meta", () => {
       expect(res.status).toBe(200);
       const data: any = await res.json();
       expect(data.session.id).toBe("cloud-s");
-      expect(data.seen).toMatchObject({ text: payload.text, cwd: "~/workspace" });
+      expect(data.seen).toEqual({ text: payload.text, cwd });
     }
     expect(requests.filter((r) => r.path === "/v1/sessions").every((r) => r.machine === "cloud")).toBe(true);
+  });
+
+  it("POST /v1/sessions with machine routes to that machine and strips machine from the body", async () => {
+    const { hub, requests, connectRunner } = makeHub();
+    connectRunner("mac", { always_on: false, default: false }, (req) => ({ body: { session: { id: "mac-s" }, seen: JSON.parse(req.body || "{}") } }));
+    connectRunner("cloud", { always_on: true, default: true }, () => ({ body: { session: { id: "cloud-s" } } }));
+    const res = await hub.fetch(new Request("https://hub.test/v1/sessions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text: "on the mac", machine: "mac", cwd: "~/Documents" }),
+    }));
+    expect(res.status).toBe(200);
+    const data: any = await res.json();
+    expect(data.session.id).toBe("mac-s");
+    expect(data.seen).toEqual({ text: "on the mac", cwd: "~/Documents" });
+    const sessionReqs = requests.filter((r) => r.path === "/v1/sessions");
+    expect(sessionReqs).toHaveLength(1);
+    expect(sessionReqs[0].machine).toBe("mac");
+  });
+
+  it("POST /v1/sessions with an offline machine answers 503 without contacting any runner", async () => {
+    const { hub, requests, connectRunner } = makeHub();
+    connectRunner("cloud", { always_on: true, default: true }, () => ({ body: { session: { id: "cloud-s" } } }));
+    const res = await hub.fetch(new Request("https://hub.test/v1/sessions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text: "hi", machine: "mac" }),
+    }));
+    expect(res.status).toBe(503);
+    expect(await res.json()).toEqual({ error: "machine mac is offline" });
+    expect(requests.filter((r) => r.path === "/v1/sessions")).toHaveLength(0);
   });
 
   it("POST /v1/sessions still targets the default machine during on_demand fallback", async () => {
@@ -150,7 +181,7 @@ describe("Hub /v1/sessions and /v1/meta", () => {
     const res = await hub.fetch(new Request("https://hub.test/v1/sessions", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ text: "fallback chat", cwd: "mac:~/Projects/infra" }),
+      body: JSON.stringify({ text: "fallback chat" }),
     }));
     expect(res.status).toBe(200);
     const created: any = await res.json();
@@ -193,22 +224,63 @@ describe("Hub /v1/sessions and /v1/meta", () => {
     expect(list.agents?.["cloud-new-1"]).toBe(created.agent);
   });
 
-  it("GET /v1/meta queries only the default cloud machine and returns empty folders", async () => {
+  it("GET /v1/meta asks the default cloud machine, or the machine named by ?machine=, and returns its folders", async () => {
     const { hub, requests, connectRunner } = makeHub();
     connectRunner("mac", { always_on: false, default: false }, () => ({
-      body: { models: ["mac-m"], folders: [{ path: "~/Projects/infra", name: "infra", mtime: 1 }] },
+      body: { models: ["mac-m"], folders: [{ path: "~/workspace", name: "workspace" }, { path: "~/Documents", name: "Documents" }] },
     }));
     connectRunner("cloud", { always_on: true, default: true }, () => ({
-      body: { models: ["cloud-m"], folders: [{ path: "~/Projects/infra", name: "infra", mtime: 2 }] },
+      body: { models: ["cloud-m"], folders: [{ path: "~/workspace", name: "workspace" }] },
     }));
 
     const res = await hub.fetch(new Request("https://hub.test/v1/meta"));
     expect(res.status).toBe(200);
-    const meta: any = await res.json();
-    expect(meta).toEqual({ models: ["cloud-m"], machine: "cloud", folders: [] });
-    const metaReqs = requests.filter((r) => r.path === "/v1/meta");
+    expect(await res.json()).toEqual({ models: ["cloud-m"], machine: "cloud", folders: [{ path: "~/workspace", name: "workspace" }] });
+    let metaReqs = requests.filter((r) => r.path === "/v1/meta");
     expect(metaReqs).toHaveLength(1);
     expect(metaReqs[0].machine).toBe("cloud");
+
+    const mac = await hub.fetch(new Request("https://hub.test/v1/meta?machine=mac"));
+    expect(mac.status).toBe(200);
+    expect(await mac.json()).toEqual({
+      models: ["mac-m"], machine: "mac",
+      folders: [{ path: "~/workspace", name: "workspace" }, { path: "~/Documents", name: "Documents" }],
+    });
+    metaReqs = requests.filter((r) => r.path.startsWith("/v1/meta"));
+    expect(metaReqs.map((r) => r.machine)).toEqual(["cloud", "mac"]);
+
+    const offline = await hub.fetch(new Request("https://hub.test/v1/meta?machine=gone"));
+    expect(offline.status).toBe(503);
+    expect(await offline.json()).toEqual({ error: "machine gone is offline" });
+    expect(requests.filter((r) => r.path.startsWith("/v1/meta"))).toHaveLength(2);
+  });
+
+  it("GET /v1/meta defaults folders to [] when the runner sends none", async () => {
+    const { hub, connectRunner } = makeHub();
+    connectRunner("cloud", { always_on: true, default: true }, () => ({ body: { models: ["cloud-m"] } }));
+    const res = await hub.fetch(new Request("https://hub.test/v1/meta"));
+    expect(await res.json()).toEqual({ models: ["cloud-m"], machine: "cloud", folders: [] });
+  });
+
+  it("GET /v1/machines lists connected machines, default first, with online/always_on/last", async () => {
+    const { hub, connectRunner, sockets } = makeHub();
+    connectRunner("zeta", { always_on: false, default: false }, () => ({ body: {} }));
+    connectRunner("mac", { always_on: false, default: false }, (req) => ({ body: req.path === "/v1/sessions" ? { session: { id: "mac-s" } } : {} }));
+    connectRunner("cloud", { always_on: true, default: true }, () => ({ body: {} }));
+    const made = await hub.fetch(new Request("https://hub.test/v1/sessions", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text: "x", machine: "mac", agent: "someone" }),
+    }));
+    expect(made.status).toBe(200);
+    // zeta goes away: it is still known only while connected or mirrored, so it drops out of the list.
+    sockets.find((s) => s.tags[0] === "zeta")!.ws.close();
+    const res = await hub.fetch(new Request("https://hub.test/v1/machines"));
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({
+      machines: [
+        { name: "cloud", online: true, default: true, always_on: true, last: false },
+        { name: "mac", online: true, default: false, always_on: false, last: true },
+      ],
+    });
   });
 });
 
@@ -814,6 +886,35 @@ describe("Hub offline mirror fallback and organize (app-bugs#304)", () => {
 
     list = await (await hub.fetch(new Request("https://hub.test/v1/sessions?v=2"))).json();
     expect(list.sessions).toEqual([]);
+  });
+
+  it("every session row carries its machine (runner rows and mirrored rows), and /v1/machines lists mirrored machines offline", async () => {
+    const { hub, connectRunner } = makeHub();
+    connectRunner("cloud", { always_on: true, default: true }, (req) => {
+      if (req.method === "POST" && req.path === "/v1/sessions") return { body: { session: { id: "S-LIVE", engine: "claude" } } };
+      if (req.path === "/v1/sessions" || req.path.startsWith("/v1/sessions?")) {
+        return { body: { boot: "c1", seq: 1, sessions: [{ id: "S-LIVE", title: "Live", updated: 2000 }], archived: [] } };
+      }
+      return { status: 404, body: { error: "not found" } };
+    });
+    await seedMirrored(hub, "work-mac", "S-OFF", { title: "Offline" });
+    expect((await hub.fetch(new Request("https://hub.test/v1/sessions", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text: "hi" }),
+    }))).status).toBe(200);
+    expect((await hub.fetch(new Request("https://hub.test/v1/sessions/S-OFF/organize", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ pin: "toplevel" }),
+    }))).status).toBe(200);
+
+    const list: any = await (await hub.fetch(new Request("https://hub.test/v1/sessions?v=2"))).json();
+    const byId = Object.fromEntries(list.sessions.map((r: any) => [r.id, r]));
+    expect(byId["S-LIVE"]).toMatchObject({ title: "Live", machine: "cloud" });
+    expect(byId["S-OFF"]).toMatchObject({ title: "Offline", machine: "work-mac" });
+
+    const machines: any = await (await hub.fetch(new Request("https://hub.test/v1/machines"))).json();
+    expect(machines.machines).toEqual([
+      { name: "cloud", online: true, default: true, always_on: true, last: true },
+      { name: "work-mac", online: false, default: false, always_on: false, last: false },
+    ]);
   });
 
   it("excludes unpinned retired sessions from pin sidebar while still allowing direct Mirror reads", async () => {

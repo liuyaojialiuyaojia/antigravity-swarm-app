@@ -695,6 +695,29 @@ def _expand_home(p):
     return os.path.expanduser(p)
 
 
+def app_folders():
+    """The folders the app offers for a new conversation on this machine: ~/workspace first, then the lines of
+    ~/.config/agentix/folders (`path` or `name = path`; blank lines and `#` comments skipped) whose folder exists."""
+    out, seen = [{"path": "~/workspace", "name": "workspace"}], {"~/workspace"}
+    try:
+        with open(os.path.join(HOME, ".config", "agentix", "folders"), encoding="utf-8") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        lines = []
+    for line in lines:
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        name, sep, path = line.partition("=")
+        name, path = (name.strip(), path.strip()) if sep else ("", line)
+        path = path.rstrip("/") or path
+        if not path or path in seen or not os.path.isdir(_expand_home(path)):
+            continue
+        seen.add(path)
+        out.append({"path": path, "name": name or os.path.basename(path) or path})
+    return out
+
+
 def _parse_worktree_cwd(cwd):
     if not cwd or _worktrees is None:
         return None
@@ -15001,7 +15024,8 @@ class Handler(BaseHTTPRequestHandler):
                                         "agyEngines": agy_engines_meta(),
                                         "codexEngines": codex_engines_meta(),
                                         "engines": all_engines_meta(),
-                                        "steering": steering()})
+                                        "steering": steering(),
+                                        "folders": app_folders()})
             if parts == ["v1", "control"]:
                 return self._json(200, control())
             if parts == ["v1", "usage"]:
