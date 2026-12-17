@@ -68,6 +68,7 @@ ROOTS = (
     ".claude/CLAUDE.md", ".claude/rules/", ".claude/settings.json", ".claude/keybindings.json", ".claude/hooks/", ".claude/skills/", ".claude/agents/",
     ".claude/commands/",
     ".codex/rules/",
+    "skills/",  # the board's skill library (library.py)
 )
 # In containers (AGENTIX_INSTANCE set), bootstrap.py reconciles Antigravity plugins, their hooks,
 # skills.json, config.json plugin switches and CLIs from the `environment` config. Non-container machines

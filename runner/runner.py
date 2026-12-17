@@ -129,6 +129,7 @@ import gitsync
 import pluginstats
 import processes
 import wiki
+import library
 import tools
 import moving
 import state as r2state
@@ -1430,6 +1431,8 @@ class Acp:
             if self.handing_off():
                 raise AcpDetached("%s handed to the next runner" % method)
             raise AcpError("agy is not ready")
+        if method in ("session/new", "session/load", "session/resume"):
+            link_board_skills()
         if method in ("session/new", "session/load", "session/resume") and self.kind in ("agy", "claude"):
             # Gateway hosts already load their own unfiltered Wiki via gateway_home.
             gateway = self.kind == "claude" and claude_gateway(claude_account_find(self.account))
@@ -5229,6 +5232,13 @@ def claude_home(acc):
         src = os.path.join(base, sub)
         wanted = {name: os.path.join(src, name) for name in (os.listdir(src) if os.path.isdir(src) else [])
                   if name != "synced"}
+        if sub == "skills":
+            # The board's skills point at the library and the role skills themselves, never through ~/.claude,
+            # which on the lab server is somebody else's and holds none of the user's skills.
+            for name in list(wanted):
+                if library.is_ours(HOME, wanted[name]):
+                    wanted[name] = os.readlink(wanted[name])
+            wanted.update({name: str(library.root(HOME) / name) for name in library.names(HOME)})
         for name, target in wanted.items():
             link(os.path.join(folder, name), target)
         for name in os.listdir(folder):
@@ -5236,6 +5246,24 @@ def claude_home(acc):
             if name not in wanted and os.path.islink(path):
                 os.unlink(path)
     return home
+
+
+def link_board_skills():
+    """Link the skill library (library.py) into each engine's skill folder before a session starts. Claude Code's
+    ~/.claude/skills only where an account runs on ~/.claude: a config-dir account gets them from claude_home, and
+    ~/.claude may hold somebody else's login (the lab server)."""
+    folders = [".codex/skills", ".gemini/config/skills"]
+    accounts = [acc for acc in claude_accounts() if not claude_gateway(acc)]
+    if any(not acc.get("config_dir") for acc in accounts):
+        folders.append(".claude/skills")
+    try:
+        for note in library.link(HOME, folders):
+            log("skills:", note)
+        for acc in accounts:
+            if acc.get("config_dir"):
+                claude_home(acc)
+    except OSError as e:
+        log("skills: could not link the library:", e)
 
 
 def claude_project_roots():
@@ -15413,6 +15441,7 @@ def main():
         r2state.start(STORE, register_signal=False)
         link.start()
         shared.start()
+        link_board_skills()  # again before every session, as the library may change on another machine
         threading.Thread(target=_claude_oauth_keepalive, daemon=True, name="claude-oauth-keepalive").start()
         if os.path.exists(os.path.join(HOME, ".config", "agentix", "runner.key")):
             global PUSH_VIA_SWARMD

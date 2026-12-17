@@ -875,6 +875,28 @@ class ConfigDirAccountTest(unittest.TestCase):
     """An account of auth kind claude-config-dir keeps every file of Claude Code's in its own folder; only the
     configuration of ~/.claude is linked in (2026-12-17: the lab server, whose ~/.claude holds another login)."""
 
+    def test_config_dir_account_gets_the_skill_library_directly(self):
+        with tempfile.TemporaryDirectory() as t:
+            home = os.path.realpath(t)
+            base = os.path.join(home, ".claude")
+            roles = os.path.join(home, ".local/share/agentix/skills")
+            for d in (os.path.join(base, "skills", "theirs"), os.path.join(roles, "worker"),
+                      os.path.join(home, "skills", "paper-writing")):
+                os.makedirs(d)
+            for d in (os.path.join(roles, "worker"), os.path.join(home, "skills", "paper-writing")):
+                with open(os.path.join(d, "SKILL.md"), "w") as f:
+                    f.write("---\nname: x\ndescription: x\n---\n")
+            os.symlink(os.path.join(roles, "worker"), os.path.join(base, "skills", "worker"))
+            slot = os.path.join(home, "slot")
+            with mock.patch.object(runner, "HOME", home):
+                runner.claude_home({"config_dir": slot})
+            skills = os.path.join(slot, "skills")
+            self.assertEqual(sorted(os.listdir(skills)), ["paper-writing", "theirs", "worker"])
+            # The board's skills skip ~/.claude: the library's and the role skills' own folders.
+            self.assertEqual(os.readlink(os.path.join(skills, "paper-writing")), os.path.join(home, "skills", "paper-writing"))
+            self.assertEqual(os.readlink(os.path.join(skills, "worker")), os.path.join(roles, "worker"))
+            self.assertEqual(os.readlink(os.path.join(skills, "theirs")), os.path.join(base, "skills", "theirs"))
+
     def test_config_dir_account_is_isolated(self):
         with tempfile.TemporaryDirectory() as t:
             tmp = os.path.realpath(t)
