@@ -5,6 +5,7 @@ import json
 import shutil
 import os
 from pathlib import Path
+import re
 import socket
 import subprocess
 import sys
@@ -913,7 +914,8 @@ class ConfigDirAccountTest(unittest.TestCase):
                 self.assertFalse(os.path.islink(os.path.join(slot, "projects")))
                 self.assertEqual(runner.claude_project_roots(), [os.path.join(base, "projects"), os.path.join(slot, "projects")])
                 pdir = runner.claude_project_dir(os.path.join(tmp, "w"), "claude-code")
-                self.assertEqual(pdir, os.path.join(slot, "projects", os.path.join(tmp, "w").replace("/", "-")))
+                # Claude Code turns every non-alphanumeric character into "-" (mkdtemp names may hold "_").
+                self.assertEqual(pdir, os.path.join(slot, "projects", re.sub(r"[^A-Za-z0-9]", "-", os.path.join(tmp, "w"))))
                 self.assertEqual(runner.claude_project_dir(os.path.join(tmp, "w")), pdir)  # the default account
                 os.makedirs(pdir)
                 with open(os.path.join(pdir, "abc").rstrip() + ".jsonl", "w") as f:
