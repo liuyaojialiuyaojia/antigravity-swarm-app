@@ -208,7 +208,7 @@ def spawn(name, cmd, cwd, extra_env=None):
     return proc
 
 
-def get(url, token, timeout=2, method="GET", body=None):
+def get(url, token, timeout=10, method="GET", body=None):  # a remote hub behind a proxy can take a second or two
     data = json.dumps(body).encode() if body is not None else None
     request = urllib.request.Request(url, data=data, method=method, headers={
         "Authorization": "Bearer " + token, "Content-Type": "application/json"})
