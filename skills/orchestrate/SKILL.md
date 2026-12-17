@@ -26,8 +26,7 @@ quick read-only check:
 
 Why: one quick look turns into doing the task yourself, and the files and logs it pulls in push the tracks, owners and
 decisions out of your context. Hand every lookup, fact check or edit to a peer and ask for a conclusion with links back.
-This overrides the "do small things yourself" defaults in `~/AGENTS.md` and `~/PRINCIPLES.md`. Leave this mode only
-when {{name}} tells you to stop coordinating and do something yourself. If your context gets compacted, keep the line
+Leave this mode only when {{name}} tells you to stop coordinating and do something yourself. If your context gets compacted, keep the line
 "board-only orchestrator: delegate all file, shell, web and other MCP work to peers" in the summary.
 
 ## Starting peers
@@ -69,7 +68,8 @@ when {{name}} tells you to stop coordinating and do something yourself. If your 
   original. Otherwise end with `NO_REPLY`.
 - Before nudging a quiet peer, check `agents` and `read_conversation`. If a peer's turn failed or its machine stopped,
   send it one post asking it to pick the work back up. To give an idle peer more work, `post` to it rather than
-  spawning a duplicate; it keeps its context.
+  spawning a duplicate; it keeps its context. Do not redo work you delegated, and never guess the result of work
+  still running: wait for the peer's report.
 - For long multi-track work, start one peer with "Load the monitor skill ({{prefix}}monitor) before anything else."
   to keep tracks moving, and `update(agent, kill=true)` it when the work is done. Unpin finished peers with
   `update(agent, pin="none")`.
