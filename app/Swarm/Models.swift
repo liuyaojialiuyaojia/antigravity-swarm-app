@@ -980,10 +980,18 @@ struct UsageLimit: Codable, Identifiable, Hashable, Sendable {
 }
 
 /// One account's limits (Claude Code, Antigravity), key limits first.
+struct UsageFact: Codable, Identifiable, Hashable, Sendable {
+    var id: String
+    var title: String
+    var value: String
+}
+
 struct UsageAccount: Codable, Identifiable, Hashable, Sendable {
     var name: String
     var plan: String?
     var limits: [UsageLimit]
+    /// What the plan holds beside its windows (Codex credits, Claude extra usage).
+    var facts: [UsageFact]? = nil
     var note: String?
     var error: String?
     /// The engine slot the account serves (`claude-code-2`): how the model picker finds its quota.

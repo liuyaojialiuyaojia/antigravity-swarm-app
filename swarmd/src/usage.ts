@@ -22,6 +22,9 @@ export interface UsageAccount {
   email?: string | null;
   plan?: string | null;
   limits: UsageLimit[];
+  /** Rows beside the windows that a runner reads from the plan (Codex credits and reset credits,
+   *  Claude extra usage): passed through as the runner sent them. */
+  facts?: { id: string; title: string; value: string }[] | null;
   note?: string | null;
   error?: string | null;
   updated?: number;

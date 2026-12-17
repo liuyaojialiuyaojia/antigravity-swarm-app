@@ -13457,6 +13457,26 @@ def claude_limits(data):
     return limits
 
 
+def claude_facts(data):
+    """Beyond the windows: whether extra usage (paid credits past the plan) is on, and how much of
+    its monthly cap is used. Listed under the windows on the Usage page, never folded."""
+    extra = data.get("extra_usage") if isinstance(data.get("extra_usage"), dict) else {}
+    if not extra:
+        return []
+    if not extra.get("is_enabled"):
+        return [{"id": "extra_usage", "title": "Extra usage", "value": "off"}]
+    used = extra.get("utilization")
+    cap = extra.get("monthly_limit")
+    value = "on"
+    if isinstance(used, (int, float)):
+        value = "on, %d%% of the monthly cap used" % round(used)
+    elif cap:
+        value = "on, monthly cap %s" % cap
+    if extra.get("spend_limit_reached"):
+        value += ", cap reached"
+    return [{"id": "extra_usage", "title": "Extra usage", "value": value}]
+
+
 def iso_time(text):
     if not text:
         return None
@@ -13658,7 +13678,8 @@ def claude_usage_fetch(acc, creds, error=None):
             "User-Agent": "claude-code/agentix-runner"})
         try:
             with urllib.request.urlopen(req, timeout=15) as r:
-                limits = claude_limits(json.loads(r.read()))
+                raw = json.loads(r.read())
+                limits, facts = claude_limits(raw), claude_facts(raw)
         except urllib.error.HTTPError as e:
             now = time.time()
             err = "Claude usage answered %d" % e.code
@@ -13691,7 +13712,7 @@ def claude_usage_fetch(acc, creds, error=None):
             return dict(base, error=err)
 
         now = time.time()
-        data = dict(base, limits=limits)
+        data = dict(base, limits=limits, facts=facts)
         CLAUDE_USAGE[aid] = {"token_fp": fp, "at": now, "data": data, "retry_at": 0, "error": None, "transient": False}
         _save_claude_usage_locked()
         return snapshot(data, now)

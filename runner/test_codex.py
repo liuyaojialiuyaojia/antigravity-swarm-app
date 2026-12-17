@@ -172,6 +172,17 @@ class CodexEngineTests(unittest.TestCase):
             self.assertEqual(headless._extract_pct_summary("codex", limits)[:2], (None, pct))
         self.assertEqual(codex_engine.parse_codex_usage({"rate_limit": None})[1], [])
 
+    def test_codex_facts_list_credits_and_reset_credits(self):
+        facts = codex_engine.codex_facts({
+            "credits": {"has_credits": True, "unlimited": False, "balance": "30903.0874", "approx_local_messages": [7726]},
+            "rate_limit_reset_credits": {"available_count": 1, "applicable_available_count": 1},
+        })
+        self.assertEqual([f["id"] for f in facts], ["credits", "reset_credits"])
+        self.assertEqual(facts[0]["value"], "30,903 (~7,726 local messages)")
+        self.assertEqual(facts[1]["value"], "1")
+        self.assertEqual(codex_engine.codex_facts({"credits": {"has_credits": False, "balance": "0"}}), [])
+        self.assertEqual(codex_engine.codex_facts({"credits": {"unlimited": True}})[0]["value"], "unlimited")
+
     def test_commentary_survives_in_details_but_not_chat_after_steer_or_reload(self):
         def message(phase, text):
             return {"type": "response_item", "payload": {

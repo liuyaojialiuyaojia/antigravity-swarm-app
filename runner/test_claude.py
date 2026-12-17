@@ -1610,3 +1610,11 @@ class GatewayAccountTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 store.switch_claude_account(s, "claude-kimi")
         self.assertEqual(s.account, "claude-code")
+
+
+class ClaudeFactsTest(unittest.TestCase):
+    def test_extra_usage_rows(self):
+        self.assertEqual(runner.claude_facts({}), [])
+        self.assertEqual(runner.claude_facts({"extra_usage": {"is_enabled": False}})[0]["value"], "off")
+        on = runner.claude_facts({"extra_usage": {"is_enabled": True, "utilization": 12.4, "spend_limit_reached": True}})
+        self.assertEqual(on[0]["value"], "on, 12% of the monthly cap used, cap reached")

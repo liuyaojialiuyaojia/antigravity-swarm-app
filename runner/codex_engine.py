@@ -642,6 +642,33 @@ def parse_codex_usage(data):
     return plan, limits
 
 
+def codex_facts(data):
+    """What /wham/usage says beyond the two windows, as rows the Usage page lists under them: the
+    credit balance that carries a plan past its windows, and the reset credits that reopen a
+    window early. Nothing here is folded: these decide whether a full week still means "stop"."""
+    facts = []
+    credits = data.get("credits") if isinstance(data.get("credits"), dict) else {}
+    if credits.get("unlimited"):
+        facts.append({"id": "credits", "title": "Credits", "value": "unlimited"})
+    elif credits.get("has_credits") or credits.get("balance") not in (None, "", "0"):
+        try:
+            balance = float(credits.get("balance") or 0)
+        except (TypeError, ValueError):
+            balance = 0.0
+        value = "{:,.0f}".format(balance)
+        msgs = credits.get("approx_local_messages")
+        if isinstance(msgs, list) and msgs and isinstance(msgs[0], (int, float)):
+            value += " (~{:,.0f} local messages)".format(msgs[0])
+        if credits.get("overage_limit_reached"):
+            value += ", overage limit reached"
+        facts.append({"id": "credits", "title": "Credits", "value": value})
+    reset = data.get("rate_limit_reset_credits") if isinstance(data.get("rate_limit_reset_credits"), dict) else {}
+    n = reset.get("applicable_available_count", reset.get("available_count"))
+    if isinstance(n, (int, float)) and n > 0:
+        facts.append({"id": "reset_credits", "title": "Reset credits", "value": "%d" % n})
+    return facts
+
+
 def codex_account_usage(acc, timeout=15):
     """Fetch ChatGPT /wham/usage for one Codex account with 5-minute cache and 429 backoff."""
     aid = acc.get("account_id") or acc.get("id") or "codex"
@@ -721,7 +748,7 @@ def codex_account_usage(acc, timeout=15):
         return dict(base_row, error="Codex quota unavailable: %s" % e)
 
     plan, limits = parse_codex_usage(data)
-    row = dict(base_row, plan=plan, limits=limits, updated=int(now_t))
+    row = dict(base_row, plan=plan, limits=limits, facts=codex_facts(data), updated=int(now_t))
     with _USAGE_LOCK:
         _USAGE_CACHE[aid] = {"at": now_t, "backoff_until": 0, "row": row}
     return row

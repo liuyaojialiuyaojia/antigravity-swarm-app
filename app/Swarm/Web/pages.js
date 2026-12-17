@@ -1608,14 +1608,31 @@ ${when ? `<div class="efoot center">${when}</div>` : ""}
     const agents = get(`/v1/usage/agents?days=${days}`).then((u) => { S.agentUse[days] = u; S.agentUseError = null; }, (e) => { if (!S.agentUse[days]) S.agentUseError = e.message; });
     await Promise.all([accounts.then(() => S.tab === "usage" && render()), agents.then(() => S.tab === "usage" && render())]);
   }
-  // One tile per account: the limit with the least left, large, and the others in a line under it.
+  // Time left until a reset, for the window rows: "in 2h 10m", "in 4d 6h", "now".
+  function untilWords(t) {
+    if (!t) return "";
+    const sec = Math.round((toDate(t) - Date.now()) / 1000);
+    if (sec <= 30) return "now";
+    const d = Math.floor(sec / 86400), h = Math.floor((sec % 86400) / 3600), m = Math.floor((sec % 3600) / 60);
+    return "in " + (d ? `${d}d ${h}h` : h ? `${h}h ${m}m` : `${m}m`);
+  }
+  // One tile per account: the key limit with the least left, large, then every window the plan has
+  // (the user, 2026-12-17: the 5-hour windows and Antigravity's second pool decide when to switch
+  // engines, so none is folded), each with its reset time, and the plan's other facts (credits).
+  function limitRow(l) {
+    const left = Math.max(0, Math.min(1, l.remaining));
+    const when = l.reset ? `${esc(resetWords(l.reset).replace(/^Resets /, ""))} · ${untilWords(l.reset)}` : "";
+    return `<div class="ur${l.key ? " key" : ""}"><span class="ut">${esc(l.title)}</span><span class="ebar"><i style="width:${(left * 100).toFixed(1)}%;background:${quotaTint(left)}"></i></span><span class="up">${share(left)}</span><span class="uw">${when}</span></div>`;
+  }
   function accountTile(a) {
-    const lims = (a.limits || []).filter((l) => l.key && !l.disabled);
-    if (a.error || !lims.length) return `<div class="atile"><div class="an"><span class="en">${esc(a.name)}</span></div><div class="ae">${esc(a.error || "No limits")}</div></div>`;
-    const low = lims.reduce((m, l) => (l.remaining < m.remaining ? l : m));
+    const all = (a.limits || []).filter((l) => !l.disabled);
+    const head = `<div class="an"><span class="en">${esc(a.name)}</span><span class="al">${esc(a.plan || "")}</span></div>`;
+    if (a.error || !all.length) return `<div class="atile">${head}<div class="ae">${esc(a.error || "No limits")}</div></div>`;
+    const keys = all.filter((l) => l.key);
+    const low = (keys.length ? keys : all).reduce((m, l) => (l.remaining < m.remaining ? l : m));
     const left = Math.max(0, Math.min(1, low.remaining));
-    const others = lims.filter((l) => l !== low).map((l) => `${esc(l.title)} ${share(Math.max(0, l.remaining))}`).join(", ");
-    return `<div class="atile${a.stale ? " stale" : ""}"><div class="an"><span class="en">${esc(a.name)}</span><span class="al">${esc(low.title)}</span></div><div class="av">${share(left)}<small>left</small></div><span class="ebar"><i style="width:${(left * 100).toFixed(1)}%;background:${quotaTint(left)}"></i></span><div class="as">${esc(resetWords(low.reset) || a.plan || "")}</div>${others ? `<div class="as">${others}</div>` : ""}</div>`;
+    const facts = (a.facts || []).map((f) => `<div class="ur fact"><span class="ut">${esc(f.title)}</span><span class="uv">${esc(f.value)}</span></div>`).join("");
+    return `<div class="atile${a.stale ? " stale" : ""}">${head}<div class="av">${share(left)}<small>left · ${esc(low.title)}</small></div><span class="ebar"><i style="width:${(left * 100).toFixed(1)}%;background:${quotaTint(left)}"></i></span><div class="as">${esc(resetWords(low.reset))}</div><div class="ul">${all.map(limitRow).join("")}${facts}</div></div>`;
   }
   function usageAccounts() {
     const u = S.usage;
