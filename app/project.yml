@@ -2,7 +2,7 @@ name: Swarm
 options:
   bundleIdPrefix: com.example
   deploymentTarget:
-    iOS: "27.0"
+    iOS: "26.0"  # 2026-12-17: the user's iPhone is on iOS 26; iOS 27-only calls are guarded
   createIntermediateGroups: true
   developmentLanguage: en
 settings:
@@ -10,7 +10,7 @@ settings:
     CODE_SIGN_STYLE: Automatic
     SWIFT_VERSION: "6.0"
     SWIFT_STRICT_CONCURRENCY: complete
-    IPHONEOS_DEPLOYMENT_TARGET: "27.0"
+    IPHONEOS_DEPLOYMENT_TARGET: "26.0"
 targets:
   Swarm:
     type: application

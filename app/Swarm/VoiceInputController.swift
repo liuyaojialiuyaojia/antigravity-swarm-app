@@ -1199,8 +1199,15 @@ private final class VoiceAudioCapture: @unchecked Sendable {
         })
 #if !targetEnvironment(macCatalyst)
         let session = AVAudioSession.sharedInstance()
+        // iOS 27 posts didBecomeInactive; before it, the interruption notice (2026-12-17: iPhones still on iOS 26).
+        let inactiveName: Notification.Name
+        if #available(iOS 27.0, *) {
+            inactiveName = AVAudioSession.didBecomeInactiveNotification
+        } else {
+            inactiveName = AVAudioSession.interruptionNotification
+        }
         installed.append(center.addObserver(
-            forName: AVAudioSession.didBecomeInactiveNotification,
+            forName: inactiveName,
             object: session,
             queue: nil
         ) { [weak self] _ in
@@ -1544,9 +1551,14 @@ private final class VoiceAudioCapture: @unchecked Sendable {
             throw NSError(domain: "SwarmVoice", code: 2, userInfo: [NSLocalizedDescriptionKey: "Audio converter unavailable"])
         }
 
-        try inputNode.__installTap(onBus: 0, bufferSize: 2048, format: inputFormat, error: ()) { [weak self] buffer, _ in
+        let tap: AVAudioNodeTapBlock = { [weak self] buffer, _ in
             guard let self, let (pcm, level) = resampler.process(buffer: buffer) else { return }
             self.handleConvertedPCM(pcm, level: level)
+        }
+        if #available(iOS 27.0, *) {
+            try inputNode.__installTap(onBus: 0, bufferSize: 2048, format: inputFormat, error: (), block: tap)
+        } else {
+            inputNode.installTap(onBus: 0, bufferSize: 2048, format: inputFormat, block: tap)
         }
 
         newEngine.prepare()
