@@ -552,7 +552,11 @@ final class AppModel {
         }
         let state = details[id]?.state
         let machine = state?.machine ?? summary(id)?.machine ?? API.machine(of: id)
-        return Place.label(machine: machine, cwd: state?.cwd ?? summary(id)?.cwd)
+        let place = Place.label(machine: machine, cwd: state?.cwd ?? summary(id)?.cwd)
+        // Work in the folder not on GitHub yet: told to the user here, never to the agent.
+        let unsynced = state != nil ? state?.unsynced : summary(id)?.unsynced
+        guard unsynced != nil else { return place }
+        return [place, "未同步"].compactMap { $0 }.joined(separator: " · ") // design-lint: allow (same separator as Place.label)
     }
 
     // MARK: Model picker (ModelPicker.swift)

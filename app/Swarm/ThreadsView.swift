@@ -938,14 +938,38 @@ private struct MachineTag: View {
     let session: SessionSummary
 
     var body: some View {
-        if let machine = session.machine ?? API.machine(of: session.id), !machine.isEmpty {
-            Text(machine)
-                .font(.ui(size: 12))
-                .foregroundStyle(.tertiary)
-                .lineLimit(1)
-                .truncationMode(.tail)
-                .accessibilityLabel("on \(machine)")
+        let machine = session.machine ?? API.machine(of: session.id)
+        let hasMachine = !(machine ?? "").isEmpty
+        if hasMachine || session.unsynced != nil {
+            HStack(spacing: 6) {
+                if let machine, hasMachine {
+                    Text(machine)
+                        .font(.ui(size: 12))
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .accessibilityLabel("on \(machine)")
+                }
+                if let unsynced = session.unsynced {
+                    UnsyncedMark(unsynced: unsynced)
+                }
+            }
         }
+    }
+}
+
+/// Work left in the chat's git folder that is not on GitHub yet: a quiet word after the machine.
+private struct UnsyncedMark: View {
+    let unsynced: Unsynced
+
+    var body: some View {
+        Text("未同步")
+            .font(.ui(size: 12))
+            .foregroundStyle(Color.orange.opacity(0.8))
+            .lineLimit(1)
+            .fixedSize()
+            .help(unsynced.description)
+            .accessibilityLabel(unsynced.description)
     }
 }
 

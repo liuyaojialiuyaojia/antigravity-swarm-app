@@ -5399,8 +5399,9 @@
           `<button class="home-active-row" type="button" data-open-session="${esc(s.id)}">` +
           `${renderStateGlyph(s.waitingOnYou ? "asking" : (s.working ? "working" : "waiting"), "var(--ink3)")}` +
           `<span class="home-active-text"><span class="home-active-title">${esc(s.title || "")}</span>` +
-          `${(s.preview || s.machine) ? `<span class="home-active-sub">` +
+          `${(s.preview || s.machine || s.unsynced) ? `<span class="home-active-sub">` +
             `${s.machine ? `<span class="machine-tag" title="${esc(s.cwd ? s.machine + " · " + s.cwd : s.machine)}">${esc(s.machine)}</span>` : ""}` +
+            `${s.unsynced ? `<span class="unsynced-tag" title="${esc(s.unsynced)}" aria-label="${esc(s.unsynced)}">未同步</span>` : ""}` +
             `${s.preview ? agentTextHtml(s.preview) : ""}</span>` : ""}</span></button>`
         ).join("")
       : "";

@@ -36,6 +36,8 @@ struct SessionSummary: Codable, Identifiable, Hashable, Sendable {
     var subagent: Bool? = nil
     /// The machine the conversation runs on, as the hub names it (absent from an older hub).
     var machine: String? = nil
+    /// Work in the conversation's git folder not yet on GitHub (nil when clean or not a repo).
+    var unsynced: Unsynced? = nil
 
     var isSubagent: Bool { subagent == true }
     var pinValue: String { pin.flatMap { $0.isEmpty ? nil : $0 } ?? "none" }
@@ -59,6 +61,35 @@ struct SessionSummary: Codable, Identifiable, Hashable, Sendable {
     var folderName: String? {
         guard let cwd, !cwd.isEmpty else { return nil }
         return (cwd as NSString).lastPathComponent
+    }
+}
+
+/// Work a conversation's git folder holds that is not on its `origin` yet, as the runner reports it:
+/// `{"dirty": changed tracked files, "ahead": commits not on origin, "branch": name}`.
+struct Unsynced: Codable, Hashable, Sendable {
+    var dirty: Int = 0
+    var ahead: Int = 0
+    var branch: String? = nil
+
+    private enum CodingKeys: String, CodingKey { case dirty, ahead, branch }
+
+    init(dirty: Int = 0, ahead: Int = 0, branch: String? = nil) {
+        self.dirty = dirty; self.ahead = ahead; self.branch = branch
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        dirty = (try? c.decodeIfPresent(Int.self, forKey: .dirty)) ?? 0
+        ahead = (try? c.decodeIfPresent(Int.self, forKey: .ahead)) ?? 0
+        branch = try? c.decodeIfPresent(String.self, forKey: .branch)
+    }
+
+    /// "3 个文件未提交 · 2 个提交未推送"; just "未同步" when the runner gave no counts.
+    var description: String {
+        var parts: [String] = []
+        if dirty > 0 { parts.append("\(dirty) 个文件未提交") }
+        if ahead > 0 { parts.append("\(ahead) 个提交未推送") }
+        return parts.isEmpty ? "未同步" : parts.joined(separator: " · ") // design-lint: allow (copy the user asked for)
     }
 }
 
@@ -513,6 +544,8 @@ struct SessionState: Codable, Hashable, Sendable {
     var backgroundTasks: [BackgroundTask]? = nil
     /// The machine the conversation runs on, when the hub names it.
     var machine: String? = nil
+    /// Work in the conversation's git folder not yet on GitHub (nil when clean or not a repo).
+    var unsynced: Unsynced? = nil
 
     var isSubagent: Bool { subagent == true }
 
@@ -522,7 +555,7 @@ struct SessionState: Codable, Hashable, Sendable {
                        hasSubs: hasSubs, nextWake: nextWake, updated: updated,
                        sortAt: sortAt, unreadAt: unreadAt, readAt: readAt,
                        preview: preview, model: model, subagents: subagents, shape: shape, face: face, color: color,
-                       subagent: subagent, machine: machine)
+                       subagent: subagent, machine: machine, unsynced: unsynced)
     }
 }
 

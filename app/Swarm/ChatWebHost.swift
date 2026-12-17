@@ -1216,6 +1216,7 @@ final class ChatWebHost {
                     "preview": plain(s.preview),
                     "machine": s.machine ?? API.machine(of: s.id) ?? "",
                     "cwd": s.cwd.map(Place.tilde) ?? "",
+                    "unsynced": s.unsynced?.description ?? "",
                     "working": s.working,
                     "waitingOnYou": s.waitingOnYou,
                     "updated": s.updated,
