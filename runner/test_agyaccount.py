@@ -2,6 +2,7 @@
 
 import json
 import os
+import shutil
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -200,3 +201,60 @@ class UsageAccountsTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LanguageServerCsrfTest(unittest.TestCase):
+    """agy 1.6 answers 401 without the CSRF token it publishes in daemon/cli_<port>.json."""
+
+    def setUp(self):
+        import http.server
+        import threading
+        seen = self.seen = []
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                seen.append(self.headers.get("x-codeium-csrf-token"))
+                ok = self.headers.get("x-codeium-csrf-token") == "tok-123"
+                body = b'{"response": {"groups": []}}' if ok else b'{"code": "unauthenticated"}'
+                self.send_response(200 if ok else 401)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *a):
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.port = self.server.server_address[1]
+        self.home = tempfile.mkdtemp()
+        self.daemon = os.path.join(self.home, ".gemini", "antigravity-cli", "daemon")
+        os.makedirs(self.daemon)
+        acp = type("A", (), {"pid": 4242, "alive": lambda self: True})()
+        self.patches = [patch.object(runner, "HOME", self.home),
+                        patch.object(runner.ACP, "get", return_value=acp),
+                        patch.object(agyaccount, "accounts", return_value=[dict(agyaccount.DEFAULT)]),
+                        patch.dict(runner.LS_PORT, {}, clear=True)]
+        for p in self.patches:
+            p.start()
+
+    def tearDown(self):
+        for p in self.patches:
+            p.stop()
+        self.server.shutdown()
+        self.server.server_close()
+        shutil.rmtree(self.home, ignore_errors=True)
+
+    def test_sends_the_token_from_the_discovery_file_of_its_pid(self):
+        with open(os.path.join(self.daemon, "cli_1.json"), "w") as f:
+            json.dump({"pid": 999, "httpPort": 1, "csrfToken": "other"}, f)
+        with open(os.path.join(self.daemon, "cli_%d.json" % self.port), "w") as f:
+            json.dump({"pid": 4242, "httpPort": self.port, "csrfToken": "tok-123"}, f)
+        self.assertEqual(runner.language_server("RetrieveUserQuotaSummary", {}), {"response": {"groups": []}})
+        self.assertEqual(self.seen, ["tok-123"])
+
+    def test_a_refusal_without_token_says_so(self):
+        runner.LS_PORT[4242] = self.port
+        with self.assertRaisesRegex(runner.AcpError, "CSRF"):
+            runner.language_server("RetrieveUserQuotaSummary", {})

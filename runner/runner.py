@@ -13429,6 +13429,23 @@ def delete_rule(name):
 LS_PORT = {}
 
 
+def agy_discovery(pid):
+    """What agy (1.6+) writes for local clients once signed in: `daemon/cli_<port>.json` under the
+    account's home, holding the process's port and the CSRF token its language server requires
+    (without the token every call is a 401). One file per process; matched by pid."""
+    homes = {HOME} | {a.get("home") for a in agyaccount.accounts() if a.get("home")}
+    for h in homes:
+        for path in glob.glob(os.path.join(h, ".gemini", "antigravity-cli", "daemon", "cli_*.json")):
+            try:
+                with open(path, encoding="utf-8") as f:
+                    d = json.load(f)
+            except (OSError, ValueError):
+                continue
+            if isinstance(d, dict) and d.get("pid") == pid:
+                return d
+    return {}
+
+
 def language_server(method, body, timeout=20, sid=None, account=None):
     """One call to the language server inside an agy process (Connect JSON over a local port): the
     one serving conversation `sid`, else the home folder's process of `account`. Each account's
@@ -13437,7 +13454,13 @@ def language_server(method, body, timeout=20, sid=None, account=None):
     pid = acp.pid
     if not acp.alive():
         raise AcpError("agy is not running")
+    disc = agy_discovery(pid)
+    headers = {"Content-Type": "application/json", "Connect-Protocol-Version": "1"}
+    if disc.get("csrfToken"):
+        headers["x-codeium-csrf-token"] = disc["csrfToken"]
     ports = [LS_PORT[pid]] if pid in LS_PORT else []
+    if not ports and disc.get("httpPort"):
+        ports = [int(disc["httpPort"])]
     if not ports:
         out = subprocess.run(["lsof", "-nP", "-a", "-p", str(pid), "-iTCP", "-sTCP:LISTEN"], env=ENV,
                              capture_output=True, text=True, timeout=10).stdout
@@ -13445,7 +13468,7 @@ def language_server(method, body, timeout=20, sid=None, account=None):
     for port in ports:
         req = urllib.request.Request(
             "http://127.0.0.1:%d/exa.language_server_pb.LanguageServerService/%s" % (port, method),
-            data=json.dumps(body).encode(), headers={"Content-Type": "application/json", "Connect-Protocol-Version": "1"})
+            data=json.dumps(body).encode(), headers=headers)
         try:
             with urllib.request.urlopen(req, timeout=timeout) as r:
                 data = json.loads(r.read())
@@ -13453,6 +13476,8 @@ def language_server(method, body, timeout=20, sid=None, account=None):
             if e.code == 404:  # answered: the port is right, the thing asked for is not there
                 LS_PORT[pid] = port
                 raise KeyError(method)
+            if e.code == 401:  # the port is right; agy has no discovery file yet (not signed in at start)
+                raise AcpError("agy refused %s: no CSRF token (restart agy once it is signed in)" % method)
             continue
         except (OSError, ValueError):
             continue
