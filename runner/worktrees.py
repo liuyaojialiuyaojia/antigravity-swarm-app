@@ -78,7 +78,7 @@ def _home_dir(home: Path | None = None) -> Path:
 
 
 def projects_root(home: Path | None = None) -> Path:
-    return _home_dir(home) / "projects"
+    return _home_dir(home) / "Research"
 
 
 def worktrees_root(home: Path | None = None) -> Path:

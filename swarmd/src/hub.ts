@@ -1449,7 +1449,12 @@ export class Hub implements DurableObject {
           const detail: any = await response.json();
           if (typeof detail.seq === "number") detail.seq = this.events.number(machine, detail.seq);
           if (typeof detail.boot === "string") detail.boot = this.events.boot();
-          return withMachine(new Response(JSON.stringify(detail), { status: response.status, headers: response.headers }), machine);
+          // The body is serialized anew (the runner's Python escapes non-ASCII, this JSON does not, and the numbers
+          // above changed length): the runner's Content-Length no longer holds. Node's host would send it as is and
+          // close the connection short of it, which the app read as "the network connection was lost".
+          const headers = new Headers(response.headers);
+          headers.delete("content-length");
+          return withMachine(new Response(JSON.stringify(detail), { status: response.status, headers }), machine);
         }
         return withMachine(response, machine);
       }

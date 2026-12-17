@@ -43,9 +43,11 @@ targets:
         ITSAppUsesNonExemptEncryption: false
         # The runner speaks plain http: 127.0.0.1 on the Mac itself, or a LAN, .local or VPN address
         # from a phone. Localhost pages from answers open at the runner's host the same way.
+        # NSAllowsLocalNetworking must not be set beside this: when it is, ATS ignores NSAllowsArbitraryLoads and
+        # plain http works for local addresses only ("App Transport Security policy requires the use of a secure
+        # connection" for a hub reached by host name).
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
-          NSAllowsLocalNetworking: true
         NSLocalNetworkUsageDescription: Agentix connects to the Agentix hub or runner on your network.
         NSMicrophoneUsageDescription: Agentix uses the microphone for optional streaming voice input.
         # Build-time defaults for Settings > Connection (Config/Local.xcconfig).

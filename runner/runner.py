@@ -1410,6 +1410,13 @@ class Acp:
             # Gateway hosts already load their own unfiltered Wiki via gateway_home.
             gateway = self.kind == "claude" and claude_gateway(claude_account_find(self.account))
             context = {} if gateway else wiki.session_context(Path(HOME), self.kind)
+            if self.kind == "claude" and not gateway:
+                # ~/AGENTS.md, ~/PRINCIPLES.md and ~/MEMORY-RULES.md reach Claude Code only here, so that a Claude Code
+                # session outside Agentix (the user's own work) never loads the board's instructions.
+                guide = wiki.guide_blocks(Path(HOME))
+                if guide:
+                    prev = (context.get("systemPrompt") or {}).get("content") or []
+                    context = {**context, "systemPrompt": {"mode": "append", "content": guide + list(prev)}}
             if context and self.kind == "agy" and not self.agy_append:
                 raise ValueError("Antigravity ACP does not support appending Wiki context")
             if context and self.kind == "claude" and method == "session/resume":
@@ -12837,10 +12844,14 @@ def _scan_ground_truth_rules():
                     continue
                 add_mount(os.path.join(dirpath, fname), "codex")
 
-    # If ~/AGENTS.md exists without symlinks yet (e.g. standalone machine or unit test), default its engine display.
-    ag_real = os.path.realpath(AGENTIX_INSTRUCTIONS_FILE)
-    if ag_real in by_real and not by_real[ag_real]["engines"]:
-        by_real[ag_real]["engines"].update(("claude", "gemini"))
+    # ~/AGENTS.md, ~/PRINCIPLES.md and ~/MEMORY-RULES.md reach Claude Code and Codex through the ACP systemPrompt of
+    # the sessions the runner starts (wiki.guide_blocks, codex_engine.codex_system_prompt), not through a mount.
+    for guide in (AGENTIX_INSTRUCTIONS_FILE, PRINCIPLES_INSTRUCTIONS_FILE, os.path.join(HOME, wiki.RULES)):
+        real = os.path.realpath(guide)
+        if real in by_real:
+            by_real[real]["engines"].update(("claude", "codex"))
+        elif os.path.isfile(real) and guide == AGENTIX_INSTRUCTIONS_FILE:
+            ensure_entry(real)["engines"].update(("claude", "codex", "gemini"))
 
     out = []
     for real_path, rec in by_real.items():

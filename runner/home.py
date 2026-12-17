@@ -25,8 +25,10 @@ SKILLS = SWARM / "skills"
 
 # Where each engine reads standing instructions and skills (Codex reads ~/PRINCIPLES.md itself: codex_engine.py).
 GUIDES = {
-    "AGENTS.md": (".claude/rules/agentix.md", ".codex/AGENTS.md", ".gemini/config/rules/agentix.md"),
-    "PRINCIPLES.md": (".claude/rules/principles.md", ".gemini/config/rules/principles.md"),
+    # Claude Code and Codex get these two through the ACP systemPrompt of sessions the runner starts (wiki.guide_blocks,
+# codex_engine.codex_system_prompt), so a Claude Code or Codex session outside Agentix never loads them.
+    "AGENTS.md": (".gemini/config/rules/agentix.md",),
+    "PRINCIPLES.md": (".gemini/config/rules/principles.md",),
 }
 SKILL_DIRS = (".claude/skills", ".codex/skills", ".gemini/config/skills")
 # The roles `noskills` takes away. The memory maintainer belongs to the Wiki (`nowiki`), and the agentix skill is the

@@ -203,9 +203,27 @@ def install_rules(home, person=None):
         own = HOME_TEMPLATES.parent / "runtime" / RULES
         text = own.read_text(encoding="utf8") if own.exists() else render.render((HOME_TEMPLATES / RULES).read_text(encoding="utf8"), person)
         atomic_text(rules, text)
-    for mount in (".gemini/config/plugins/%s-agentix/rules/%s" % (shared.MARKETPLACE, RULES), ".codex/rules/memory-rules.md",
-                  ".claude/rules/memory-rules.md"):
+    # Claude Code gets the rules through the ACP systemPrompt (guide_blocks), not ~/.claude/rules.
+    for mount in (".gemini/config/plugins/%s-agentix/rules/%s" % (shared.MARKETPLACE, RULES), ".codex/rules/memory-rules.md"):
         link(home / mount, rules)
+
+
+GUIDES = ("AGENTS.md", "PRINCIPLES.md", RULES)
+_FRONTMATTER = re.compile(r"\A---\n.*?\n---\n", re.S)
+
+
+def guide_blocks(home):
+    """The board guide, the principles and the memory rules as ACP systemPrompt text blocks, for the engines that
+    must not load them from a global rules directory (a Claude Code session outside Agentix would)."""
+    blocks = []
+    for name in GUIDES:
+        try:
+            text = _FRONTMATTER.sub("", (home / name).read_text(encoding="utf8"), count=1).strip()
+        except OSError:
+            continue
+        if text:
+            blocks.append({"type": "text", "text": text})
+    return blocks
 
 
 def checked_path(root, name):

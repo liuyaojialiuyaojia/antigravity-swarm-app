@@ -8,6 +8,8 @@ import sys
 import tempfile
 import unittest
 
+import wiki
+
 SWARM = Path(__file__).resolve().parents[1]
 
 
@@ -37,9 +39,13 @@ class NewHomeTest(unittest.TestCase):
         self.assertIn("You are an agent on Ada's Agentix board", guide)
         self.assertIn('<cited from="ada">', guide)
         self.assertIn("in English", guide)
-        for mount in (".claude/rules/agentix.md", ".codex/AGENTS.md", ".gemini/config/rules/agentix.md"):
-            self.assertEqual((home / mount).resolve(), (home / "AGENTS.md").resolve())
-        self.assertEqual((home / ".claude/rules/principles.md").resolve(), (home / "PRINCIPLES.md").resolve())
+        self.assertEqual((home / ".gemini/config/rules/agentix.md").resolve(), (home / "AGENTS.md").resolve())
+        # Claude Code and Codex get the guide and the principles through the ACP systemPrompt of Agentix sessions only,
+        # so ~/.codex/AGENTS.md stays the user's own file and ~/.claude/rules gets nothing.
+        self.assertFalse((home / ".codex/AGENTS.md").exists())
+        self.assertFalse((home / ".claude/rules").exists() and any((home / ".claude/rules").iterdir()))
+        self.assertEqual([b["text"].split("\n", 1)[0] for b in wiki.guide_blocks(home)],
+                         ["# Agentix", "# Working principles", "# Memory"])
         # Every role skill, rendered for Ada, where each engine looks for skills.
         skills = sorted(p.name for p in (SWARM / "skills").iterdir() if (p / "SKILL.md").is_file())
         self.assertIn("memory-maintainer", skills)
@@ -58,18 +64,18 @@ class NewHomeTest(unittest.TestCase):
         rules = (home / "MEMORY-RULES.md").read_text()
         self.assertIn("her life or work", rules)
         self.assertNotIn("{{", rules + guide + (home / "PRINCIPLES.md").read_text())
-        self.assertEqual((home / ".claude/rules/memory-rules.md").resolve(), (home / "MEMORY-RULES.md").resolve())
+        self.assertEqual((home / ".codex/rules/memory-rules.md").resolve(), (home / "MEMORY-RULES.md").resolve())
         self.assertEqual((home / ".codex/rules/wiki-0-profile.md").resolve(), (root / "profile.md").resolve())
 
     def test_running_again_keeps_what_the_user_made(self):
-        (self.home / ".codex").mkdir()
-        (self.home / ".codex/AGENTS.md").write_text("my codex notes\n")
-        self.assertIn("left %s as it is" % (self.home / ".codex/AGENTS.md"), self.run_home())
+        (self.home / ".gemini/config/rules").mkdir(parents=True)
+        (self.home / ".gemini/config/rules/agentix.md").write_text("my own agy rule\n")
+        self.assertIn("left %s as it is" % (self.home / ".gemini/config/rules/agentix.md"), self.run_home())
         (self.home / "AGENTS.md").write_text("edited guide\n")
         (self.home / "personal-wiki/profile.md").write_text("mine\n")
         self.run_home()
         self.assertEqual((self.home / "AGENTS.md").read_text(), "edited guide\n")
-        self.assertEqual((self.home / ".codex/AGENTS.md").read_text(), "my codex notes\n")
+        self.assertEqual((self.home / ".gemini/config/rules/agentix.md").read_text(), "my own agy rule\n")
         self.assertEqual((self.home / "personal-wiki/profile.md").read_text(), "mine\n")
 
 

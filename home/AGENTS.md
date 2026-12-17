@@ -55,7 +55,7 @@ Take a role by loading its skill; do not invent the rules of a role.
 ## Places
 
 - `~/workspace`: where an agent without a repository starts.
-- `~/projects/<repo>/`: the clones the board's repositories come from. Read them; do not edit them.
+- `~/Research/<repo>/`: the clones the board's repositories come from. Read them; do not edit them.
 - `~/worktrees/<id>/<repo>/`: an agent started with `repo` works in its own git worktree here, on a branch named
   after it. Push early. A merged pull request is final: to continue on the same branch, start again from the default
   branch (`git fetch origin <default> && git checkout -B <branch> origin/<default>`).

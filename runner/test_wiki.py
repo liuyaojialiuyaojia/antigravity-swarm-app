@@ -97,6 +97,7 @@ class GitWikiTest(test_runner._SwarmdHTTPTestBase):
                              (".claude/rules", self.home / ".local/share/agentix/wiki-claude")]:
             for index, name in enumerate(wiki.RESIDENT):
                 path = self.home / folder / f"wiki-{index}-{name}"
+                path.parent.mkdir(parents=True, exist_ok=True)
                 path.symlink_to(root / name)
                 links.append(path)
         subprocess.run(self.cmd, check=True, timeout=10)
@@ -138,8 +139,7 @@ class GitWikiTest(test_runner._SwarmdHTTPTestBase):
         rules.write_text("---\ntrigger: always_on\n---\n\nEDITED-RULES\n")
         subprocess.run(self.cmd, check=True)
         self.assertIn("EDITED-RULES", rules.read_text())
-        for mount in [".gemini/config/plugins/%s-agentix/rules/MEMORY-RULES.md" % shared.MARKETPLACE, ".codex/rules/memory-rules.md",
-                      ".claude/rules/memory-rules.md"]:
+        for mount in [".gemini/config/plugins/%s-agentix/rules/MEMORY-RULES.md" % shared.MARKETPLACE, ".codex/rules/memory-rules.md"]:
             self.assertEqual((self.home / mount).resolve(), rules.resolve())
         prompt = codex_engine.codex_system_prompt(str(self.home))
         self.assertEqual(json.dumps(prompt).count("EDITED-RULES"), 1)
@@ -148,7 +148,7 @@ class GitWikiTest(test_runner._SwarmdHTTPTestBase):
             items = [it for it in runner._scan_ground_truth_rules() if it["_abs"] == str(rules.resolve())]
         self.assertEqual(len(items), 1)
         self.assertEqual(items[0]["key"], "file:" + wiki.RULES)
-        self.assertTrue({"claude", "codex"} <= set(items[0]["engines"]))
+        self.assertTrue({"codex"} <= set(items[0]["engines"]))
 
     def test_app_edit_and_delete(self):
         self.setup_cli()

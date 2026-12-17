@@ -364,7 +364,9 @@ def codex_system_prompt(home=None):
         except OSError:
             pass
 
+    _append_file(os.path.join(h, "AGENTS.md"))  # the board guide: ~/.codex/AGENTS.md stays the user's own
     _append_file(os.path.join(h, "PRINCIPLES.md"))
+    _append_file(os.path.join(h, "MEMORY-RULES.md"))
     _append_file(os.path.join(h, ".codex", "CODEX.md"))
     # Managed Wiki links also live in the rule tree. Reserve their real paths
     # so aliases cannot deliver the same background twice.
