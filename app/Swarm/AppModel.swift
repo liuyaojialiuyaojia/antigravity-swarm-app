@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import UserNotifications
 import UIKit
 import Network
 
@@ -507,7 +508,10 @@ final class AppModel {
     func refreshPickerUsage(force: Bool = false) async {
         if !force, let at = pickerUsageAt, Date().timeIntervalSince(at) < 60 { return }
         pickerUsageAt = Date()
-        if let usage = try? await api.usage(), usage != pickerUsage { pickerUsage = usage }
+        if let usage = try? await api.usage(), usage != pickerUsage {
+            pickerUsage = usage
+            await UsageResetReminders.schedule(for: usage.accounts)
+        }
     }
 
     /// The new-chat mode for an engine slot: Antigravity's first account is the plain `chat` mode.
@@ -2036,5 +2040,41 @@ enum Cellular {
     static var now: Bool {
         let path = monitor.currentPath
         return path.usesInterfaceType(.cellular) && !path.usesInterfaceType(.wifi)
+    }
+}
+
+
+/// A local notification when a key window that ran out resets, so the user hears that the plan is back
+/// without checking (2026-12-17). One per account and reset time; a reset already announced is not
+/// re-scheduled, and a window that filled up again before its time drops its reminder.
+enum UsageResetReminders {
+    static let prefix = "usage-reset:"
+
+    static func schedule(for accounts: [UsageAccount]) async {
+        let center = UNUserNotificationCenter.current()
+        let status = await center.notificationSettings().authorizationStatus
+        guard status == .authorized || status == .provisional || status == .ephemeral else { return }
+        var wanted: [String: (UsageAccount, UsageLimit)] = [:]
+        let now = Date().timeIntervalSince1970
+        for a in accounts where a.error == nil {
+            for l in a.limits where l.key && l.disabled != true && l.remaining <= 0 {
+                guard let reset = l.reset, reset > now + 60 else { continue }
+                wanted["\(prefix)\(a.id):\(l.id):\(Int(reset))"] = (a, l)
+            }
+        }
+        let pending = await center.pendingNotificationRequests().map(\.identifier).filter { $0.hasPrefix(prefix) }
+        let stale = pending.filter { wanted[$0] == nil }
+        if !stale.isEmpty { center.removePendingNotificationRequests(withIdentifiers: stale) }
+        for (id, (a, l)) in wanted where !pending.contains(id) {
+            let content = UNMutableNotificationContent()
+            content.title = "\(a.name) 额度已重置"
+            content.body = "\(l.title) 窗口刚刚重置，\(a.name) 又能用了。"
+            content.sound = .default
+            content.userInfo = ["kind": "usage_reset"]
+            let fire = max(60, (l.reset ?? now) - now + 30)
+            let req = UNNotificationRequest(identifier: id, content: content,
+                                            trigger: UNTimeIntervalNotificationTrigger(timeInterval: fire, repeats: false))
+            try? await center.add(req)
+        }
     }
 }

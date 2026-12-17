@@ -183,6 +183,13 @@ class CodexEngineTests(unittest.TestCase):
         self.assertEqual(codex_engine.codex_facts({"credits": {"has_credits": False, "balance": "0"}}), [])
         self.assertEqual(codex_engine.codex_facts({"credits": {"unlimited": True}})[0]["value"], "unlimited")
 
+    def test_codex_credits_marker(self):
+        self.assertEqual(codex_engine.codex_credits({"credits": {"has_credits": True, "balance": "30903.08"}}),
+                         {"label": "30,903 credits", "balance": 30903.08})
+        self.assertIsNone(codex_engine.codex_credits({"credits": {"has_credits": False, "balance": "0"}}))
+        self.assertIsNone(codex_engine.codex_credits({"credits": {"has_credits": True, "balance": "5", "overage_limit_reached": True}}))
+        self.assertEqual(codex_engine.codex_credits({"credits": {"unlimited": True}})["label"], "unlimited credits")
+
     def test_commentary_survives_in_details_but_not_chat_after_steer_or_reload(self):
         def message(phase, text):
             return {"type": "response_item", "payload": {

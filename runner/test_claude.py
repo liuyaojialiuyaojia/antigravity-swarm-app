@@ -300,6 +300,19 @@ class ClaudeModelsTest(unittest.TestCase):
         self.assertEqual(runner.claude_models(opts)[1], "claude-opus-5")
         self.assertEqual(runner.claude_split_model("claude-opus-5"), ("claude-opus-5", None))
         self.assertEqual(runner.claude_split_model("opus@high"), ("opus", "high"))
+
+    def test_default_resolves_to_the_model_it_stands_for(self):
+        opts = [{"id": "model", "currentValue": "default", "options": [
+            {"value": "default", "name": "Default (recommended)", "description": "Sonnet 5.5 for everyday work"},
+            {"value": "opus", "name": "Opus 5.5"}, {"value": "sonnet", "name": "Sonnet 5.5"}]},
+            {"id": "effort", "currentValue": "high", "options": [{"value": "low"}, {"value": "high"}]}]
+        self.assertEqual(runner.claude_models(opts)[1], "sonnet@high")
+        opts[0]["options"][0] = {"value": "default", "name": "Default"}
+        self.assertEqual(runner.claude_models(opts)[1], "opus@high")
+        self.assertIsNone(runner.claude_default_model([{"value": "default", "name": "Default"}]))
+        self.assertEqual(runner.claude_fallback_default([{"id": "opus@low"}, {"id": "opus@high"}]), "opus@high")
+        self.assertEqual(runner.claude_fallback_default([{"id": "haiku"}]), "haiku")
+        self.assertIsNone(runner.claude_fallback_default([]))
         self.assertEqual(runner.claude_split_model("haiku"), ("haiku", None))
 
     def test_model_follows_claude_codes_own_switch(self):
@@ -1618,3 +1631,8 @@ class ClaudeFactsTest(unittest.TestCase):
         self.assertEqual(runner.claude_facts({"extra_usage": {"is_enabled": False}})[0]["value"], "off")
         on = runner.claude_facts({"extra_usage": {"is_enabled": True, "utilization": 12.4, "spend_limit_reached": True}})
         self.assertEqual(on[0]["value"], "on, 12% of the monthly cap used, cap reached")
+
+    def test_extra_usage_is_credits_only_while_under_its_cap(self):
+        self.assertIsNone(runner.claude_credits({"extra_usage": {"is_enabled": False}}))
+        self.assertIsNone(runner.claude_credits({"extra_usage": {"is_enabled": True, "spend_limit_reached": True}}))
+        self.assertEqual(runner.claude_credits({"extra_usage": {"is_enabled": True}}), {"label": "extra usage", "balance": None})

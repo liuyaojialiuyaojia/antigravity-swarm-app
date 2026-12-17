@@ -72,8 +72,13 @@ struct Quota: Equatable, Sendable {
     /// The window that ran out: "5h" or "week".
     var out: String?
     var until: Double?
+    /// What carries the plan past that window ("30,903 credits", "extra usage"), when it has one.
+    var credits: String?
 
-    var blocked: Bool { out != nil }
+    /// Nothing can run on this account until `until`.
+    var blocked: Bool { out != nil && credits == nil }
+    /// A window ran out but the plan goes on, paying: the user's call, not a stop (2026-12-17).
+    var onCredits: Bool { out != nil && credits != nil }
 }
 
 /// A choice in the picker. `slot` nil is Auto (new chats only): the account with the most left.
@@ -155,7 +160,7 @@ struct PickerCatalog: Sendable {
         let week = limits.first { $0.title == prefix + "Week" }
         let five = limits.first { $0.title == prefix + "5 Hours" }
         guard week != nil || five != nil else { return nil }
-        var q = Quota(week: week?.remaining ?? 1, fiveHours: five?.remaining, weekReset: week?.reset)
+        var q = Quota(week: week?.remaining ?? 1, fiveHours: five?.remaining, weekReset: week?.reset, credits: acct.credits?.label)
         if let w = week, w.remaining <= 0 {
             q.out = "week"; q.until = w.reset
         } else if let f = five, f.remaining <= 0 {
@@ -165,13 +170,19 @@ struct PickerCatalog: Sendable {
     }
 
     /// Auto: the account whose plan has the most left this week among those not out right now.
-    /// Auto never lands on a gateway account (Kimi, GLM): those are picked by hand.
+    /// One running on credits counts as open but ranks under every one with plan quota left, so Auto
+    /// never spends credits while a free window remains. Auto never lands on a gateway account (Kimi,
+    /// GLM): those are picked by hand.
     func best(_ kind: EngineKind, model: String) -> String? {
         let all = accounts(kind)
         let plans = all.filter { !$0.isGateway }
         let list = plans.isEmpty ? all : plans
         let open = list.filter { quota(slot: $0.id, model: model)?.blocked != true }
-        return open.max { (quota(slot: $0.id, model: model)?.week ?? 1) < (quota(slot: $1.id, model: model)?.week ?? 1) }?.id
+        func rank(_ a: EngineAccount) -> Double {
+            guard let q = quota(slot: a.id, model: model) else { return 1 }
+            return q.onCredits ? -1 : q.week
+        }
+        return open.max { rank($0) < rank($1) }?.id
             ?? list.first?.id
     }
 
@@ -185,7 +196,7 @@ struct PickerCatalog: Sendable {
     func chip(_ sel: PickerSelection, models: [ModelInfo]) -> ModelChip {
         let list = models.isEmpty ? (account(resolved(sel) ?? "")?.models ?? []) : models
         let (family, variant) = Self.family(of: sel.model, in: list)
-        let warn = resolved(sel).flatMap { quota(slot: $0, model: sel.model)?.blocked } ?? false
+        let warn = resolved(sel).flatMap { quota(slot: $0, model: sel.model) }.map { $0.blocked || $0.onCredits } ?? false
         return ModelChip(title: family?.name ?? prettyModel(sel.model),
                          effort: ModelFamily.effortLabel(variant?.effort), symbol: sel.kind.symbol, warn: warn)
     }
@@ -301,6 +312,7 @@ struct ModelPickerPanel: View {
         let multi = accounts.count > 1
         let quota = catalog.quota(slot: slot, model: sel.model)
         let blocked = quota?.blocked == true
+        let paying = quota?.onCredits == true
         let pool = PickerCatalog.pool(sel.kind, model: sel.model)
         let subtitle = [catalog.plan(slot), pool].compactMap { $0 }.joined(separator: "  ")
         return HStack(spacing: 4) {
@@ -312,8 +324,8 @@ struct ModelPickerPanel: View {
                     VStack(alignment: .leading, spacing: 1) {
                         Text((multi && sel.slot == nil ? "Auto  " : "") + catalog.handle(slot))
                             .font(.ui(size: 17, weight: .medium))
-                        Text(blocked ? status(quota, plan: nil) : subtitle)
-                            .font(.ui(size: 13)).foregroundStyle(blocked ? Color.orange : Color.secondary)
+                        Text(blocked || paying ? status(quota, plan: nil) : subtitle)
+                            .font(.ui(size: 13)).foregroundStyle(blocked || paying ? Color.orange : Color.secondary)
                     }
                     Spacer(minLength: 0)
                     if !blocked { QuotaLabel(quota: quota).fixedSize() }
@@ -338,7 +350,7 @@ struct ModelPickerPanel: View {
         }
         .padding(.horizontal, ui(12))
         .frame(height: ui(52))
-        .background(blocked ? Color.orange.opacity(0.13) : Color(.tertiarySystemFill), in: .rect(cornerRadius: Corner.tile))
+        .background(blocked || paying ? Color.orange.opacity(0.13) : Color(.tertiarySystemFill), in: .rect(cornerRadius: Corner.tile))
     }
 
     private func accountList(_ sel: PickerSelection) -> some View {
@@ -351,7 +363,7 @@ struct ModelPickerPanel: View {
                 ForEach(catalog.accounts(sel.kind), id: \.id) { a in
                     let q = catalog.quota(slot: a.id, model: sel.model)
                     Divider().padding(.leading, 12)
-                    accountRow(title: catalog.handle(a.id), subtitle: status(q, plan: catalog.plan(a.id)), warn: q?.blocked == true,
+                    accountRow(title: catalog.handle(a.id), subtitle: status(q, plan: catalog.plan(a.id)), warn: q?.blocked == true || q?.onCredits == true,
                                quota: q, checked: sel.slot == a.id) { pickAccount(a.id) }
                 }
             }
@@ -361,7 +373,12 @@ struct ModelPickerPanel: View {
 
     private func status(_ q: Quota?, plan: String?) -> String {
         guard let q else { return plan ?? "" }
-        if q.blocked { return "\(q.out == "5h" ? "5 小时额度用完" : "本周额度用完")，\(resetTime(q.until)) 恢复" }
+        let outWindow = q.out == "5h" ? "5 小时额度用完" : "本周额度用完"
+        if q.blocked { return "\(outWindow)，\(resetTime(q.until)) 恢复" }
+        if q.onCredits, let credits = q.credits {
+            let paying = credits == "extra usage" ? "走额外用量" : "走点数 " + credits.replacingOccurrences(of: " credits", with: "")
+            return "\(outWindow)，\(paying)，\(resetTime(q.until)) 恢复"
+        }
         var parts = [plan, "本周剩 \(Int((q.week * 100).rounded()))%"].compactMap { $0 }
         if q.weekReset != nil { parts.append("\(resetTime(q.weekReset)) 重置") }
         return parts.joined(separator: "，")
@@ -568,9 +585,9 @@ private struct QuotaLabel: View {
         if let quota {
             HStack(spacing: 5) {
                 Battery(quota: quota)
-                Text(quota.blocked ? resetTime(quota.until) : "\(Int((quota.week * 100).rounded()))%")
+                Text(quota.blocked ? resetTime(quota.until) : quota.onCredits ? "点数" : "\(Int((quota.week * 100).rounded()))%")
                     .font(.ui(size: 13).monospacedDigit())
-                    .foregroundStyle(quota.blocked ? Color.orange : Color.primary)
+                    .foregroundStyle(quota.blocked || quota.onCredits ? Color.orange : Color.primary)
             }
         }
     }
@@ -580,11 +597,11 @@ private struct Battery: View {
     let quota: Quota
 
     var body: some View {
-        let share = quota.blocked ? 0 : max(0, min(1, quota.week))
+        let share = quota.out != nil ? 0 : max(0, min(1, quota.week))
         let fill: Color = quota.blocked ? .red : share < 0.2 ? .orange : .primary
         HStack(spacing: 1) {
             RoundedRectangle(cornerRadius: Corner.mark)
-                .strokeBorder(quota.blocked ? Color.red : Color(.tertiaryLabel), lineWidth: 1)
+                .strokeBorder(quota.blocked ? Color.red : quota.onCredits ? Color.orange : Color(.tertiaryLabel), lineWidth: 1)
                 .frame(width: ui(23), height: ui(12))
                 .overlay(alignment: .leading) {
                     RoundedRectangle(cornerRadius: 2)
@@ -594,7 +611,7 @@ private struct Battery: View {
                 }
             RoundedRectangle(cornerRadius: 1).fill(Color(.tertiaryLabel)).frame(width: 1.5, height: ui(4))
         }
-        .accessibilityLabel(quota.blocked ? "Out" : "\(Int((quota.week * 100).rounded()))% left")
+        .accessibilityLabel(quota.blocked ? "Out" : quota.onCredits ? "On credits" : "\(Int((quota.week * 100).rounded()))% left")
     }
 }
 

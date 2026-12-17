@@ -5355,9 +5355,16 @@ def gateway_models(acc):
             for e in CLAUDE_EFFORTS]
 
 
+def claude_fallback_default(models):
+    """Until a session has told us what Claude Code's default is: the first model at high effort,
+    else the first listed, so the picker never opens on a low-effort model or an empty chip."""
+    ids = [m.get("id") for m in models or [] if isinstance(m, dict) and m.get("id")]
+    return next((i for i in ids if i.endswith("@high")), ids[0] if ids else None)
+
+
 def claude_engines_meta():
     models = STORE.claude_models or []
-    default = STORE.claude_default
+    default = STORE.claude_default or claude_fallback_default(models)
     out = []
     for a in claude_accounts():
         gateway = claude_gateway(a)
@@ -5535,9 +5542,25 @@ def claude_models(config_options):
     if out:
         out.extend({"id": value, "name": name} for value, name in CLAUDE_PINNED if all(m["id"] != value for m in out))
     current = model.get("currentValue")
+    if current == "default":
+        current = claude_default_model(model.get("options") or [])
     cur_effort = effort.get("currentValue") if effort.get("currentValue") in CLAUDE_EFFORTS else "high"
     current = (current if CLAUDE_NO_EFFORT.search(current or "") else claude_model_id(current, cur_effort)) if current else None
     return out, current
+
+
+def claude_default_model(options):
+    """The model Claude Code's own "Default" option stands for: the first listed model its description
+    names (it reads like "Opus 5.5 for ..."), else the first listed model. The picker shows a model,
+    never "Default" (the user, 2026-12-17)."""
+    listed = [m for m in options if isinstance(m, dict) and m.get("value") and m.get("value") != "default"]
+    default = next((m for m in options if isinstance(m, dict) and m.get("value") == "default"), None)
+    text = " ".join(str(default.get(k) or "") for k in ("name", "description")).lower() if default else ""
+    for m in listed:
+        head = str(m.get("name") or m.get("value")).split()[0].lower()
+        if head and head != "default" and head in text:
+            return m["value"]
+    return listed[0]["value"] if listed else None
 
 
 def claude_result_text(content):
@@ -7142,6 +7165,8 @@ class Store:
             with open(CLAUDE_MODELS_CACHE) as f:
                 cache = json.load(f)
             self.claude_models, self.claude_default = cache.get("models"), cache.get("model")
+            if self.claude_default and claude_split_model(self.claude_default)[0] == "default":
+                self.claude_default = None  # cached before "Default" was resolved to a model
         except (OSError, ValueError):
             pass
         self.codex = {}  # Codex conversations started here: id -> {"cwd", "created", "account"?, "model"?}
@@ -13477,6 +13502,14 @@ def claude_facts(data):
     return [{"id": "extra_usage", "title": "Extra usage", "value": value}]
 
 
+def claude_credits(data):
+    """Extra usage, when it is on and under its cap, as the picker's "on credits" marker."""
+    extra = data.get("extra_usage") if isinstance(data.get("extra_usage"), dict) else {}
+    if not extra.get("is_enabled") or extra.get("spend_limit_reached"):
+        return None
+    return {"label": "extra usage", "balance": None}
+
+
 def iso_time(text):
     if not text:
         return None
@@ -13679,7 +13712,7 @@ def claude_usage_fetch(acc, creds, error=None):
         try:
             with urllib.request.urlopen(req, timeout=15) as r:
                 raw = json.loads(r.read())
-                limits, facts = claude_limits(raw), claude_facts(raw)
+                limits, facts, credits = claude_limits(raw), claude_facts(raw), claude_credits(raw)
         except urllib.error.HTTPError as e:
             now = time.time()
             err = "Claude usage answered %d" % e.code
@@ -13713,6 +13746,8 @@ def claude_usage_fetch(acc, creds, error=None):
 
         now = time.time()
         data = dict(base, limits=limits, facts=facts)
+        if credits:
+            data["credits"] = credits
         CLAUDE_USAGE[aid] = {"token_fp": fp, "at": now, "data": data, "retry_at": 0, "error": None, "transient": False}
         _save_claude_usage_locked()
         return snapshot(data, now)
@@ -14851,7 +14886,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(200, TELEMETRY.summary(float((q.get("hours") or ["24"])[0])))
             if parts == ["v1", "meta"]:
                 return self._json(200, {"models": STORE.models or [], "model": STORE.default_model,
-                                        "claudeModels": STORE.claude_models or [], "claudeModel": STORE.claude_default,
+                                        "claudeModels": STORE.claude_models or [], "claudeModel": STORE.claude_default or claude_fallback_default(STORE.claude_models),
                                         "codexModels": STORE.codex_models or [], "codexModel": STORE.codex_default,
                                         "claudeEngines": claude_engines_meta(),
                                         "agyEngines": agy_engines_meta(),

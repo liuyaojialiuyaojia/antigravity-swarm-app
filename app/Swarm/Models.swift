@@ -986,12 +986,19 @@ struct UsageFact: Codable, Identifiable, Hashable, Sendable {
     var value: String
 }
 
+/// What keeps a plan working past a window that ran out: Codex's credit balance, Claude's extra usage.
+struct UsageCredits: Codable, Hashable, Sendable {
+    var label: String
+    var balance: Double? = nil
+}
+
 struct UsageAccount: Codable, Identifiable, Hashable, Sendable {
     var name: String
     var plan: String?
     var limits: [UsageLimit]
     /// What the plan holds beside its windows (Codex credits, Claude extra usage).
     var facts: [UsageFact]? = nil
+    var credits: UsageCredits? = nil
     var note: String?
     var error: String?
     /// The engine slot the account serves (`claude-code-2`): how the model picker finds its quota.

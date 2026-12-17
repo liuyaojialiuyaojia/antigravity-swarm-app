@@ -25,6 +25,8 @@ export interface UsageAccount {
   /** Rows beside the windows that a runner reads from the plan (Codex credits and reset credits,
    *  Claude extra usage): passed through as the runner sent them. */
   facts?: { id: string; title: string; value: string }[] | null;
+  /** Set when the plan keeps working past a window that ran out (Codex credits, Claude extra usage). */
+  credits?: { label: string; balance?: number | null } | null;
   note?: string | null;
   error?: string | null;
   updated?: number;

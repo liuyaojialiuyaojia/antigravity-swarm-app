@@ -669,6 +669,23 @@ def codex_facts(data):
     return facts
 
 
+def codex_credits(data):
+    """What carries Codex past a window that ran out: its credit balance, as the picker's "on credits"
+    marker (the user, 2026-12-17: a full week with 30k credits left is a choice, not a stop)."""
+    credits = data.get("credits") if isinstance(data.get("credits"), dict) else {}
+    if credits.get("overage_limit_reached"):
+        return None
+    if credits.get("unlimited"):
+        return {"label": "unlimited credits", "balance": None}
+    try:
+        balance = float(credits.get("balance") or 0)
+    except (TypeError, ValueError):
+        balance = 0.0
+    if not credits.get("has_credits") or balance <= 0:
+        return None
+    return {"label": "{:,.0f} credits".format(balance), "balance": balance}
+
+
 def codex_account_usage(acc, timeout=15):
     """Fetch ChatGPT /wham/usage for one Codex account with 5-minute cache and 429 backoff."""
     aid = acc.get("account_id") or acc.get("id") or "codex"
@@ -749,6 +766,9 @@ def codex_account_usage(acc, timeout=15):
 
     plan, limits = parse_codex_usage(data)
     row = dict(base_row, plan=plan, limits=limits, facts=codex_facts(data), updated=int(now_t))
+    credits = codex_credits(data)
+    if credits:
+        row["credits"] = credits
     with _USAGE_LOCK:
         _USAGE_CACHE[aid] = {"at": now_t, "backoff_until": 0, "row": row}
     return row
