@@ -1076,9 +1076,20 @@ export class Board {
   }
 
   transcript(name: string, full = 40_000, short = 30_000): { text: string; omitted: number } {
-    const rows = this.all("SELECT step, role, tool, text, ts FROM steps WHERE agent = ? ORDER BY step", name) as Row[];
+    const rows = this.all("SELECT step, role, tool, text, ts, key FROM steps WHERE agent = ? ORDER BY step", name);
     const turns: Row[][] = [];
-    for (const r of rows) {
+    for (const [index, r] of rows.entries()) {
+      // pump records its generated input after the system event. Keep the event, not a
+      // second resume notice or the instructions and nested transcript from a prior move.
+      const prev = rows[index - 1];
+      if (r.role === "user" && prev?.role === "system" && (
+        (prev.key?.startsWith("resume:") && r.text === prev.text) ||
+        ((prev.key === "engine" || prev.key?.startsWith("move:")) &&
+          r.text.startsWith("[agentix] You are ") && r.text.includes(prev.text + " This is a new conversation"))
+      )) {
+        prev.delivery = r.step;
+        continue;
+      }
       if (r.role === "user" || r.role === "system" || !turns.length) turns.push([r]);
       else turns[turns.length - 1].push(r);
     }
@@ -1088,17 +1099,32 @@ export class Board {
       if (t.startsWith("[agentix]")) return clip(t, 400);
       return clip(t, t.startsWith("New posts for you") ? limit : limit * 2);
     };
-    const head = (r: Row) => `### step ${r.step}, ${r.role === "user" ? (String(r.text).startsWith("New posts for you") || String(r.text).startsWith("[agentix]") ? "board" : person.Name) : r.role}, ${stamp(r.ts)}`;
+    const head = (r: Row) => {
+      const who = r.role === "user" ? (this.isSystemInput(r.text) ? "board" : person.Name) : r.role;
+      const steps = r.delivery ? `${r.step}–${r.delivery}` : r.step;
+      return `### step ${steps}, ${who}, ${stamp(r.ts)}`;
+    };
+    const fullLimit = 6000, briefLimit = 2000;
+    const finalReply = (turn: Row[]) => turn.filter((r) => r.role === "assistant").at(-1);
     const whole = (turn: Row[]) => turn.map((r) => r.role === "tool"
       ? `- ${r.tool ?? "tool"} (step ${r.step}): ${clip(String(r.text).replace(/\s+/g, " "), 240)}`
-      : `${head(r)}\n${r.role === "user" ? input(r, 6000) : clip(String(r.text), 6000)}`).join("\n\n");
+      : `${head(r)}\n${r.role === "user" ? input(r, fullLimit) : clip(String(r.text), fullLimit)}`).join("\n\n");
     const brief = (turn: Row[]) => {
-      const said = turn.filter((r) => r.role === "assistant");
+      const reply = finalReply(turn);
       const tools = turn.filter((r) => r.role === "tool").length;
       const first = turn[0];
       const parts = [`${head(first)}\n${first.role === "user" ? input(first, 1500) : clip(String(first.text), 1500)}`];
-      if (said.length) parts.push(`${head(said[said.length - 1])}${tools ? ` (after ${tools} tool calls)` : ""}\n${clip(String(said[said.length - 1].text), 2000)}`);
+      if (reply) parts.push(`${head(reply)}${tools ? ` (after ${tools} tool calls)` : ""}\n${clip(reply.text, briefLimit)}`);
       return parts.join("\n\n");
+    };
+    // Only count final replies after their turn fits. A clipped reply can still have
+    // useful text in the board copy, especially in the shorter, earlier turns.
+    const included = new Map<string, number>();
+    const includeReply = (turn: Row[], limit: number) => {
+      const reply = finalReply(turn);
+      if (!reply || reply.text.length > limit) return;
+      const text = reply.text.trim();
+      included.set(text, (included.get(text) ?? 0) + 1);
     };
     const recent: string[] = [], earlier: string[] = [];
     let used = 0, i = turns.length - 1;
@@ -1106,6 +1132,7 @@ export class Board {
       const text = whole(turns[i]);
       if (used + text.length > full && recent.length) break;
       recent.unshift(text);
+      includeReply(turns[i], fullLimit);
       used += text.length;
     }
     used = 0;
@@ -1113,16 +1140,29 @@ export class Board {
       const text = brief(turns[i]);
       if (used + text.length > short) break;
       earlier.unshift(text);
+      includeReply(turns[i], briefLimit);
       used += text.length;
     }
-    const omitted = i >= 0 ? turns[i][turns[i].length - 1].step : 0;
-    const posts = this.all("SELECT * FROM posts WHERE sender = ? ORDER BY seq DESC LIMIT 12", name).reverse()
-      .map((p) => ({ ...p, text: clip(String(p.text), 3000) }));
+    const omitted = i >= 0 ? turns[i + 1][0].step - 1 : 0;
+    const channel = this.chatChannel(this.agent(name) ?? { name });
+    const copies: string[] = [];
+    const posts = this.all(`SELECT p.*, EXISTS (SELECT 1 FROM mentions m WHERE m.name = ? AND m.seq = p.seq) AS to_user
+      FROM posts p WHERE p.sender = ? ORDER BY p.seq DESC LIMIT 12`, person.id, name)
+      .filter((p) => {
+        // recordFinalReply writes an untitled chat post to the user. An explicit
+        // post has a title and a forward has a citation, even with identical text.
+        const count = included.get(p.text);
+        if (!count || !p.to_user || p.channel !== channel || p.title || p.cite || p.cite_ref) return true;
+        included.set(p.text, count - 1);
+        copies.unshift(`${p.channel}#${p.n}`);
+        return false;
+      }).reverse().map((p) => ({ ...p, text: clip(String(p.text), 3000) }));
     const text = [
       `# Record of the old conversation (${rows.length} steps)`,
       ...(omitted ? [`Steps 1 to ${omitted} are left out here.`] : []),
       ...(earlier.length ? ["## Earlier turns: input and final reply", ...earlier] : []),
       "## The latest turns in full", ...recent,
+      ...(copies.length ? [`Replies above also on the board: ${copies.join(", ")}.`] : []),
       ...(posts.length ? ["## Its latest posts on the board", this.posts(posts, "")] : []),
     ].join("\n\n");
     return { text, omitted };

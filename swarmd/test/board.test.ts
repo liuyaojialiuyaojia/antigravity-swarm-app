@@ -397,6 +397,69 @@ describe("board", () => {
     expect(pinnedHandoff.text).not.toContain("unpinned background agent");
   });
 
+  it("sends visible replies once on repeated moves without replaying old handoff instructions", () => {
+    t.board.start({ name: "w", text: "original task", model: "claude-code" });
+    t.board.receive("mac", { type: "session", agent: "w", session_id: "C1" });
+    t.board.receive("mac", { type: "step", agent: "w", role: "assistant", text: "  reply to keep\n" });
+    t.end("w");
+    t.board.setModel("w", "antigravity");
+    const first = t.sent.at(-1).text;
+    expect(first.match(/reply to keep/g)).toHaveLength(1);
+    expect(first).toContain("w#2");
+    expect(first).not.toContain("## Its latest posts on the board");
+    t.board.receive("mac", { type: "session", agent: "w", session_id: "G1" });
+    t.end("w");
+    t.board.setModel("w", "claude-code");
+    const second = t.sent.at(-1).text;
+    expect(second.match(/This is a new conversation/g)).toHaveLength(1);
+    expect(second.match(/reply to keep/g)).toHaveLength(1);
+    expect(second).toContain("original task");
+    expect(t.sql.exec("SELECT text FROM posts WHERE sender = 'w'").toArray()).toEqual([{ text: "reply to keep" }]);
+    expect(t.sql.exec("SELECT step FROM steps WHERE text = ?", first).toArray()).toHaveLength(1);
+  });
+
+  it("retains independent posts and forwards even if their bodies match a visible reply", () => {
+    t.board.start({ name: "w", text: "same", model: "claude-code" });
+    t.board.start({ name: "peer", text: "other task", model: "claude-code" });
+    t.board.receive("mac", { type: "step", agent: "w", role: "assistant", text: "same" });
+    t.end("w");
+    t.call("w", "post", { channel: "w", title: "Result", text: "same", to: ["peer"] });
+    t.call("w", "forward", { to: "peer", message: "original request", context: "same" });
+    const text = t.board.transcript("w").text;
+    expect(text.match(/\bsame\b/g)).toHaveLength(4); // user, assistant, explicit post and forward
+    expect(text).toContain("w#3 Result");
+    expect(text).toContain("original request");
+  });
+
+  it("only deduplicates complete replies in the accepted full or brief turns", () => {
+    const long = "x".repeat(2100) + " unique tail";
+    t.board.start({ name: "w", text: "first", model: "claude-code" });
+    for (const reply of ["first reply", long, "last reply"]) {
+      if (reply !== "first reply") t.board.say("w", "next");
+      t.board.receive("mac", { type: "step", agent: "w", role: "assistant", text: reply });
+      t.end("w");
+    }
+    const brief = t.board.transcript("w", 1);
+    expect(brief.text.match(/first reply/g)).toHaveLength(1);
+    expect(brief.text).toContain("unique tail");
+    expect(brief.text.match(/last reply/g)).toHaveLength(1);
+    const omitted = t.board.transcript("w", 1, 0);
+    expect(omitted.omitted).toBe(4);
+    expect(omitted.text).toContain("first reply");
+    expect(omitted.text).toContain("unique tail");
+    expect(omitted.text.match(/last reply/g)).toHaveLength(1);
+  });
+
+  it("folds only a board-generated resume echo, keeping later identical user messages", () => {
+    t.board.step("w", "system", null, "[agentix] resume now", "resume:123");
+    t.board.step("w", "user", null, "[agentix] resume now", null);
+    t.board.step("w", "user", null, "[agentix] resume now", null);
+    t.board.step("w", "user", null, "[agentix] You are w on the board: an ordinary quote", null);
+    const text = t.board.transcript("w").text;
+    expect(text.match(/resume now/g)).toHaveLength(2);
+    expect(text).toContain("an ordinary quote");
+  });
+
   it("keeps assistant text starting with NO_REPLY intact without runaway truncation", () => {
     t.board.start({ name: "lead", text: "go", cwd: "mac:~/w", model: "claude-code" });
     t.call("lead", "spawn", { id: "w", name: "w", channel: "work", brief_title: "T w", brief: "do it", model: "antigravity" , repo: "none" });
