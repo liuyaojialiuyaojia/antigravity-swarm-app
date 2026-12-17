@@ -81,9 +81,9 @@ describe("board", () => {
   it("tells every machine each agent's conversation and name, so an @id becomes a link anywhere", () => {
     t.board.start({ name: "lead", text: "hello", cwd: "mac:~/w", model: "antigravity/gemini-3.8-flash-low" });
     t.board.receive("mac", { type: "session", agent: "lead", session_id: "s-lead" });
-    expect(t.named.at(-1).agents).toEqual({ lead: { session: "s-lead", notify: true, pinned: true, working: true } });
+    expect(t.named.at(-1).agents).toEqual({ lead: { session: "s-lead", compact_at: 400000, notify: true, pinned: true, working: true } });
     t.call("lead", "update", { name: "Lead" });
-    expect(t.named.at(-1).agents).toEqual({ lead: { session: "s-lead", label: "Lead", notify: true, pinned: true, working: true } });
+    expect(t.named.at(-1).agents).toEqual({ lead: { session: "s-lead", compact_at: 400000, label: "Lead", notify: true, pinned: true, working: true } });
   });
 
   it("starts a top-level agent, which is in no channel, with Ada's message", () => {
@@ -1569,6 +1569,40 @@ describe("auto-resume on restart", () => {
     expect(paged).toMatch(/More posts follow: read again with since=\d+\./);
   });
 
+  it("follows the engine after a move and preserves an explicit window until reset", () => {
+    const t = setup();
+    const engines = { ...t.engines, codex: { models: ["gpt"], default: "gpt" } };
+    t.board.receive("mac", { type: "hello", home: "~", engines, busy: [] });
+    t.board.start({ name: "w", text: "go", model: "claude-code" });
+    for (const [engine, threshold] of [["claude-code", 400000], ["codex", 500000], ["antigravity", 400000]] as const) {
+      if (engine !== "claude-code") t.board.setModel("w", engine);
+      expect(t.sent.at(-1)).toMatchObject({ type: "send", engine, compact_at: threshold });
+      t.board.receive("mac", { type: "session", agent: "w", session_id: engine });
+      expect(t.named.at(-1).agents.w.compact_at).toBe(engine === "codex" ? undefined : threshold);
+      t.end("w");
+    }
+    t.call("w", "update", { compact_at: 500000 });
+    t.board.setModel("w", "claude-code");
+    expect(t.sent.at(-1).compact_at).toBe(500000);
+    t.end("w");
+    expect(t.call("w", "update", { model: "codex", compact_at: 0 }).text).toContain("default (500000 tokens)");
+    expect(t.sent.at(-1).compact_at).toBe(500000);
+  });
+
+  it("converts the old 500k default once and never rewrites custom choices on restart", () => {
+    const t = setup();
+    t.board.start({ name: "auto", text: "go", model: "claude-code" });
+    t.board.start({ name: "custom", text: "go", model: "antigravity" });
+    t.sql.exec("DELETE FROM app_state WHERE key = 'compact_auto_v1'");
+    t.sql.exec("UPDATE agents SET compact_at = CASE name WHEN 'auto' THEN 500000 ELSE 650000 END");
+    const link = { connected: () => false, send: () => false };
+    const upgraded = new Board(t.sql, link);
+    expect(upgraded.agent("auto")?.compact_at).toBe(0);
+    expect(upgraded.agent("custom")?.compact_at).toBe(650000);
+    t.call("auto", "update", { compact_at: 500000 });
+    expect(new Board(t.sql, link).agent("auto")?.compact_at).toBe(500000);
+  });
+
   it("per-agent compact_at validates, persists, and syncs via update, spawn, send and runner hello", () => {
     const t = setup();
     t.board.start({ name: "lead", text: "go", model: "claude-code/opus" });
@@ -1603,16 +1637,16 @@ describe("auto-resume on restart", () => {
     expect(up.text).toContain("compact_at 650000");
     expect(t.named.at(-1)?.agents?.lead?.compact_at).toBe(650_000);
 
-    // Spawn worker without compact_at defaults to 500000 (500k) on both engines.
+    // An unset threshold follows the engine, including on the first send.
     t.sent.length = 0;
     const spDef = t.call("lead", "spawn", {
       id: "default-w", name: "DefaultW", brief_title: "work", channel: "default-w",
       brief: "do default work", repo: "none",
     });
     expect(spDef.isError).toBe(false);
-    expect(t.board.agent("default-w")?.compact_at).toBe(500_000);
+    expect(t.board.agent("default-w")?.compact_at).toBe(0);
     const defaultSend = t.sent.find((m: any) => m.type === "send" && m.agent === "default-w");
-    expect(defaultSend?.compact_at).toBe(500_000);
+    expect(defaultSend?.compact_at).toBe(400_000);
 
     // Spawn worker with shorthand "350k" compact_at and verify first send carries 350000.
     t.sent.length = 0;
@@ -1640,20 +1674,20 @@ describe("auto-resume on restart", () => {
     expect(t.named.at(-1)?.agents?.lead?.compact_at).toBe(650_000);
     expect(t.named.at(-1)?.agents?.watcher?.compact_at).toBe(350_000);
 
-    // Resetting compact_at with 0 restores default 500000 (omitted from compact names directory).
+    // A reset sends the Claude default explicitly to runners whose fallback is 500k.
     t.named.length = 0;
     const cleared = t.call("lead", "update", { agent: "watcher", compact_at: 0 });
     expect(cleared.isError).toBe(false);
-    expect(cleared.text).toContain("compact_at reset to default (500000 tokens)");
+    expect(cleared.text).toContain("compact_at reset to default (400000 tokens)");
     expect(cleared.text).not.toContain("compact_at 350000");
-    expect(t.board.agent("watcher")?.compact_at).toBe(500_000);
-    expect(t.named.at(-1)?.agents?.watcher?.compact_at).toBeUndefined();
+    expect(t.board.agent("watcher")?.compact_at).toBe(0);
+    expect(t.named.at(-1)?.agents?.watcher?.compact_at).toBe(400_000);
 
-    // Subsequent send carries compact_at: 500000 for reset agent.
+    // Subsequent sends agree with the directory.
     t.sent.length = 0;
     t.call("lead", "post", { channel: "watch", title: "ping", text: "hi", to: ["watcher"] });
     const nextSend = t.sent.find((m: any) => m.type === "send" && m.agent === "watcher");
-    expect(nextSend?.compact_at).toBe(500_000);
+    expect(nextSend?.compact_at).toBe(400_000);
   });
 
   it("separates internal posts from single-recipient forwards", () => {

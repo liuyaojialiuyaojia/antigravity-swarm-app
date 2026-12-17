@@ -115,6 +115,27 @@ function makeHub(env: Record<string, unknown> = {}) {
 }
 
 describe("Hub /v1/sessions and /v1/meta", () => {
+  it("passes engine defaults or an explicit override before the first App turn", async () => {
+    const { hub, connectRunner } = makeHub();
+    let id = 0;
+    connectRunner("mac", { always_on: true, default: true }, (req) => ({
+      body: { session: { id: "session-" + ++id }, seen: JSON.parse(req.body || "{}") },
+    }));
+    for (const [engine, override, expected] of [
+      ["claude-code-2", undefined, 400000], ["antigravity", 0, 400000],
+      ["codex-2", undefined, 500000], ["claude-code", 650000, 650000],
+    ] as const) {
+      const res = await hub.fetch(new Request("https://hub.test/v1/sessions", {
+        method: "POST", body: JSON.stringify({ engine, text: "go", compact_at: override }),
+      }));
+      expect(res.status).toBe(200);
+      const data: any = await res.json();
+      expect(data.seen.compact_at).toBe(expected);
+      const agent = await hub.fetch(new Request("https://hub.test/api/agents/" + data.agent));
+      expect((await agent.json() as any).compact_at).toBe(override ?? 0);
+    }
+  });
+
   it("POST /v1/sessions routes to the default cloud runner and forwards cwd as given (~/workspace when absent)", async () => {
     const { hub, requests, connectRunner } = makeHub();
     connectRunner("mac", { always_on: false, default: false }, () => ({ body: { session: { id: "mac-s" } } }));
@@ -135,7 +156,7 @@ describe("Hub /v1/sessions and /v1/meta", () => {
       expect(res.status).toBe(200);
       const data: any = await res.json();
       expect(data.session.id).toBe("cloud-s");
-      expect(data.seen).toEqual({ text: payload.text, cwd });
+      expect(data.seen).toEqual({ text: payload.text, cwd, compact_at: 400000 });
     }
     expect(requests.filter((r) => r.path === "/v1/sessions").every((r) => r.machine === "cloud")).toBe(true);
   });
@@ -152,7 +173,7 @@ describe("Hub /v1/sessions and /v1/meta", () => {
     expect(res.status).toBe(200);
     const data: any = await res.json();
     expect(data.session.id).toBe("mac-s");
-    expect(data.seen).toEqual({ text: "on the mac", cwd: "~/Documents" });
+    expect(data.seen).toEqual({ text: "on the mac", cwd: "~/Documents", compact_at: 400000 });
     const sessionReqs = requests.filter((r) => r.path === "/v1/sessions");
     expect(sessionReqs).toHaveLength(1);
     expect(sessionReqs[0].machine).toBe("mac");
@@ -192,7 +213,7 @@ describe("Hub /v1/sessions and /v1/meta", () => {
     const sessionReqs = requests.filter((r) => r.path === "/v1/sessions");
     expect(sessionReqs).toHaveLength(1);
     expect(sessionReqs[0].machine).toBe("cloud");
-    expect(JSON.parse(sessionReqs[0].body)).toEqual({ text: "fallback chat", cwd: "~/workspace" });
+    expect(JSON.parse(sessionReqs[0].body)).toEqual({ text: "fallback chat", cwd: "~/workspace", compact_at: 400000 });
   });
 
   it("POST /v1/sessions returns the adopted board agent id matching GET /v1/sessions?v=2 agents map", async () => {

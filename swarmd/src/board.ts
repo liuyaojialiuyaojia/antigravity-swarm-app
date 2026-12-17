@@ -69,7 +69,9 @@ const NO_REPLY_RE = /^[\s`*_]*NO_REPLY/;
 const SUB_LOOP_MAX = 8;
 const SUB_LOOP_WINDOW = 5 * 60_000;
 const COMPACT_AT_MIN = 350_000;
-const COMPACT_AT_DEFAULT = 500_000;
+// Runners omit 500k from their directory and use Codex's native configuration at that value.
+const RUNNER_COMPACT_DEFAULT = 500_000;
+const COMPACT_AUTO = 0;
 const COMPACT_AT_MAX = 800_000;
 const PIN_STEP = 1000;
 
@@ -86,7 +88,7 @@ CREATE TABLE IF NOT EXISTS agents (
   taken TEXT, stopped_at INTEGER NOT NULL DEFAULT 0, resumes TEXT NOT NULL DEFAULT '[]',
   chat_step INTEGER NOT NULL DEFAULT 0, repo TEXT NOT NULL DEFAULT '',
   retries INTEGER NOT NULL DEFAULT 0, retry_at INTEGER NOT NULL DEFAULT 0,
-  compact_at INTEGER NOT NULL DEFAULT 500000,
+  compact_at INTEGER NOT NULL DEFAULT 0,
   pin TEXT NOT NULL DEFAULT 'none',
   pin_order REAL NOT NULL DEFAULT 0,
   pin_folded INTEGER NOT NULL DEFAULT 0,
@@ -126,29 +128,34 @@ function integer(value: unknown, name: string): number | undefined {
   return Number.isInteger(n) && n >= 0 ? n : refuse(`${name} must be a whole number`);
 }
 
-function effectiveCompactAt(value: unknown): number {
-  const n = Number(value);
-  return Number.isFinite(n) && n >= COMPACT_AT_MIN && n <= COMPACT_AT_MAX ? Math.round(n) : COMPACT_AT_DEFAULT;
+export function defaultCompactAt(engine: string): number {
+  const family = engineFamily(engine);
+  return family === "claude-code" || family === "antigravity" ? 400_000 : RUNNER_COMPACT_DEFAULT;
 }
 
-function parseCompactAt(value: unknown): number | undefined {
+function effectiveCompactAt(value: unknown, engine: string): number {
+  const n = Number(value);
+  return Number.isFinite(n) && n >= COMPACT_AT_MIN && n <= COMPACT_AT_MAX ? Math.round(n) : defaultCompactAt(engine);
+}
+
+export function parseCompactAt(value: unknown): number | undefined {
   if (value === undefined) return undefined;
-  if (value === null || value === "") return COMPACT_AT_DEFAULT;
+  if (value === null || value === "") return COMPACT_AUTO;
   let n: number;
   if (typeof value === "string") {
     const trimmed = value.trim();
-    if (!trimmed || trimmed === "0") return COMPACT_AT_DEFAULT;
+    if (!trimmed || trimmed === "0") return COMPACT_AUTO;
     const km = /^(\d+)\s*[kK]$/.exec(trimmed);
     n = km ? Number(km[1]) * 1000 : Number(trimmed);
   } else {
     n = Number(value);
   }
   if (!Number.isInteger(n) || n < 0) {
-    refuse(`compact_at must be 0 (default ${COMPACT_AT_DEFAULT}) or a whole number of tokens between ${COMPACT_AT_MIN} and ${COMPACT_AT_MAX}`);
+    refuse(`compact_at must be 0 (engine default) or a whole number of tokens between ${COMPACT_AT_MIN} and ${COMPACT_AT_MAX}`);
   }
-  if (n === 0) return COMPACT_AT_DEFAULT;
+  if (n === 0) return COMPACT_AUTO;
   if (n < COMPACT_AT_MIN || n > COMPACT_AT_MAX) {
-    refuse(`compact_at must be 0 (default ${COMPACT_AT_DEFAULT}) or between ${COMPACT_AT_MIN} and ${COMPACT_AT_MAX} tokens (got ${n})`);
+    refuse(`compact_at must be 0 (engine default) or between ${COMPACT_AT_MIN} and ${COMPACT_AT_MAX} tokens (got ${n})`);
   }
   return n;
 }
@@ -172,6 +179,12 @@ export class Board {
 
   constructor(private sql: Sql, private link: Link, private now: () => number = Date.now) {
     sql.exec(SCHEMA);
+    // Older boards stored the default as 500k. Convert it once, so a later explicit
+    // 500k choice survives both engine switches and subsequent Hub restarts.
+    if (!this.one("SELECT 1 FROM app_state WHERE key = 'compact_auto_v1'")) {
+      sql.exec("UPDATE agents SET compact_at = 0 WHERE compact_at = 500000");
+      sql.exec("INSERT OR IGNORE INTO app_state (key, body) VALUES ('compact_auto_v1', 'true')");
+    }
   }
 
   private all(query: string, ...bindings: any[]): Row[] { return this.sql.exec(query, ...bindings).toArray(); }
@@ -563,10 +576,10 @@ export class Board {
   /** An agent as tools show it: a list item of two lines. */
   record(a: Row, me?: Row): string {
     const last = a.last_post && this.one("SELECT channel, n FROM posts WHERE seq = ?", a.last_post);
-    const compactAt = effectiveCompactAt(a.compact_at);
+    const compactAt = effectiveCompactAt(a.compact_at, a.engine);
     const where = [
       `${a.machine}:${a.cwd}`, `${a.engine}/${a.model}`,
-      compactAt !== COMPACT_AT_DEFAULT ? `compact_at ${compactAt}` : "",
+      compactAt !== defaultCompactAt(a.engine) ? `compact_at ${compactAt}` : "",
       last ? `last post ${this.cite(last, "")}` : "",
       a.session_id ? `conversation ${a.session_id}` : "",
     ].filter(Boolean).join(", ");
@@ -616,7 +629,7 @@ export class Board {
     const token = [...crypto.getRandomValues(new Uint8Array(20))].map((b) => b.toString(16).padStart(2, "0")).join("");
     const cwd = repo ? `~/worktrees/${name}/${repo}` : place.path;
     this.sql.exec(
-      "INSERT INTO agents (name, token, channel, machine, cwd, engine, model, repo, delivered, created, pin, pin_order, pin_folded, turn_targets) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'none', 0, 0, '[]')",
+      "INSERT INTO agents (name, token, channel, machine, cwd, engine, model, repo, delivered, created, compact_at, pin, pin_order, pin_folded, turn_targets) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'none', 0, 0, '[]')",
       name, token, channel ?? "", place.machine, cwd, model.engine, model.model, repo, this.top(), this.now(),
     );
     return this.agent(name)!;
@@ -776,7 +789,7 @@ export class Board {
    *  eligibility (true iff pinned & unfolded), to one machine or all. */
   names(machine?: string): void {
     const wakes = this.upcomingWakes();
-    const allAgents = this.all("SELECT name, session_id, display_name, compact_at, pin, pin_folded, working FROM agents WHERE session_id IS NOT NULL");
+    const allAgents = this.all("SELECT name, session_id, display_name, engine, compact_at, pin, pin_folded, working FROM agents WHERE session_id IS NOT NULL");
     const byName = new Map<string, Row>(allAgents.map((a) => [String(a.name), a]));
     // Also fetch any host without a session_id so child notify checks work accurately.
     const topFold = new Map<string, boolean>();
@@ -792,13 +805,13 @@ export class Board {
       return false;
     };
     const agents = Object.fromEntries(allAgents.map((a) => {
-      const compactAt = effectiveCompactAt(a.compact_at);
+      const compactAt = effectiveCompactAt(a.compact_at, a.engine);
       return [a.name, {
         session: a.session_id,
         label: a.display_name || undefined,
         wake: wakes.get(a.name)?.at,
         wake_title: wakes.get(a.name)?.title || undefined,
-        compact_at: compactAt !== COMPACT_AT_DEFAULT ? compactAt : undefined,
+        compact_at: compactAt !== RUNNER_COMPACT_DEFAULT ? compactAt : undefined,
         notify: isNotifiable(a),
         pinned: (a.pin && a.pin !== "none") || undefined,
         working: Number(a.working) > 0 || undefined,
@@ -1008,7 +1021,7 @@ export class Board {
     const fresh = ablation.has("fresh") && !resumed && !(direct.length && !intro);
     const sent = this.link.send(a.machine, {
       type: "send", agent: name, turn: a.turn + 1, engine: a.engine, cwd: a.cwd, model: a.model,
-      compact_at: effectiveCompactAt(a.compact_at),
+      compact_at: effectiveCompactAt(a.compact_at, a.engine),
       ...(a.repo ? { repo: a.repo } : {}),
       session_id: fresh ? null : a.session_id, text,
       ...((fresh || !a.session_id) && a.display_name ? { title: a.display_name } : {}),
@@ -1440,7 +1453,7 @@ export class Board {
   }
 
   /** Adopts a conversation onto the board (idempotent by `session_id`). Defaults to `pin = 'none'` unless `pin` is passed. */
-  adopt(machine: string, input: { name?: string; cwd?: string; engine?: string; model?: string; session_id?: string; display_name?: string; pin?: string }): Row {
+  adopt(machine: string, input: { name?: string; cwd?: string; engine?: string; model?: string; session_id?: string; display_name?: string; pin?: string; compact_at?: number }): Row {
     const sid = input.session_id ? String(input.session_id) : "";
     if (sid && this.isRetired(sid) && !this.bySession(sid)) refuse(`conversation ${sid} was retired when its agent moved`);
     if (input.name) {
@@ -1464,6 +1477,7 @@ export class Board {
       ? "~/workspace"
       : rawCwd;
     const a = this.create(this.id(), { machine, path: normCwd }, { engine: String(input.engine || "unknown"), model: String(input.model ?? "") }, null);
+    if (input.compact_at) this.sql.exec("UPDATE agents SET compact_at = ? WHERE name = ?", input.compact_at, a.name);
     if (input.display_name) this.sql.exec("UPDATE agents SET display_name = ? WHERE name = ?", oneLine(input.display_name), a.name);
     if (input.session_id) {
       this.sql.exec("UPDATE agents SET session_id = ? WHERE name = ?", String(input.session_id), a.name);
@@ -1949,7 +1963,7 @@ export class Board {
       }
       const place = this.placeBeside(me);
       const model = this.model(args.model, me, place.machine);
-      const compactAt = parseCompactAt(args.compact_at) ?? COMPACT_AT_DEFAULT;
+      const compactAt = parseCompactAt(args.compact_at) ?? COMPACT_AUTO;
 
       // Resolve pin target before inserting so invalid pin targets refuse cleanly.
       // With no `pin`, the peer shows under whoever started it (or under that agent's own host: one
@@ -2094,8 +2108,8 @@ export class Board {
       if (compactAt !== undefined) {
         this.sql.exec("UPDATE agents SET compact_at = ? WHERE name = ?", compactAt, a.name);
         this.names();
-        const reset = args.compact_at === 0 || args.compact_at === "0" || args.compact_at === "" || args.compact_at === null;
-        changed.push(reset ? `compact_at reset to default (${COMPACT_AT_DEFAULT} tokens)` : `compact_at ${compactAt} tokens`);
+        const reset = compactAt === COMPACT_AUTO;
+        changed.push(reset ? `compact_at reset to default (${defaultCompactAt(targetModel.engine)} tokens)` : `compact_at ${compactAt} tokens`);
       }
       if (model) {
         changed.push(this.applyModel(a, model) === "moved"
