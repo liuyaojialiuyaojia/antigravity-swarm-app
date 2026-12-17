@@ -211,8 +211,8 @@ struct ChatView: View {
     /// safe area (the bottom of the toolbar), between the bar's round buttons on either side. On
     /// iPhone and iPad it is the toolbar's principal item instead (`toolbar`).
     private var header: some View {
-        ChatHeader(title: title)
-            .frame(maxWidth: 360)
+        ChatHeader(title: title, subtitle: model.placeLabel(sessionID))
+            .frame(maxWidth: 480)
             // Clear of the bar's round buttons (16 + 44.7 pt) by the gap the bar itself leaves
             // between two buttons.
             .padding(.horizontal, ChatHeader.sideInset)
@@ -810,7 +810,7 @@ struct ChatView: View {
     private var toolbar: some ToolbarContent {
 #if !targetEnvironment(macCatalyst)
         ToolbarItem(placement: .principal) {
-            ChatHeader(title: title)
+            ChatHeader(title: title, subtitle: model.placeLabel(sessionID))
                 .frame(maxWidth: 360)
                 .transaction(value: sessionID) { $0.animation = nil }
         }

@@ -142,6 +142,8 @@ final class ComposerView: UIView, UITextViewDelegate, UIGestureRecognizerDelegat
     var onEvent: ((ComposerEvent) -> Void)?
     /// The composer's `@` menu: every board agent for the draft's chat (`Mentions.rows`).
     var agentRows: ((String?, String) async -> [Mentions.Row])?
+    /// New Chat only: the "+" menu's Machine and Folder choices (`Place.menu`).
+    var placeMenu: ((UIView) -> [UIMenuElement])?
     var apiProvider: (() -> API?)?
     /// The transcript's scroll view, locked while a hold records.
     weak var lockedScroll: UIScrollView?
@@ -1105,6 +1107,9 @@ final class ComposerView: UIView, UITextViewDelegate, UIGestureRecognizerDelegat
                 self.onEvent?(.modelPicker(self.panel.frame))
             }
             items.append(UIMenu(options: .displayInline, children: [model]))
+        }
+        if config.screen == .home, let place = placeMenu?(self) {
+            items.append(contentsOf: place)
         }
         return items
     }

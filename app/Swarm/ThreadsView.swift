@@ -41,6 +41,7 @@ struct ThreadsView: View {
         return Fuzzy.score(q, plain(s.title)) != nil
             || s.preview.localizedCaseInsensitiveContains(q)
             || (s.cwd ?? "").localizedCaseInsensitiveContains(q)
+            || (s.machine ?? "").localizedCaseInsensitiveContains(q)
             || (model.boardIDs[s.id].map { Fuzzy.score(q, $0) != nil } ?? false)
     }
 
@@ -585,6 +586,8 @@ private struct PinnedChildRow: View {
                 .font(.ui(size: 17, weight: unread ? .semibold : .regular))
                 .foregroundStyle(Color.primary)
                 .lineLimit(1)
+                .layoutPriority(1)
+            MachineTag(session: session)
             Spacer(minLength: 4)
         }
         .padding(.leading, RowMetrics.titleInset)
@@ -820,6 +823,22 @@ private struct SectionHeader: View {
 #endif
 }
 
+/// The machine a chat runs on, after its name in the chat list: quiet, and the first thing to give way.
+private struct MachineTag: View {
+    let session: SessionSummary
+
+    var body: some View {
+        if let machine = session.machine ?? API.machine(of: session.id), !machine.isEmpty {
+            Text(machine)
+                .font(.ui(size: 12))
+                .foregroundStyle(.tertiary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .accessibilityLabel("on \(machine)")
+        }
+    }
+}
+
 /// A top-level pinned chat in the sidebar (Mac, iPad) and drawer (iPhone).
 struct SidebarRow<Items: View>: View {
     @Environment(AppModel.self) private var model
@@ -854,6 +873,9 @@ struct SidebarRow<Items: View>: View {
                 .foregroundStyle(Color.primary)
                 .lineLimit(1)
                 .padding(.leading, RowMetrics.gap)
+                .layoutPriority(1)
+            MachineTag(session: session)
+                .padding(.leading, 6)
             Spacer(minLength: 6)
         }
         .padding(.trailing, RowMetrics.trailing + (fold == nil ? 0 : RowMetrics.foldWidth + foldTrail))

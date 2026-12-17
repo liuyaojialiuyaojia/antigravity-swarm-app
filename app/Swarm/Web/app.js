@@ -5399,12 +5399,17 @@
           `<button class="home-active-row" type="button" data-open-session="${esc(s.id)}">` +
           `${renderStateGlyph(s.waitingOnYou ? "asking" : (s.working ? "working" : "waiting"), "var(--ink3)")}` +
           `<span class="home-active-text"><span class="home-active-title">${esc(s.title || "")}</span>` +
-          `${s.preview ? `<span class="home-active-sub">${agentTextHtml(s.preview)}</span>` : ""}</span></button>`
+          `${(s.preview || s.machine) ? `<span class="home-active-sub">` +
+            `${s.machine ? `<span class="machine-tag" title="${esc(s.cwd ? s.machine + " · " + s.cwd : s.machine)}">${esc(s.machine)}</span>` : ""}` +
+            `${s.preview ? agentTextHtml(s.preview) : ""}</span>` : ""}</span></button>`
         ).join("")
       : "";
     const errorText = appState.home.error || "";
+    const placeText = appState.home.place || "";
 
     if (existing) {
+      const placeEl = existing.querySelector(".home-place");
+      if (placeEl && placeEl.textContent !== placeText) placeEl.textContent = placeText;
       if (activeRowsHtml !== lastHomeActiveHtml) {
         lastHomeActiveHtml = activeRowsHtml;
         let activeEl = existing.querySelector(".home-active");
@@ -5447,7 +5452,9 @@
     const activeHtml = activeRowsHtml ? `<div class="home-active">${activeRowsHtml}</div>` : "";
     const errorHtml = errorText ? `<div class="home-error">${esc(errorText)}</div>` : "";
 
-    root.innerHTML = `<div class="home-view"><h1 class="home-title">What are we working on?</h1>${activeHtml}${errorHtml}</div>`;
+    // Where the new conversation will run (machine · folder), chosen in the composer's "+" menu.
+    const placeHtml = `<span class="home-place">${esc(placeText)}</span>`;
+    root.innerHTML = `<div class="home-view"><h1 class="home-title">What are we working on?${placeHtml}</h1>${activeHtml}${errorHtml}</div>`;
     window.scrollTo(0, 0);
   }
 
@@ -7178,6 +7185,7 @@
           models: Array.isArray(msg.models) ? msg.models : [],
           engines: Array.isArray(msg.engines) ? msg.engines : [],
           chip: msg.chip || null,
+          place: typeof msg.place === "string" ? msg.place : "",
           active: Array.isArray(msg.active) ? msg.active : [],
           sending: Boolean(msg.sending),
           error: msg.error || null,

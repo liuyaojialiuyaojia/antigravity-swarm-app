@@ -34,6 +34,8 @@ struct SessionSummary: Codable, Identifiable, Hashable, Sendable {
     var color: String? = nil
     /// Started inside another agent's tool call (agy's invoke_subagent / Claude Agent): read-only, never pinned.
     var subagent: Bool? = nil
+    /// The machine the conversation runs on, as the hub names it (absent from an older hub).
+    var machine: String? = nil
 
     var isSubagent: Bool { subagent == true }
     var pinValue: String { pin.flatMap { $0.isEmpty ? nil : $0 } ?? "none" }
@@ -57,6 +59,38 @@ struct SessionSummary: Codable, Identifiable, Hashable, Sendable {
     var folderName: String? {
         guard let cwd, !cwd.isEmpty else { return nil }
         return (cwd as NSString).lastPathComponent
+    }
+}
+
+/// One machine the hub knows, from `GET /v1/machines`.
+struct MachineInfo: Codable, Hashable, Sendable {
+    var name: String
+    var online: Bool
+    var isDefault: Bool
+    var alwaysOn: Bool
+    var last: Double?
+
+    // The decoder turns snake_case keys into camelCase before matching, so these are camelCase.
+    private enum CodingKeys: String, CodingKey {
+        case name, online, last, alwaysOn
+        case isDefault = "default"
+    }
+
+    init(name: String, online: Bool = false, isDefault: Bool = false, alwaysOn: Bool = false, last: Double? = nil) {
+        self.name = name
+        self.online = online
+        self.isDefault = isDefault
+        self.alwaysOn = alwaysOn
+        self.last = last
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        name = try c.decode(String.self, forKey: .name)
+        online = (try? c.decodeIfPresent(Bool.self, forKey: .online)) ?? false
+        isDefault = (try? c.decodeIfPresent(Bool.self, forKey: .isDefault)) ?? false
+        alwaysOn = (try? c.decodeIfPresent(Bool.self, forKey: .alwaysOn)) ?? false
+        last = try? c.decodeIfPresent(Double.self, forKey: .last)
     }
 }
 
@@ -477,6 +511,8 @@ struct SessionState: Codable, Hashable, Sendable {
     var nextWakeTitle: String? = nil
     /// Background subagents, commands, or workflows this conversation is waiting on.
     var backgroundTasks: [BackgroundTask]? = nil
+    /// The machine the conversation runs on, when the hub names it.
+    var machine: String? = nil
 
     var isSubagent: Bool { subagent == true }
 
@@ -486,7 +522,7 @@ struct SessionState: Codable, Hashable, Sendable {
                        hasSubs: hasSubs, nextWake: nextWake, updated: updated,
                        sortAt: sortAt, unreadAt: unreadAt, readAt: readAt,
                        preview: preview, model: model, subagents: subagents, shape: shape, face: face, color: color,
-                       subagent: subagent)
+                       subagent: subagent, machine: machine)
     }
 }
 
@@ -681,10 +717,17 @@ struct Meta: Codable, Sendable {
     var agyEngines: [EngineAccount]?
     /// Every Codex (ChatGPT subscription) account the runner serves.
     var codexEngines: [EngineAccount]?
-    /// The main machine's name.
+    /// The main machine's name (or, for `/v1/meta?machine=`, the machine asked about).
     var machine: String?
     /// Whether "Message While Working" steers by default (false = queue; defaults true).
     var steering: Bool?
+    /// The machine's usual working folders, offered when starting a conversation there.
+    var folders: [Folder]?
+
+    struct Folder: Codable, Hashable, Sendable {
+        var path: String
+        var name: String
+    }
 
     // A session can omit its catalog in a state update. Stay within its engine family.
     func fallbackModels(for source: String?) -> [ModelInfo]? {

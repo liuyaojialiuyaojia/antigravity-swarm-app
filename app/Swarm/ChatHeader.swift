@@ -23,20 +23,51 @@ struct ChatHeader: View {
     /// The pane's worker titles pass their bar's sizes; the chat's header uses the defaults.
     var height: CGFloat = Self.height
     var fontSize: CGFloat? = nil
+    /// Where the conversation runs ("pslab-a800 · ~/Research/X"), in a quieter line: under the name
+    /// on iPhone and iPad, after it past a hairline on the Mac, whose 32 pt row has room for one line.
+    var subtitle: String? = nil
+
+    static let subtitleSize: CGFloat = 11
 
     var body: some View {
         let _ = Perf.count("body.ChatHeader")
         let size = fontSize ?? Self.nameSize
-        Text(title)
+        let name = Text(title)
             .font(.system(size: size, weight: .semibold))
             .foregroundStyle(.primary)
             .lineLimit(1)
             .truncationMode(.tail)
-            .padding(.horizontal, 8)
-            .frame(height: height)
-            .allowsHitTesting(false)
-            .accessibilityAddTraits(.isHeader)
-            .accessibilityLabel(title)
+        Group {
+            if let subtitle, !subtitle.isEmpty {
+                let place = Text(subtitle)
+                    .font(.system(size: Self.subtitleSize))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+#if targetEnvironment(macCatalyst)
+                HStack(spacing: 7) {
+                    name.layoutPriority(1)
+                    Rectangle()
+                        .fill(.quaternary)
+                        .frame(width: 1, height: 11)
+                    place
+                }
+#else
+                VStack(spacing: 1) {
+                    name
+                    place
+                }
+#endif
+            } else {
+                name
+            }
+        }
+        .padding(.horizontal, 8)
+        .frame(height: height)
+        .allowsHitTesting(false)
+        .accessibilityElement(children: .ignore)
+        .accessibilityAddTraits(.isHeader)
+        .accessibilityLabel(subtitle.map { "\(title), \($0)" } ?? title)
     }
 }
 

@@ -230,7 +230,7 @@ struct ModelPickerPanel: View {
     @State private var draft: PickerSelection?
     @State private var showAccounts = false
 
-    private var catalog: PickerCatalog { model.pickerCatalog }
+    private var catalog: PickerCatalog { sessionID == nil ? model.newPickerCatalog : model.pickerCatalog }
     private var sessionID: String? { if case .chat(let id) = target { return id } else { return nil } }
     private var applied: PickerSelection? { sessionID.map { model.chatSelection($0) } ?? model.homeSelection }
     private var working: Bool { sessionID.flatMap { model.details[$0]?.state.working } ?? false }

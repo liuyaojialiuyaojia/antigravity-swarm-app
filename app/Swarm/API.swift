@@ -271,6 +271,21 @@ struct API {
 
     func meta() async throws -> Meta { try await get("/v1/meta") }
 
+    /// One machine's meta (its models, engines and folders); nil asks for the hub's default machine.
+    func meta(machine: String?) async throws -> Meta {
+        guard let machine, !machine.isEmpty else { return try await meta() }
+        var allowed = CharacterSet.urlQueryAllowed
+        allowed.remove(charactersIn: "&+=#?")
+        let q = machine.addingPercentEncoding(withAllowedCharacters: allowed) ?? machine
+        return try await get("/v1/meta?machine=\(q)")
+    }
+
+    /// Every machine the hub knows, with whether it is online now.
+    func machines() async throws -> [MachineInfo] {
+        struct R: Decodable, Sendable { var machines: [MachineInfo] }
+        return try await get("/v1/machines", as: R.self, timeout: 20).machines
+    }
+
     func item(_ session: String, _ id: String) async throws -> Item {
         struct R: Decodable, Sendable { var item: Item }
         return try await get("/v1/sessions/\(session)/items/\(id)", as: R.self).item
@@ -283,10 +298,14 @@ struct API {
 
     /// `mode`: "chat" (the default Antigravity account) or an engine id of either engine
     /// ("claude", "claude-code", "claude-code-2", "antigravity-2").
-    func create(text: String, model: String?, mode: String, attachments: [Attachment]) async throws -> CreatedSession {
+    /// `machine` and `cwd` choose where it runs; nil leaves the hub's choice and the machine's default folder.
+    func create(text: String, model: String?, mode: String, attachments: [Attachment],
+                machine: String? = nil, cwd: String? = nil) async throws -> CreatedSession {
         var body: [String: Any] = ["text": text]
         if mode != "chat" { body["engine"] = mode }
         if let model { body["model"] = model }
+        if let machine, !machine.isEmpty { body["machine"] = machine }
+        if let cwd, !cwd.isEmpty { body["cwd"] = cwd }
         if !attachments.isEmpty { body["attachments"] = Self.encode(attachments) }
         let data = try await post("/v1/sessions", body, timeout: 300)
         do {

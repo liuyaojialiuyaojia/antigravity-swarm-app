@@ -471,6 +471,7 @@ final class AppModel {
         }
     }
     private var newEngine: EngineAccount? {
+        let meta = newMeta
         if let eng = meta?.resolvedClaudeEngines.first(where: { $0.id == newMode }) {
             return eng
         }
@@ -480,16 +481,78 @@ final class AppModel {
         return meta?.resolvedAgyEngines.first(where: { $0.id == newMode })
     }
     var newModels: [ModelInfo] {
+        let meta = newMeta
         if let eng = newEngine { return eng.models }
         if Self.isClaudeMode(newMode) { return meta?.resolvedClaudeEngines.first?.models ?? [] }
         if Self.isCodexMode(newMode) { return meta?.resolvedCodexEngines.first?.models ?? [] }
         return meta?.models ?? []
     }
     var newDefaultModel: String? {
+        let meta = newMeta
         if let eng = newEngine { return eng.model }
         if Self.isClaudeMode(newMode) { return meta?.resolvedClaudeEngines.first?.model }
         if Self.isCodexMode(newMode) { return meta?.resolvedCodexEngines.first?.model }
         return meta?.model
+    }
+
+    // MARK: Where a new conversation runs
+
+    /// The machine a new conversation starts on; nil lets the hub choose (Auto). Kept across conversations.
+    var newMachine: String? = UserDefaults.standard.string(forKey: "newMachine").flatMap { $0.isEmpty ? nil : $0 } {
+        didSet {
+            guard newMachine != oldValue else { return }
+            UserDefaults.standard.set(newMachine, forKey: "newMachine")
+            // A folder or model of one machine need not exist on another.
+            newCwd = nil
+            newModel = nil
+            Task { await loadMachineMeta(newMachine) }
+        }
+    }
+    /// The folder a new conversation starts in (`~/…`); nil is the machine's default. Kept across conversations.
+    var newCwd: String? = UserDefaults.standard.string(forKey: "newCwd").flatMap { $0.isEmpty ? nil : $0 } {
+        didSet { if newCwd != oldValue { UserDefaults.standard.set(newCwd, forKey: "newCwd") } }
+    }
+    /// Every machine the hub knows (`/v1/machines`), refreshed with meta and when the chooser opens.
+    var machines: [MachineInfo] = []
+    /// Each machine's own meta (`/v1/meta?machine=`), for a new conversation started there.
+    var machineMetas: [String: Meta] = [:]
+
+    /// The meta a new conversation's pickers use: the chosen machine's, or the hub's default machine's for Auto.
+    var newMeta: Meta? { newMachine.flatMap { machineMetas[$0] } ?? meta }
+
+    /// The folders offered for a new conversation, on the chosen machine (or the default one for Auto).
+    var newFolders: [Meta.Folder] { newMeta?.folders ?? [] }
+
+    /// What the new conversation's header says about where it will run: "Auto · Research".
+    var newPlaceLabel: String {
+        let folder: String
+        if let cwd = newCwd {
+            folder = Place.tilde(cwd)
+        } else {
+            folder = newFolders.first?.name ?? "Default folder"
+        }
+        return "\(newMachine ?? "Auto") · \(folder)"
+    }
+
+    func refreshMachines() async {
+        if let list = try? await api.machines(), list != machines { machines = list }
+    }
+
+    func loadMachineMeta(_ machine: String?) async {
+        guard let machine, !machine.isEmpty else { return }
+        if let m = try? await api.meta(machine: machine) { machineMetas[machine] = m }
+    }
+
+    /// Where a conversation runs, for its header: "pslab-a800 · ~/Research/X".
+    func placeLabel(_ id: String) -> String? {
+        if Self.isPendingNew(id) {
+            guard let p = pendingNew[id] else { return details[id] == nil ? nil : newPlaceLabel }
+            let folder = p.cwd.map(Place.tilde) ?? newFolders.first?.name ?? "Default folder"
+            return "\(p.machine ?? "Auto") · \(folder)"
+        }
+        let state = details[id]?.state
+        let machine = state?.machine ?? summary(id)?.machine ?? API.machine(of: id)
+        return Place.label(machine: machine, cwd: state?.cwd ?? summary(id)?.cwd)
     }
 
     // MARK: Model picker (ModelPicker.swift)
@@ -503,6 +566,8 @@ final class AppModel {
     @ObservationIgnored private var pickerUsageAt: Date?
 
     var pickerCatalog: PickerCatalog { PickerCatalog(meta: meta, usage: pickerUsage) }
+    /// The new conversation's catalog: the chosen machine's engines and models.
+    var newPickerCatalog: PickerCatalog { PickerCatalog(meta: newMeta, usage: pickerUsage) }
 
     /// The hub caches usage for a minute; the picker asks at most that often.
     func refreshPickerUsage(force: Bool = false) async {
@@ -516,16 +581,16 @@ final class AppModel {
 
     /// The new-chat mode for an engine slot: Antigravity's first account is the plain `chat` mode.
     func newChatMode(forSlot slot: String) -> String {
-        slot == meta?.resolvedAgyEngines.first?.id ? "chat" : slot
+        slot == newMeta?.resolvedAgyEngines.first?.id ? "chat" : slot
     }
 
     private func slot(forNewMode mode: String) -> String {
-        if mode == "chat" { return meta?.resolvedAgyEngines.first?.id ?? "antigravity" }
+        if mode == "chat" { return newMeta?.resolvedAgyEngines.first?.id ?? "antigravity" }
         return mode
     }
 
     var homeSelection: PickerSelection? {
-        let catalog = pickerCatalog
+        let catalog = newPickerCatalog
         var slot = slot(forNewMode: newMode)
         if catalog.account(slot) == nil, let first = catalog.kinds.first.flatMap({ catalog.accounts($0).first }) { slot = first.id }
         let kind = EngineKind.of(slot: slot)
@@ -534,7 +599,7 @@ final class AppModel {
     }
 
     func applyHome(_ sel: PickerSelection) {
-        let catalog = pickerCatalog
+        let catalog = newPickerCatalog
         guard let slot = sel.slot ?? catalog.best(sel.kind, model: sel.model) else { return }
         newAuto = sel.slot == nil
         let mode = newChatMode(forSlot: slot)
@@ -544,7 +609,7 @@ final class AppModel {
 
     /// The mode a new chat starts in: with Auto, the account that has the most left right now.
     var resolvedNewMode: String {
-        guard newAuto, let sel = homeSelection, let best = pickerCatalog.best(sel.kind, model: sel.model) else { return newMode }
+        guard newAuto, let sel = homeSelection, let best = newPickerCatalog.best(sel.kind, model: sel.model) else { return newMode }
         return newChatMode(forSlot: best)
     }
 
@@ -557,9 +622,9 @@ final class AppModel {
         return PickerSelection(kind: kind, slot: slot, model: m)
     }
 
-    func chip(_ sel: PickerSelection?, models: [ModelInfo]) -> ModelChip? {
+    func chip(_ sel: PickerSelection?, models: [ModelInfo], new: Bool = false) -> ModelChip? {
         guard let sel else { return nil }
-        return pickerCatalog.chip(sel, models: models)
+        return (new ? newPickerCatalog : pickerCatalog).chip(sel, models: models)
     }
 
     /// Another account of the conversation's engine (kept in place), or another engine: the agent then moves to a
@@ -859,6 +924,8 @@ final class AppModel {
             meta = m
             API.mainMachine = m.machine
         }
+        await refreshMachines()
+        await loadMachineMeta(newMachine)
     }
 
     /// The rest of a reconnect, off the stream's path: the chats fetched with the list (`shown`) only again when
@@ -1902,6 +1969,8 @@ final class AppModel {
         var attachments: [Attachment]
         var model: String?
         var mode: String
+        var machine: String?
+        var cwd: String?
         var key: String
         var draftKeys: [String]
         var task: Task<Void, Never>?
@@ -1921,14 +1990,16 @@ final class AppModel {
         let now = Date().timeIntervalSince1970
         let mode = resolvedNewMode
         let optSource = Self.isClaudeMode(mode) ? "claude" : (Self.isCodexMode(mode) ? "codex" : "cli")
-        let state = SessionState(id: pid, title: "", cwd: nil,
+        var state = SessionState(id: pid, title: "", cwd: newCwd,
                                  source: optSource, working: true,
                                  waitingOnYou: false, pin: "toplevel", updated: now, readAt: now,
                                  preview: text, model: newModel, shape: nil, face: nil, color: nil,
                                  models: nil, question: nil, canSend: true, offline: nil)
+        state.machine = newMachine
         details[pid] = SessionDetail(state: state, items: [mine])
         pendingNew[pid] = PendingNew(text: text, attachments: attachments, model: newModel,
-                                     mode: mode, key: mine.id, draftKeys: draftKeys)
+                                     mode: mode, machine: newMachine, cwd: newCwd,
+                                     key: mine.id, draftKeys: draftKeys)
         newModel = nil
         runCreate(pid)
         return pid
@@ -1945,7 +2016,7 @@ final class AppModel {
             let started = Date()
             do {
                 let created = try await self.api.create(text: p.text, model: p.model, mode: p.mode,
-                                                        attachments: p.attachments)
+                                                        attachments: p.attachments, machine: p.machine, cwd: p.cwd)
                 try Task.checkCancellation()
                 var s = created.session
                 Telemetry.log("create", session: s.id, ms: Date().timeIntervalSince(started) * 1000,

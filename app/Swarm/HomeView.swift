@@ -30,12 +30,16 @@ struct HomeView: View {
         h.combine(model.newModel)
         h.combine(model.newAuto)
         h.combine(model.pickerUsage)
-        h.combine(model.meta?.model)
-        h.combine(model.meta?.models)
-        h.combine(model.meta?.engines)
-        h.combine(model.meta?.claudeEngines)
-        h.combine(model.meta?.agyEngines)
-        h.combine(model.meta?.codexEngines)
+        h.combine(model.newMachine)
+        h.combine(model.newCwd)
+        h.combine(model.newPlaceLabel)
+        let meta = model.newMeta
+        h.combine(meta?.model)
+        h.combine(meta?.models)
+        h.combine(meta?.engines)
+        h.combine(meta?.claudeEngines)
+        h.combine(meta?.agyEngines)
+        h.combine(meta?.codexEngines)
         h.combine(active)
         h.combine(error)
         h.combine(model.connected)
@@ -117,6 +121,7 @@ struct HomeView: View {
         host.apiProvider = { [model] in model.api }
         host.mentionProvider = Mentions.provider(model)
         host.composer?.agentRows = { [model] session, query in await Mentions.rows(session: session, query: query, model: model) }
+        host.composer?.placeMenu = { [model] view in Place.menu(model, from: view) }
         host.onAction = { action in
             handleWebAction(action)
         }
@@ -135,7 +140,8 @@ struct HomeView: View {
             model: model.newModel ?? model.newDefaultModel,
             models: model.newModels,
             engines: engines,
-            chip: model.chip(model.homeSelection, models: model.newModels),
+            chip: model.chip(model.homeSelection, models: model.newModels, new: true),
+            place: model.newPlaceLabel,
             active: active,
             sending: false,
             error: shownError,
@@ -146,7 +152,7 @@ struct HomeView: View {
     /// Every account of both engines, each with the model chosen for it. The first Antigravity account
     /// keeps the mode "chat", the name the composer has always used for it.
     private var engines: [HomeEngine] {
-        let meta = model.meta
+        let meta = model.newMeta
         let current = model.newMode
         var list: [HomeEngine] = []
         let agy = (meta?.resolvedAgyEngines ?? []).filter { !$0.models.isEmpty }

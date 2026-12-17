@@ -1182,6 +1182,7 @@ final class ChatWebHost {
 
     func setHome(mode: String,
                  model: String?, models: [ModelInfo], engines: [HomeEngine] = [], chip: ModelChip? = nil,
+                 place: String? = nil,
                  active: [SessionSummary], sending: Bool, error: String?, draft: String = "") {
         clearPendingPatch()
         webView.canReplySelection = false
@@ -1213,11 +1214,14 @@ final class ChatWebHost {
                     "id": s.id,
                     "title": plain(s.title),
                     "preview": plain(s.preview),
+                    "machine": s.machine ?? API.machine(of: s.id) ?? "",
+                    "cwd": s.cwd.map(Place.tilde) ?? "",
                     "working": s.working,
                     "waitingOnYou": s.waitingOnYou,
                     "updated": s.updated,
                 ] as [String: Any]
             },
+            "place": place ?? "",
             "sending": sending,
             "error": error ?? NSNull(),
             "draft": draft,
