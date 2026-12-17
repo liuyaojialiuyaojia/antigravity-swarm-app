@@ -294,16 +294,14 @@ describe("Hub offline Overview integration & prompts", () => {
     }
   });
 
-  it("points agent instructions at ~/artifacts/<id>/, ~/artifacts/shared/, read-only ~/projects and the shared ~/personal-wiki, and ~/AGENTS.md without mentioning durable", () => {
+  it("points agent instructions at ~/artifacts/<id>/, ~/artifacts/shared/, where a started peer runs, the shared ~/personal-wiki, and ~/AGENTS.md without mentioning durable", () => {
     const text = instructions({ name: "ws-art" });
-    expect(text).toContain("~/workspace");
+    expect(text).toContain("a peer you start runs on your machine, in your folder or in its own repo worktree");
     expect(text).toContain("~/artifacts/ws-art/");
     expect(text).toContain("~/artifacts/shared/");
-    expect(text).toContain("~/projects/<repo>/");
     expect(text).toContain("~/personal-wiki/");
     expect(text).toContain("~/AGENTS.md");
-    expect(text).toContain("physically read-only");
-    expect(text).toContain("`~/projects/<repo>/` is physically read-only");
+    expect(text).not.toContain("~/projects/");
     expect(text).not.toContain("`~/personal-wiki/` are physically read-only");
     expect(text).not.toMatch(/durable/i);
     expect(text).not.toContain("~/Projects/");

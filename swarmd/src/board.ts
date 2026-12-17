@@ -639,6 +639,16 @@ export class Board {
     return refuse("no machine has connected yet");
   }
 
+  /** Where a peer started by `own` runs: on its starter's machine and in its starter's folder, so it
+   *  finds the same project files and rules. A starter no runner hosts (an outside MCP client, or a
+   *  machine the board never saw) falls back to the default place. A `repo` still replaces the folder
+   *  with the peer's own worktree (see `create`). */
+  private placeBeside(own: Row): { machine: string; path: string } {
+    const machine = String(own.machine || "");
+    if (!machine || machine === "external" || !this.one("SELECT 1 FROM machines WHERE name = ?", machine)) return this.defaultPlace(own);
+    return { machine, path: String(own.cwd || "") || "~/workspace" };
+  }
+
   private model(input: unknown, own: Row | null, machine: string): { engine: string; model: string } {
     const engines = this.machines()[machine]?.engines ?? {};
     const model = parseModel(input as string | undefined, own && { engine: own.engine, model: own.model }, engines);
@@ -1888,16 +1898,16 @@ export class Board {
       let repo = "";
       if (!rawRepo) {
         const choices = [...repos, "none"].join(", ");
-        refuse(`repo is required. Choose one of: ${choices} (use "none" for non-code tasks).`);
+        refuse(`repo is required. Choose one of: ${choices} (use "none" to work in your own folder).`);
       } else if (rawRepo.toLowerCase() === "none") {
         repo = "";
       } else if (repos.includes(rawRepo)) {
         repo = rawRepo;
       } else {
         const known = repos.length ? repos.join(", ") : "(none configured in environment.repos)";
-        refuse(`unknown repo "${rawRepo}". Available repos: ${known}, or "none" for non-code tasks.`);
+        refuse(`unknown repo "${rawRepo}". Available repos: ${known}, or "none" to work in your own folder.`);
       }
-      const place = this.defaultPlace(me);
+      const place = this.placeBeside(me);
       const model = this.model(args.model, me, place.machine);
       const compactAt = parseCompactAt(args.compact_at) ?? COMPACT_AT_DEFAULT;
 
@@ -1998,7 +2008,7 @@ export class Board {
         }
       }
       const repos = this.availableRepos();
-      const repoLines = [...repos.map((r) => `- ${r}`), "- none (no repo, ~/workspace)"];
+      const repoLines = [...repos.map((r) => `- ${r}`), "- none (no worktree: your own folder)"];
       return [
         ...sections,
         "## Models (model)", models.join("\n") || "None.",

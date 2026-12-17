@@ -447,34 +447,34 @@ describe("board", () => {
     expect(t.board.retiredByAgent()).toEqual({ w: ["W2", "W1"] });
   });
 
-  it("spawn always lands on the default cloud machine at ~/workspace, ignoring caller machine/cwd and any cwd arg", () => {
+  it("spawn lands on its starter's machine and in its starter's folder, ignoring any cwd arg; a starter no runner hosts gets the default place", () => {
     t.online.add("cloud");
     t.board.receive("cloud", { type: "hello", home: "~", engines: t.engines, busy: [], default: true });
     // Existing legacy agent living on mac:~/Projects/infra.
     const legacy = t.board.adopt("mac", { session_id: "MAC-1", cwd: "~/Projects/infra", engine: "claude-code", model: "opus" }).name;
-    // Spawning from the legacy mac agent (even with a stale cwd arg) lands on cloud:~.
+    // Spawning from the mac agent lands beside it, whatever cwd arg it passes.
     const res = t.call(legacy, "spawn", {
       repo: "none",
       id: "worker", name: "Worker", channel: "cloud-work", brief_title: "Run in cloud", brief: "do work",
-      cwd: "mac:~/Projects/infra",
+      cwd: "cloud:~/elsewhere",
     });
     expect(res.isError).toBe(false);
-    expect(res.text).toContain("Started @worker on cloud:~/workspace with claude-code/opus.");
-    expect(t.board.agent("worker")).toMatchObject({ machine: "cloud", cwd: "~/workspace", engine: "claude-code", model: "opus" });
-    expect(t.sent.filter((m) => m.type === "send" && m.agent === "worker").at(-1)).toMatchObject({ cwd: "~/workspace" });
-    // Legacy agent keeps its own machine and cwd untouched.
+    expect(res.text).toContain("Started @worker on mac:~/Projects/infra with claude-code/opus.");
+    expect(t.board.agent("worker")).toMatchObject({ machine: "mac", cwd: "~/Projects/infra", engine: "claude-code", model: "opus" });
+    expect(t.sent.filter((m) => m.type === "send" && m.agent === "worker").at(-1)).toMatchObject({ cwd: "~/Projects/infra" });
+    // The starter keeps its own machine and cwd untouched.
     expect(t.board.agent(legacy)).toMatchObject({ machine: "mac", cwd: "~/Projects/infra" });
 
-    // On-demand fallback hello for cloud keeps cloud as the default machine.
+    // The default machine changing its hello does not pull the peer away from its starter.
     t.board.receive("cloud", { type: "hello", home: "~", engines: t.engines, busy: [], default: false, on_demand: true });
     const res2 = t.call(legacy, "spawn", {
       repo: "none",
-      id: "worker-2", name: "Worker 2", channel: "cloud-work", brief_title: "Fallback", brief: "still cloud",
+      id: "worker-2", name: "Worker 2", channel: "cloud-work", brief_title: "Fallback", brief: "still beside",
     });
     expect(res2.isError).toBe(false);
-    expect(t.board.agent("worker-2")).toMatchObject({ machine: "cloud", cwd: "~/workspace" });
+    expect(t.board.agent("worker-2")).toMatchObject({ machine: "mac", cwd: "~/Projects/infra" });
 
-    // Even an external caller spawns onto cloud:~.
+    // An external caller has no machine of its own: its peer goes to the default machine's ~/workspace.
     const ext = t.board.adopt("external", { engine: "agentix-cli", display_name: "CLI" }).name;
     t.call(ext, "read", { channel: "cloud-work" });
     const res3 = t.call(ext, "spawn", {
@@ -1430,7 +1430,8 @@ describe("auto-resume on restart", () => {
     const none = t.call("feat", "spawn", { id: "sub-c", name: "Sub C", channel: "sub-c", brief_title: "Sub C", brief: "discuss", repo: "none" });
     expect(none.isError).toBe(false);
     expect(t.board.agent("sub-c")!.repo).toBe("");
-    expect(t.board.agent("sub-c")!.cwd).toBe("~/workspace");
+    // "none" is the starter's own folder, here the starter's worktree.
+    expect(t.board.agent("sub-c")!.cwd).toBe("~/worktrees/feat/infra");
     expect(t.sent.at(-1).repo).toBeUndefined();
 
     // Non-repo peer spawning without repo is refused.
@@ -1442,7 +1443,7 @@ describe("auto-resume on restart", () => {
     expect(list).toContain("## Repos (repo)");
     expect(list).toContain("- infra");
     expect(list).toContain("- bigrepo");
-    expect(list).toContain("- none (no repo, ~/workspace)");
+    expect(list).toContain("- none (no worktree: your own folder)");
   });
 
   it("agents shows active/pinned/recent agents by default and reveals stale idle agents with all=true", () => {
