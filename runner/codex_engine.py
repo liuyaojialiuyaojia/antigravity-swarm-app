@@ -594,6 +594,12 @@ def codex_env(account_id=None, base_env=None, dotenv=None, compact_at=None, mode
         "cli_auth_credentials_store": "file",
         # Its own checklist tool is the conversation's progress (off by default in Codex).
         "tools.update_plan.enabled": True,
+        # The board's memory is the shared Wiki. Codex's own memories (generated from past threads, injected as
+        # MEMORY_SUMMARY) stay on for the user's Codex Desktop, which shares this CODEX_HOME, but are neither read
+        # nor written by board sessions.
+        "features.memories": False,
+        "memories.use_memories": False,
+        "memories.generate_memories": False,
     }
     # Never cap the whole shared Codex host to 217.6K (which would halve 500K models like
     # gpt-6.2-sol / gpt-6.1-terra); let Codex use each model's native window unless an explicit

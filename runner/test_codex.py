@@ -315,6 +315,10 @@ class CodexEngineTests(unittest.TestCase):
         self.assertEqual(cfg_default["forced_login_method"], "chatgpt")
         self.assertNotIn("model_auto_compact_token_limit", cfg_default)
         self.assertIs(cfg_default["tools.update_plan.enabled"], True)
+        # Board sessions use the Wiki, never Codex's own memories.
+        self.assertIs(cfg_default["features.memories"], False)
+        self.assertIs(cfg_default["memories.use_memories"], False)
+        self.assertIs(cfg_default["memories.generate_memories"], False)
 
         env = codex_engine.codex_env(acc, base_env=base, dotenv=dotenv, compact_at=500_000, model="gpt-6.3-astra@high")
         self.assertNotIn("OPENAI_API_KEY", env)
