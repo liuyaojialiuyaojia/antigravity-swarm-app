@@ -412,10 +412,103 @@ private struct DisplayPane: View {
     }
 }
 
+/// The hub this Mac's runner works for, switchable from Settings: while the remote hub is down the app keeps working
+/// on the Mac's own hub (`agentix hub local`), and goes back afterwards (`agentix hub remote`). The runner is asked on
+/// 127.0.0.1:41120 directly, which needs no hub, so the section shows only on the machine that runs it.
+@Observable @MainActor
+final class HubSwitch {
+    struct State: Decodable {
+        var hub: String
+        var remote: String?
+        var local: String
+        var localRunning: Bool  // local_running: API's decoder converts snake_case itself
+        var available: Bool
+    }
+
+    var state: State?
+    var busy = false
+    var note = ""
+
+    static func isLocal(_ url: String) -> Bool {
+        url.hasPrefix("http://127.0.0.1:") || url.hasPrefix("http://localhost:")
+    }
+
+    private func runner(_ token: String) -> API { API(base: "http://127.0.0.1:41120", token: token) }
+
+    func refresh(token: String) async {
+        state = try? await runner(token).get("/v1/hub", as: State.self, timeout: 3)
+    }
+
+    func switchHub(_ target: String, model: AppModel) async {
+        busy = true
+        defer { busy = false }
+        note = target == "local" ? "Starting this Mac's hub and moving the runner to it…"
+                                 : "Moving the runner back to the remote hub…"
+        do {
+            let data = try await runner(model.token).post("/v1/hub/switch", ["target": target], timeout: 10)
+            guard let answer = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let hub = answer["hub"] as? String, !hub.isEmpty else {
+                note = "The runner named no hub to switch to."
+                return
+            }
+            let probe = API(base: hub, token: model.token)
+            for _ in 0..<40 {
+                try? await Task.sleep(for: .seconds(1))
+                if let body = try? await probe.data("/", timeout: 5),
+                   String(decoding: body.prefix(16), as: UTF8.self).hasPrefix("agentix") {
+                    if model.base != hub { model.base = hub }
+                    note = ""
+                    await refresh(token: model.token)
+                    return
+                }
+            }
+            note = "The hub at \(hub) did not answer within 40 s; the runner may still be switching (agentix status)."
+            await refresh(token: model.token)
+        } catch {
+            note = error.localizedDescription
+        }
+    }
+}
+
+private struct HubPane: View {
+    @Environment(AppModel.self) private var model
+    let hub: HubSwitch
+
+    var body: some View {
+        if let s = hub.state, s.available {
+            SettingsSection(header: "Hub",
+                            footer: "Which hub this Mac's runner works for. While the remote hub is down, switch to this Mac's own hub and the app keeps working here; switch back once it is up again. The address above follows the switch.",
+                            macHeader: false) {
+                SettingsRow("Runner uses") {
+                    Text(s.hub).font(.footnote.monospaced()).textSelection(.enabled)
+                }
+                if let remote = s.remote, HubSwitch.isLocal(s.hub) {
+                    SettingsRow("Remote hub") { Text(remote).font(.footnote.monospaced()) }
+                }
+                if !hub.note.isEmpty {
+                    SettingsRow("") {
+                        Text(hub.note).font(.footnote).foregroundStyle(hub.busy ? Color.secondary : Color.orange)
+                    }
+                }
+                SettingsButtons {
+                    if HubSwitch.isLocal(s.hub) {
+                        Button("Use Remote Hub") { Task { await hub.switchHub("remote", model: model) } }
+                            .disabled(hub.busy || s.remote == nil)
+                    } else {
+                        Button("Use This Mac's Hub") { Task { await hub.switchHub("local", model: model) } }
+                            .disabled(hub.busy)
+                    }
+                }
+            }
+        }
+    }
+}
+
 private struct ConnectionPane: View {
     @Environment(AppModel.self) private var model
     @State private var base = ""
     @State private var token = ""
+    @State private var hub = HubSwitch()
 
     var body: some View {
         SettingsSection(header: "Server", macHeader: false) {
@@ -459,7 +552,13 @@ private struct ConnectionPane: View {
             base = model.base
             token = model.token
         }
+        // A hub switch below changes model.base while this pane is open: the field follows, so that closing the
+        // pane does not write the old address back.
+        .onChange(of: model.base) { base = model.base }
+        .onChange(of: model.token) { token = model.token }
         .onDisappear(perform: apply)
+        .task { await hub.refresh(token: model.token) }
+        HubPane(hub: hub)
     }
 
     private func apply() {

@@ -301,10 +301,18 @@ def is_local(url):
     return re.match(r"https?://(127\.0\.0\.1|localhost)(:\d+)?/?$", url or "") is not None
 
 
+NODE_CANDIDATES = ("/opt/homebrew/opt/node@22/bin/node", "/opt/homebrew/bin/node", "/usr/local/bin/node")
+
+
+def node_binary():
+    """node on PATH, else where Homebrew or an installer put it: a switch started from the app has a bare PATH."""
+    return shutil.which("node") or next((p for p in NODE_CANDIDATES if os.path.exists(p)), "node")
+
+
 def start_hub(port, who, off, token):
     hub = "http://127.0.0.1:%d" % port
     stop("hub")
-    spawn("hub", ["node", BUNDLE, "--port", str(port), "--host", "127.0.0.1", "--data", HUB_DATA,
+    spawn("hub", [node_binary(), BUNDLE, "--port", str(port), "--host", "127.0.0.1", "--data", HUB_DATA,
                   "--user", who["user"], "--name", who["name"], "--pronoun", who["pronoun"], "--lang", who["lang"],
                   "--ablate", ",".join(off)], HUB_DIR)
     wait("The hub", lambda: get(hub + "/", token).startswith("agentix"), 20, "hub.log")

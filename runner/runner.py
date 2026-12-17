@@ -14471,6 +14471,52 @@ def time_parts(steps):
             "groups": [{"key": k, "name": TIME_NAMES[k], "seconds": round(v, 1)} for k, v in parts.items() if v >= 0.05]}
 
 
+# The hub this machine's runner works for, switchable from the app (Settings > Connection on the Mac): the app asks
+# this runner on 127.0.0.1:41120 directly, which still works while the remote hub is down. The switch itself is
+# `agentix hub <target>` (the launcher next to runner/), started detached since it restarts this runner.
+AGENTIX_CLI = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "agentix")
+LOCAL_HUB = "http://127.0.0.1:41100"
+
+
+def _agentix_setting(name):
+    try:
+        with open(os.path.join(HOME, ".config", "agentix", name), encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def hub_choice():
+    hub = _agentix_setting("hub") or shared.SWARMD
+    remote = _agentix_setting("hub-remote") or None
+    try:
+        with socket.create_connection(("127.0.0.1", 41100), timeout=0.5):
+            local_running = True
+    except OSError:
+        local_running = False
+    return {"hub": hub, "remote": remote, "local": LOCAL_HUB, "local_running": local_running,
+            "machine": _agentix_setting("machine"), "available": os.path.exists(AGENTIX_CLI)}
+
+
+def switch_hub(target):
+    choice = hub_choice()
+    if target not in ("local", "remote"):
+        raise ValueError("target must be local or remote")
+    if not choice["available"]:
+        raise ValueError("the agentix launcher is not next to this runner")
+    if target == "remote" and not choice["remote"]:
+        raise ValueError("no remote hub remembered on this machine: agentix hub <url> once")
+    env = dict(os.environ)
+    env["PATH"] = ":".join(["/opt/homebrew/opt/node@22/bin", "/opt/homebrew/bin", "/usr/local/bin",
+                            os.path.join(HOME, ".local", "bin"), env.get("PATH", "")])
+    logs = os.path.join(HOME, ".agentix", "logs")
+    os.makedirs(logs, exist_ok=True)
+    out = open(os.path.join(logs, "hub-switch.log"), "a")
+    subprocess.Popen([sys.executable, AGENTIX_CLI, "hub", target], cwd=os.path.dirname(AGENTIX_CLI), env=env,
+                     stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
+    return {"ok": True, "hub": LOCAL_HUB if target == "local" else choice["remote"]}
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.0"
     server_version = "runner"
@@ -14710,6 +14756,8 @@ class Handler(BaseHTTPRequestHandler):
                         "oldest_id": oldest_id,
                         "session": detail,
                     })
+            if parts == ["v1", "hub"]:
+                return self._json(200, hub_choice())
             if parts == ["v1", "plugins", "overview"]:
                 return self._json(200, {"plugins": PLUGIN_STATS.overview()})
             if len(parts) == 3 and parts[:2] == ["v1", "plugins"]:
@@ -14847,6 +14895,8 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("empty recording")
                 return self._json(200, {"path": save_voice_recording(unquote(parts[3]), pcm)})
             body = self._body()
+            if parts == ["v1", "hub", "switch"]:
+                return self._json(200, switch_hub(body.get("target")))
             if parts == ["v1", "sessions"]:
                 s = STORE.new_session((body.get("text") or "").strip(), body.get("cwd"), body.get("model"),
                                       body.get("attachments"), body.get("engine"), body.get("agent"),
