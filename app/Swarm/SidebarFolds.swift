@@ -185,3 +185,87 @@ extension SidebarFolds {
         return a < value && value < b ? value : nil
     }
 }
+
+// MARK: Projects
+
+/// The sidebar groups conversations by project: the last component of a conversation's folder, so
+/// `~/Research/X` on the Mac and `~/Paper/X` on the server are one project. A host's pinned
+/// children stay under it whatever their own folder. Which projects are folded is kept on this
+/// device only (`UserDefaults`, `foldedProjectsKey`), one project name per line.
+extension SidebarFolds {
+    static let foldedProjectsKey = "sidebarFoldedProjects"
+
+    static func foldedProjects(_ raw: String) -> Set<String> {
+        Set(raw.split(separator: "\n").map(String.init))
+    }
+
+    static func foldedProjectsRaw(_ names: Set<String>) -> String {
+        names.sorted().joined(separator: "\n")
+    }
+
+    static var foldedProjectsNow: Set<String> {
+        foldedProjects(UserDefaults.standard.string(forKey: foldedProjectsKey) ?? "")
+    }
+
+    /// "Domino" for `/Users/a/Research/Domino` or `/home/b/Paper/Domino`; "Workspace" for the
+    /// default `~/workspace`; "Home" for the home folder itself or no folder.
+    static func project(of cwd: String?) -> String {
+        guard var path = cwd?.trimmingCharacters(in: .whitespacesAndNewlines), !path.isEmpty else { return "Home" }
+        while path.count > 1, path.hasSuffix("/") { path.removeLast() }
+        if path == "~" || path == "/" || path == "/root"
+            || path.range(of: #"^/(?:Users|home)/[^/]+$"#, options: .regularExpression) != nil {
+            return "Home"
+        }
+        let last = (path as NSString).lastPathComponent
+        if last.isEmpty { return "Home" }
+        return last == "workspace" ? "Workspace" : last
+    }
+
+    /// Top-level hosts grouped by project, keeping their order inside each group; groups by latest
+    /// activity first (`activity` covers a host and its children), then by name.
+    static func projects<T>(
+        _ hosts: [T],
+        project: (T) -> String,
+        activity: (T) -> Double
+    ) -> [(name: String, hosts: [T])] {
+        var names: [String] = []
+        var groups: [String: [T]] = [:]
+        var latest: [String: Double] = [:]
+        for host in hosts {
+            let name = project(host)
+            if groups[name] == nil { names.append(name) }
+            groups[name, default: []].append(host)
+            latest[name] = max(latest[name] ?? -.infinity, activity(host))
+        }
+        names.sort { a, b in
+            let la = latest[a] ?? 0, lb = latest[b] ?? 0
+            return la != lb ? la > lb : a.localizedStandardCompare(b) == .orderedAscending
+        }
+        return names.map { ($0, groups[$0] ?? []) }
+    }
+
+    /// A drop worked out on one project's rows, lifted to the whole top level the hub orders:
+    /// the project's hosts keep the slots they held among all hosts, and a child moved out to the
+    /// top level goes next to its new neighbor in the project. Drops under a host need no lifting.
+    static func globalDrop(_ drop: Drop, top: [String]) -> Drop? {
+        guard drop.hostID == nil else { return drop }
+        var out = top
+        if top.contains(drop.source) {
+            let members = Set(drop.order)
+            let slots = out.indices.filter { members.contains(out[$0]) }
+            guard slots.count == drop.order.count else { return nil }
+            for (slot, id) in zip(slots, drop.order) { out[slot] = id }
+        } else {
+            guard let i = drop.order.firstIndex(of: drop.source) else { return nil }
+            if i + 1 < drop.order.count, let at = out.firstIndex(of: drop.order[i + 1]) {
+                out.insert(drop.source, at: at)
+            } else if i > 0, let at = out.firstIndex(of: drop.order[i - 1]) {
+                out.insert(drop.source, at: at + 1)
+            } else {
+                out.append(drop.source)
+            }
+        }
+        guard out != top else { return nil }
+        return Drop(source: drop.source, hostID: nil, order: out, marker: drop.marker)
+    }
+}

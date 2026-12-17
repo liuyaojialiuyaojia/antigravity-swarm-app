@@ -515,10 +515,19 @@ extension Nav {
         }
     }
 
-    /// The sidebar's pure 2-level pin tree order as `ThreadsView` draws it: each top-level pinned
-    /// agent followed by its pinned children (skipped when `skipFolded` and the host is folded).
+    /// The sidebar's order as `ThreadsView` draws it: projects by latest activity, in each one
+    /// every top-level pinned agent followed by its pinned children (skipped when `skipFolded` and
+    /// the host or its project is folded).
     func order(_ model: AppModel, skipFolded: Bool = true) -> [String] {
-        model.topLevelPins.flatMap { host in
+        let folded = skipFolded ? SidebarFolds.foldedProjectsNow : []
+        let groups = SidebarFolds.projects(
+            model.topLevelPins,
+            project: { SidebarFolds.project(of: $0.cwd) },
+            activity: { host in
+                model.pinnedChildren(of: host.id).reduce(host.effectiveSortAt) { max($0, $1.effectiveSortAt) }
+            }
+        )
+        return groups.filter { !folded.contains($0.name) }.flatMap(\.hosts).flatMap { host in
             let kids = model.pinnedChildren(of: host.id).map(\.id)
             let expanded = !skipFolded || SidebarFolds.isExpanded(folded: model.isFolded(host.id), searching: false)
             return [host.id] + SidebarFolds.shownChildren(kids, expanded: expanded)

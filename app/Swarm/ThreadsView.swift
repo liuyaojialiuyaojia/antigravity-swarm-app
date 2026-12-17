@@ -1,8 +1,9 @@
 import SwiftUI
 
 /// Pure manual-ordered 2-level pin tree sidebar (RFC flat-agent-model):
-/// top fixed pages (Wiki / Environment / Channels), followed directly by top-level pinned chats
-/// and their 1-level indented pinned children. No Pinned/Section/Recent/Archived headers.
+/// top fixed pages (Wiki / Environment / Channels), then one foldable section per project
+/// (`SidebarFolds.project(of:)`), each holding its top-level pinned chats and their 1-level
+/// indented pinned children. A drag stays inside its project.
 /// Same-level drag-to-reorder calls `POST /v1/pins/reorder`; cross-level drops set pin and order together.
 /// Folding is synced server-side via `pin_folded`; a folded host hides its children completely.
 struct ThreadsView: View {
@@ -17,6 +18,8 @@ struct ThreadsView: View {
     @State private var contentSearching = false
     /// Every board agent, pinned or not, so a search finds one by its name or task title.
     @State private var boardAgents: [BoardAgent] = []
+    /// Folded project sections, one name per line (`SidebarFolds.foldedProjectsKey`).
+    @AppStorage(SidebarFolds.foldedProjectsKey) private var foldedProjectsRaw = ""
     @Environment(Nav.self) private var nav
     private var selection: String? { nav.current }
     @FocusState private var searching: Bool
@@ -54,36 +57,84 @@ struct ThreadsView: View {
         var id: String { treeRow.id }
     }
 
+    /// One project's part of the list: its header and the rows under it.
+    private struct ProjectSection: Identifiable {
+        let name: String
+        let count: Int
+        let folded: Bool
+        let rows: [RenderedRow]
+        /// The drop tree of this project alone, so a drag stays inside its project.
+        let tree: SidebarFolds.Tree
+
+        var id: String { name }
+    }
+
+    private var foldedProjects: Set<String> { SidebarFolds.foldedProjects(foldedProjectsRaw) }
+
+    /// Hosts grouped by project (`SidebarFolds.project(of:)`), each project in today's pin order.
     /// Temporary hover expansion is local to the drag, including on cancellation.
-    private var renderedRows: [RenderedRow] {
-        var out: [RenderedRow] = []
+    private var projectSections: [ProjectSection] {
         let searching = searchingNow
-        for host in model.topLevelPins {
-            let kids = model.pinnedChildren(of: host.id)
-            if searching {
-                let hostMatches = matchesQuery(host)
-                let matchingKids = kids.filter(matchesQuery)
-                guard hostMatches || !matchingKids.isEmpty else { continue }
-                out.append(RenderedRow(treeRow: .top(host.id), session: host, children: kids, expanded: true))
-                for child in matchingKids {
-                    out.append(RenderedRow(treeRow: .child(id: child.id, hostID: host.id), session: child, children: [], expanded: true))
-                }
-            } else {
-                let expanded = drag.expanded.contains(host.id) || SidebarFolds.isExpanded(folded: host.isFolded, searching: false)
-                out.append(RenderedRow(treeRow: .top(host.id), session: host, children: kids, expanded: expanded))
-                let shownIDs = Set(SidebarFolds.shownChildren(kids.map(\.id), expanded: expanded))
-                for child in kids where shownIDs.contains(child.id) {
-                    out.append(RenderedRow(treeRow: .child(id: child.id, hostID: host.id), session: child, children: [], expanded: true))
+        let folded = foldedProjects
+        let children = model.childrenByHostID.mapValues { $0.map(\.id) }
+        let groups = SidebarFolds.projects(
+            model.topLevelPins,
+            project: { SidebarFolds.project(of: $0.cwd) },
+            activity: { host in
+                model.pinnedChildren(of: host.id).reduce(host.effectiveSortAt) { max($0, $1.effectiveSortAt) }
+            }
+        )
+        var out: [ProjectSection] = []
+        for group in groups {
+            var rows: [RenderedRow] = []
+            var total = 0
+            for host in group.hosts {
+                let kids = model.pinnedChildren(of: host.id)
+                total += 1 + kids.count
+                if searching {
+                    let hostMatches = matchesQuery(host)
+                    let matchingKids = kids.filter(matchesQuery)
+                    guard hostMatches || !matchingKids.isEmpty else { continue }
+                    rows.append(RenderedRow(treeRow: .top(host.id), session: host, children: kids, expanded: true))
+                    for child in matchingKids {
+                        rows.append(RenderedRow(treeRow: .child(id: child.id, hostID: host.id), session: child, children: [], expanded: true))
+                    }
+                } else {
+                    let expanded = drag.expanded.contains(host.id) || SidebarFolds.isExpanded(folded: host.isFolded, searching: false)
+                    rows.append(RenderedRow(treeRow: .top(host.id), session: host, children: kids, expanded: expanded))
+                    let shownIDs = Set(SidebarFolds.shownChildren(kids.map(\.id), expanded: expanded))
+                    for child in kids where shownIDs.contains(child.id) {
+                        rows.append(RenderedRow(treeRow: .child(id: child.id, hostID: host.id), session: child, children: [], expanded: true))
+                    }
                 }
             }
+            if searching && rows.isEmpty { continue }
+            let isFolded = !searching && folded.contains(group.name)
+            if isFolded { rows = [] }
+            out.append(ProjectSection(
+                name: group.name,
+                count: searching ? rows.count : total,
+                folded: isFolded,
+                rows: rows,
+                tree: SidebarFolds.Tree(rows: rows.map(\.treeRow), top: group.hosts.map(\.id), children: children)
+            ))
         }
         return out
     }
 
+    private func toggleProject(_ name: String) {
+        var folded = foldedProjects
+        if folded.remove(name) == nil { folded.insert(name) }
+        withAnimation(Motion.standard) {
+            foldedProjectsRaw = SidebarFolds.foldedProjectsRaw(folded)
+        }
+    }
+
     var body: some View {
         let _ = Perf.count("body.ThreadsView")
-        let rows = renderedRows
-        chatList(rows: rows)
+        let sections = projectSections
+        let rows = sections.flatMap(\.rows)
+        chatList(sections: sections, rows: rows)
             .onAppear {
                 if sidebar { nav.keys.sidebarVisible = true }
                 syncReorderingOnAppear(canReorder: !searchingNow && rows.count >= 2)
@@ -192,18 +243,18 @@ struct ThreadsView: View {
     }
 
     private var foldStateSignature: [String] {
-        model.topLevelPins.filter(\.isFolded).map(\.id)
+        model.topLevelPins.filter(\.isFolded).map(\.id) + [foldedProjectsRaw]
     }
 
     @ViewBuilder
-    private func chatList(rows: [RenderedRow]) -> some View {
+    private func chatList(sections: [ProjectSection], rows: [RenderedRow]) -> some View {
         let localIDs = Set(rows.map(\.id))
         let nameHits = searchingNow ? agentHits(excluding: localIDs) : []
         let shownIDs = localIDs.union(nameHits.map(\.id))
         let remoteHits = searchingNow ? contentHits.filter { !shownIDs.contains($0.id) } : []
         let hostOfSelection = selection.flatMap { model.hostSessionID(of: $0) }
         let editing = isReordering
-        listView(rows: rows, agentHits: nameHits, remoteHits: remoteHits, hostOfSelection: hostOfSelection, editing: editing)
+        listView(sections: sections, rows: rows, agentHits: nameHits, remoteHits: remoteHits, hostOfSelection: hostOfSelection, editing: editing)
             .modifier(ListLook(sidebar: sidebar))
             .animation(Motion.standard, value: foldStateSignature)
             .environment(\.defaultMinListRowHeight, 0)
@@ -239,6 +290,7 @@ struct ThreadsView: View {
 
     @ViewBuilder
     private func listView(
+        sections: [ProjectSection],
         rows: [RenderedRow],
         agentHits: [SearchHit],
         remoteHits: [SearchHit],
@@ -260,9 +312,9 @@ struct ThreadsView: View {
                 }
             }
 
-            if !rows.isEmpty {
+            ForEach(sections) { section in
                 Section {
-                    ForEach(rows) { entry in
+                    ForEach(section.rows) { entry in
                         Group {
                             switch entry.treeRow {
                             case .top:
@@ -302,9 +354,9 @@ struct ThreadsView: View {
                             }
                         }
                         .modifier(PinRowChrome(surface: PinSurface(
-                            id: entry.id, tree: tree, folded: !entry.expanded, drag: drag,
+                            id: entry.id, tree: section.tree, folded: !entry.expanded, drag: drag,
                             commit: { drop in
-                                guard !searchingNow else { return }
+                                guard !searchingNow, let drop = SidebarFolds.globalDrop(drop, top: tree.top) else { return }
                                 Task { await model.movePin(drop, in: tree) }
                             }
                         ), searching: searchingNow, editing: editing))
@@ -320,6 +372,12 @@ struct ThreadsView: View {
                             }
                         }
                         .deleteDisabled(true)
+                    }
+                } header: {
+                    ProjectHeader(name: section.name, count: section.count, expanded: !section.folded,
+                                  sidebar: sidebar, searching: searchingNow) {
+                        guard !nav.isIgnoringDrawerTap else { return }
+                        toggleProject(section.name)
                     }
                 }
             }
@@ -790,6 +848,58 @@ private struct FoldControl: View {
 #endif
         .accessibilityLabel(fold.expanded ? "Fold pinned chats" : "Expand pinned chats")
     }
+}
+
+/// A project's quiet header: its name and how many conversations it holds; a click folds it.
+private struct ProjectHeader: View {
+    let name: String
+    let count: Int
+    let expanded: Bool
+    let sidebar: Bool
+    let searching: Bool
+    let toggle: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: toggle) {
+            HStack(spacing: 6) {
+                Text(name)
+                    .font(.ui(size: 13, weight: .semibold))
+                    .foregroundStyle(Color.ink2)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Text("\(count)")
+                    .font(.ui(size: 12))
+                    .foregroundStyle(.tertiary)
+                    .monospacedDigit()
+                Spacer(minLength: 4)
+                if !searching {
+                    FoldChevron(expanded: expanded, size: ui(10))
+                        .opacity(FoldChevron.shows(expanded: expanded, hovering: hovering) ? 1 : 0)
+                }
+            }
+            .padding(.leading, sidebar ? Self.sideLeading : -1)
+            .padding(.trailing, sidebar ? Self.sideTrailing : 14)
+            .padding(.top, 6)
+            .padding(.bottom, 2)
+            .hitArea(.rect)
+        }
+        .buttonStyle(.plain)
+        .disabled(searching)
+        .onHover { hovering = $0 }
+        .textCase(nil)
+        .accessibilityLabel("\(name), \(count) conversations")
+        .accessibilityValue(expanded ? "Expanded" : "Folded")
+        .accessibilityAddTraits(.isHeader)
+    }
+
+#if targetEnvironment(macCatalyst)
+    private static let sideLeading: CGFloat = -5
+    private static let sideTrailing: CGFloat = -9
+#else
+    private static let sideLeading: CGFloat = -8
+    private static let sideTrailing: CGFloat = 0
+#endif
 }
 
 /// Plain title header for search results (`Messages`).
