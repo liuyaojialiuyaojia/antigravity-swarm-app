@@ -125,6 +125,7 @@ import apns
 import link
 import shared
 import agentuse
+import gitsync
 import pluginstats
 import processes
 import wiki
@@ -4856,6 +4857,7 @@ class Session:
             "preview": short((last.get("cite") if last.get("kind") == "inbox" and last.get("cite") else last.get("text")) or item_fallback_label(last), 140) if last else "",
             "model": self.effective_model,
             "engine": "claude" if self.source == "claude" else "codex" if self.source == "codex" else "agy",
+            "unsynced": GITSYNC.get(self.effective_cwd),  # work in the folder not yet on GitHub; the app shows it
             "shape": self.mine.get("shape"),
             "face": self.mine.get("face"),
             "color": self.mine.get("color"),
@@ -10457,6 +10459,8 @@ class Store:
         if cleared:
             EVENTS.emit("live_summary", session=s.id, live_summary={"turn_id": "", "entries": []})
         self.wake()
+        if turn_finished_idle:
+            GITSYNC.refresh(s.effective_cwd)
         if turn_finished_idle and s.source == "cli" and s.id in ACP.pinned:
             ACP.drain()
         if turn_finished_idle and s.source in ("cli", "codex") and not last_error and last_stop != "cancelled":
@@ -11885,6 +11889,18 @@ SETTINGS_LOCK = threading.Lock()
 
 
 STORE = Store()
+
+
+def _gitsync_changed(cwd):
+    """A folder's unsynced verdict changed: resend the summaries of the conversations in it."""
+    with STORE.lock:
+        for s in STORE.sessions.values():
+            if s.effective_cwd == cwd:
+                s.dirty = True
+    STORE.wake()
+
+
+GITSYNC = gitsync.Cache(on_change=_gitsync_changed)
 ACP = AcpPool(STORE.on_notify, STORE.on_request)
 
 
