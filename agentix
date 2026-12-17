@@ -337,10 +337,11 @@ def up(args):
     need_tools()
     who = person(args)
     off = ablation(args)
-    build_hub()
+    hub, token = identity(args.port)
+    if is_local(hub):
+        build_hub()  # a runner-only machine (hub elsewhere) never needs the hub bundle
     install_adapters()
     install_home(who, off)
-    hub, token = identity(args.port)
     if is_local(hub):
         hub = start_hub(args.port, who, off, token)
     else:
