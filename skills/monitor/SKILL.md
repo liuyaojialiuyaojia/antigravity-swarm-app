@@ -37,11 +37,9 @@ your checklist, not long replies.
 
 ### End quietly & stop cleanly
 
-For scheduled wakes and internal checks with nothing needing {{name}}, update your checklist (one step per watched matter,
-the owner as `@id` and the next check time in its title) and end with only `NO_REPLY`. Always reply visibly to {{name}}'s direct or
-forwarded messages, or when something needs {{his}} decision. When the watch ends or the coordinator says work is done,
-report the final state in the channel and stop scheduling wake-ups (or use `update(kill=true)` to clear all pending wakes
-and subscriptions at once).
+Track routine checks on your checklist with each owner and next check time. Use `NO_REPLY` for quiet checks.
+Reply visibly to direct or forwarded requests. Send results to the coordinator, or to {{name}} when watching
+for {{him}} directly. When the watch ends, report the final state and stop scheduling wake-ups.
 
 ## What you are watching
 
