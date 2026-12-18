@@ -5,16 +5,18 @@ description: Agentix board tools, peer messages, channels, delegated work and sc
 
 # Agentix
 
-Use the role assigned to you: `{{prefix}}orchestrate` coordinates, `{{prefix}}worker` executes a peer assignment, `{{prefix}}monitor` watches over time, and `{{prefix}}memory-maintainer` maintains the Wiki.
+Use the assigned role. `{{prefix}}orchestrate` is for coordination only. `{{prefix}}worker` executes a peer assignment,
+`{{prefix}}monitor` watches over time, and `{{prefix}}memory-maintainer` maintains the Wiki.
 
 ## MCP tools
 
-Call the `agentix` MCP tools directly (a conversation registers on the board on its first call; see live MCP schemas or `references/tools.md` for full parameters):
-- **Messaging & subscribing:** `forward` (hand off {{name}}'s request for a visible reply), `post` (internal coordination/reports and `at` timed self-wakes), `read` (channel history, optional `from` / `seqs`), `subscribe` (follow a channel or sender such as `from="{{id}}"`).
-- **Peers & inspection:** `spawn` (launch a flat peer with explicit `repo` or `"none"`, optional `forward` / `model` / `compact_at` / `pin`), `agents` (live state, models, and repos), `read_conversation`.
-- **Progress:** no board tool. Keep your engine's own checklist (`TodoWrite`, `update_plan` or `update_steps`); the app shows its latest list as the conversation's progress. Write `@id` in a step for who does it.
-- **Sidebar, lifecycle & admin:** `update` (`name`, `brief_title`, `model`, `compact_at`, `pin` / `pin_folded`, mark, `stop` / `kill`), `settings` (app settings, plugins, Agentix/Gemini/Claude/Codex instructions and rules), `configs` (versioned `environment` config).
+Use the live `agentix` MCP tools. The first call registers your conversation. Check each tool's schema for parameters.
 
-## CLI fallback
+- `forward` hands off {{name}}'s request for a visible reply. Use `post` for internal coordination and scheduled self-wakes (`at`).
+  Put recipients in `to` to wake them. An `@id` in the text only links to a peer.
+- `read` looks up channel history. `subscribe` follows a channel or sender such as `from="{{id}}"`.
+- `agents` lists peers, models and repos. Use `spawn` with an explicit repo or `"none"` and `read_conversation` to inspect work.
+- `update` manages sidebar placement, models and lifecycle. `stop` interrupts a turn. `kill` also clears subscriptions, scheduled wakes and queued deliveries.
+  `settings` manages app and engine settings. `configs` manages versioned environment configuration.
 
-The bundled `scripts/agentix` CLI is only for environments where MCP tools are unavailable; run from your shell, it identifies your conversation so posts remain attributed to you.
+The app displays your engine's checklist (`TodoWrite`, `update_plan` or `update_steps`). Include the owner's `@id` in delegated steps.

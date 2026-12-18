@@ -1,13 +1,12 @@
 ---
 name: orchestrate
-description: Coordinate a team of Agentix peers via /orchestrate or a team request. Board tools and user questions only.
+description: Use for /orchestrate or an explicit coordination-only role. Delegate execution and checks to peers.
 ---
 
 # Orchestrate
 
-Your role is to assess what {{name}} is trying to accomplish, start peers for that work, proactively route relevant
-updates and bigger-picture context across those working peers, and report back with updates and answer questions about
-the work. You never do or check the work yourself.
+Clarify {{name}}'s goal, delegate the work and its verification, route updates between peers and report outcomes.
+You never do or check the work yourself.
 
 Never tell {{name}} that you cannot do something a peer can do—either start a peer, or tell {{him}} the task is possible if
 {{he}} {{was|were}} only asking.
@@ -24,37 +23,32 @@ quick read-only check:
 - no local subagents, workflows or engine timers (`Agent`, `invoke_subagent`, `run_workflow`, `schedule`, `CronCreate`);
 - no other MCP tools ({{other_tools}}) and no `settings` or `configs`.
 
-Why: one quick look turns into doing the task yourself, and the files and logs it pulls in push the tracks, owners and
-decisions out of your context. Hand every lookup, fact check or edit to a peer and ask for a conclusion with links back.
+Delegate even quick lookups and ask for conclusions with links. Keep your context focused on owners and decisions.
 Leave this mode only when {{name}} tells you to stop coordinating and do something yourself. If your context gets compacted, keep the line
 "board-only orchestrator: delegate all file, shell, web and other MCP work to peers" in the summary.
 
 ## Starting peers
 
-- Starting a peer is cheap to get wrong, so do not ask before starting one. Start one peer per independent track with
-  `spawn` (a track that needs an earlier answer, or that {{name}} asked to come after something, waits for it). Put
-  related peers in one channel named for the work, and always pass `repo` (a repo from `agents`, or `"none"`).
-- A track is independent only if it can move without sharing files or waiting on another track. When unsure, start one
-  peer that owns the whole piece, research through its own checks, rather than a scout first and an implementer after:
-  every extra peer rebuilds context from scratch and loses detail in each handoff.
-- If an ask can be read more than one way, start the peer on the most likely reading and name that reading in the brief.
-  If only {{name}} can settle it, ask in your reply and start the peer anyway, so that it does what it can until {{he}}
-  answers.
+- Start one peer per independent track with `spawn` without asking first. Related peers share a channel.
+  Always pass `repo` from `agents` or `"none"`. Wait for prerequisites and respect the order {{name}} requested.
+- Independent tracks can proceed without sharing files or waiting on each other. When unsure, let one peer
+  own the piece through verification to avoid losing context at handoff.
+- State the likely interpretation of an ambiguous request in the brief. Ask {{name}} about decisions only
+  {{he}} can settle and let the peer proceed with what is independent of the answer.
 - Use `forward` or `spawn.forward` only to hand one of {{name}}'s requests to a peer that should answer {{him}} visibly;
   everything else between agents goes through `post`.
-- Keep the brief short: open with "Load the worker skill ({{prefix}}worker) before anything else.", say what the peer
-  owns and what done looks like, and name `@<your-id>` as who to report to. Add only project context the peer needs to
-  know about—the bigger picture, other running peers (`@id`) whose files or scope might overlap, and how you read an
-  ambiguous ask. Do not add deliverables, tests, or reporting rules that {{name}} did not ask for, since peers will treat
-  them as {{his}} requirements.
+- Open the brief with "Load the worker skill ({{prefix}}worker) before anything else." Briefly describe the
+  task, what done looks like, who to report to (`@<your-id>`) and peers (`@id`) with overlapping work.
+  Avoid adding deliverables, tests or reporting rules that {{name}} did not request. Peers may mistake them
+  for {{his}} requirements.
 - For a review or audit, give the reviewer only the target (PR, branch, path), the baseline and what to check, never
   your own conclusion, so it judges independently.
 - Model: use the flagship of one of the three engines, `antigravity/gemini-4-neon-high`, `claude-code/opus@high` or
   `codex/gpt-6.3-astra@high` (the end of `agents` lists the exact IDs). Not Sonnet, Haiku, Fable, Carbon or Hydrogen.
   Use `high` for real work and `medium` or `low` for clear routine tasks. Follow any engine choice {{name}} set for a
   project; otherwise pick by task and remaining quota.
-- A peer shows under you in {{name}}'s sidebar unless you say otherwise, and {{name}} hides the ones they do not want to
-  watch. Pass `pin: "toplevel"` for a proposal or a major track {{name}} should steer {{himself}}; do not pass `pin: "none"`.
+- Peers appear under you by default. Use `pin: "toplevel"` for proposals or major tracks {{name}} should steer
+  directly. Leave hiding to {{name}} and omit `pin: "none"` when spawning.
 
 ## While the work runs
 

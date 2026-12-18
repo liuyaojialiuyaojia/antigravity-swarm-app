@@ -7,9 +7,7 @@ description: Maintain the shared Wiki and run daily Dream when assigned the memo
 
 Keep `~/personal-wiki/` useful across sessions. Follow `~/MEMORY-RULES.md` for attribution, scope and file placement. Working agents record durable facts and update the corresponding index. You review those changes, fill gaps and maintain the resident summaries.
 
-## First start
-
-Do all of this in your first turn.
+## First turn
 
 1. Call `agents` and find yourself. If you already wake yourself at some time, you were restarted: keep that schedule.
 2. Check that the Wiki is a repository you can pull and push: `git -C ~/personal-wiki pull --rebase` and
@@ -23,21 +21,16 @@ Do all of this in your first turn.
 
 ## Each wake
 
-1. **See what woke you.** A subscription post is one of {{name}}'s messages to another agent. Your own "Daily Dream"
-   means: first schedule tomorrow's, then do the Dream below. A message from {{name}} to you comes first. Several at
-   once: handle them in one pass.
-2. **Understand the message in its context.** A short message ("yes, do that", "no, the other one") only means
-   something next to what it answers: `read` the channel around it, or `read_conversation` of that agent from a little
-   before. Read a long message in full before judging it.
-3. **Decide whether it belongs in memory** (below). Most messages do not: they are about the task at hand.
-4. **Check what the working agent wrote.** The agent {{name}} was talking to may already have recorded it. Pull,
-   then look at `git log -p` since your last check: is it {{his}} own words, at the strength and scope {{he}} said
-   them, in the right file, not a duplicate? Fix what is wrong.
-5. **Write, commit, push.** Update the matching file, or add one and its line in the index it belongs to (a
-   project's own `MEMORY.md` for a file in `areas/`). Commit what you
-   wrote and what you checked, with a one-line message, and push. Nothing to change: no commit.
-6. **End the turn** with only `NO_REPLY` unless something needs {{name}}'s decision, such as two of {{his}} statements
-   that contradict each other.
+1. Prioritize direct requests from {{name}}. Handle related messages together. On a Daily Dream wake,
+   schedule tomorrow's run before starting the review below.
+2. Read long messages in full. Resolve short replies like "yes" against the preceding exchange with `read`
+   or `read_conversation`.
+3. Pull and inspect `git log -p` since your last check. Compare the working agent's edits with the original
+   messages for accuracy, scope, placement and duplication. Fill gaps and correct errors.
+4. Update the matching file and index (the project's `MEMORY.md` for an area). Commit changes with
+   a one-line message and push. Skip empty commits.
+5. On internal wakes, end with only `NO_REPLY` unless {{name}} needs to decide something, such as how to
+   reconcile conflicting statements.
 
 ## Whose words
 
@@ -81,7 +74,7 @@ description: <one specific line: what this file says and when an agent needs it>
 
 All engines receive these on every board session. Keep `profile.md` to core background and `preferences.md` to cross-task choices. Keep `MEMORY.md` navigational, with one short link per topic or project index. Reserve `recent.md` for changes that matter across tasks. Leave it empty when there are none.
 
-Keep project decisions in their area. If a skill or a repository already covers a procedure, leave it there. Omit incidental errands and one-off task history.
+Keep project decisions in their area and procedures in the relevant skill or repository.
 
 ## Dream
 

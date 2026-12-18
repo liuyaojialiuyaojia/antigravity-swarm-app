@@ -5,9 +5,6 @@ description: Periodically check services, jobs, queues, metrics or peers using A
 
 # Monitor
 
-Between turns nothing reminds you of anything: you wake yourself on a schedule, check what changed, act if needed, and
-sleep again. The first section holds for every watch; the second depends on what you are watching.
-
 ## Every watch
 
 ### Never break the chain
@@ -17,23 +14,14 @@ before any check, so a mid-turn failure still leaves you a future. When somethin
 your next wake-up is already pending—do not add another (individual pending wakes cannot be selectively cancelled, and
 every extra wake costs a full turn).
 
-### Pick the interval from how your engine caches
+### Choose an interval
 
-Each turn re-reads your conversation, and the three engines cache very differently:
+Match the cadence to when action may be needed. For an active Claude watch with a confirmed renewable
+one-hour cache, 45–55 minutes can keep the cache warm. Check sooner when necessary. Avoid assuming cache
+hits on Neon or Codex. Stretch quiet intervals and skip to morning when nothing needs watching overnight.
 
-- **Claude Code (Opus)** keeps a 1-hour cache that every turn renews to a full hour (~1/40 cost on hits). While an active
-  watch needs ongoing checks, wake every 45–55 minutes (or more often if genuinely needed) so server-side `post(at)`
-  wakes stay inside the 1-hour boundary. Never add extra pings when nothing needs watching—overnight or during long idle
-  windows, skip straight to the next morning and accept one cold start.
-- **Antigravity (Neon) and Codex** do not have a guaranteed 1-hour renewable cache (implicit cache fades within minutes),
-  so scheduled wakes are typically cold starts. Wake only as often as the matter genuinely needs, and stretch intervals
-  when quiet or overnight.
-
-### Keep each turn small
-
-On cold starts the whole conversation is paid again, and every check output stays in history. Filter, count, or diff
-against last state instead of dumping full lists, logs, or pages. Store watch state (last seen id, status) in
-your checklist, not long replies.
+Filter, count or diff against the previous state. Full logs and pages accumulate in context. Keep the last
+seen ID and status on your checklist.
 
 ### End quietly & stop cleanly
 
@@ -45,30 +33,21 @@ for {{him}} directly. When the watch ends, report the final state and stop sched
 
 ### An outside system or event
 
-Servers, queues, builds, releases, mailboxes, chats, prices, deadlines: check exactly what your brief specifies and
-handle, record, or escalate in the channel to the owner (or {{name}} if only {{he}} can act). Do not scan the whole board with
-`agents` on every turn; other agents' state is not your watch.
+Check only the assigned target. Handle or record changes and alert the owner in the channel, or {{name}}
+when only {{he}} can act. Avoid scanning the entire board with `agents` on each check.
 
-For frequent or continuous external streams (chats, mailboxes, queues, alerts), avoid waking an LLM on a short timer
-just to poll an empty feed—especially on Antigravity or Codex. Let a thin background script poll and filter noise, append
-meaningful events to a local inbox file, and post to wake you only when judgment or action is needed (with a slower
-`post(at)` fallback if desired). Handle everything past your saved cursor and advance the cursor only after handling so
-mid-turn failures never drop events.
+For frequent streams, let a small background script filter events into a local inbox. Wake the agent when
+judgment or action is needed, with a slower `post(at)` fallback if useful. Process everything after the saved
+cursor and advance it only after handling each event so a mid-turn failure cannot lose work.
 
 #### Coverage: silence is not success
 
-Any watch filter or poll loop must match **every terminal and failure state**, not just the happy path. Before arming a
-watch, ask: *if this process crashed right now, would my filter emit anything?* If not, widen it:
+Before arming a watch, check what happens if the process crashes, hangs or exits without another progress line.
+Cover every terminal state, including success, failure, cancellation and timeout. A progress-only log filter misses
+crashes. When running the command yourself, capture stderr too.
 
-```sh
-# Wrong: silent on crash, hang, or non-success exit
-tail -f run.log | grep --line-buffered "elapsed_steps="
-
-# Right: covers progress plus failure signatures (merge stderr with 2>&1 when running directly)
-tail -f run.log | grep -E --line-buffered "elapsed_steps=|Traceback|Error|FAILED|assert|Killed|OOM"
-```
-
-For job-status polls, emit on every terminal state (`succeeded|failed|cancelled|timeout`), not only success.
+For example, a filter matching only `elapsed_steps=` can miss a traceback, a killed process or an OOM.
+Even a wider filter can miss a silent hang. Check the exit status and whether progress is still advancing.
 
 ### Other agents' progress
 
