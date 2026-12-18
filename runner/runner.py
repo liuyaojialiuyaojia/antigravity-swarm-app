@@ -13493,6 +13493,31 @@ def language_server(method, body, timeout=20, sid=None, account=None):
     raise AcpError("agy did not answer %s" % method)
 
 
+_AGY_CLI_CACHE = {}
+_AGY_CLI_LOCKS = collections.defaultdict(threading.Lock)
+
+
+def _cached_agy_cli_usage(acc):
+    """Keep successful reads for one hub polling interval. A slow CLI can finish after
+    the hub's eight-second deadline and still supply the next poll. Never cache errors."""
+    slot = acc["id"]
+    with _AGY_CLI_LOCKS[slot]:
+        folder = Path(agyaccount.home(acc)) / ".gemini" / "antigravity-cli"
+        stamp = []
+        for name in ("antigravity-oauth-token-unified", "antigravity-oauth-token"):
+            try:
+                stamp.append((folder / name).stat().st_mtime_ns)
+            except FileNotFoundError:
+                stamp.append(None)
+        key = (folder, acc.get("account_id"), acc.get("email"), stamp)
+        cached = _AGY_CLI_CACHE.get(slot)
+        if cached and cached[0] == key and time.monotonic() - cached[1] < 60:
+            return cached[2]
+        result = _agy_cli_usage(acc)
+        _AGY_CLI_CACHE[slot] = (key, time.monotonic(), result)
+        return result
+
+
 def _agy_cli_usage(acc):
     """Some signed-in Linux agy 1.6 processes do not publish a discovery file.
     Use the same account and proxy as ACP. The hub joins the plan by signed-in email."""
@@ -13508,10 +13533,10 @@ def _agy_cli_usage(acc):
             raise AcpError("agy %s exited %d" % (args[0], r.returncode))
         return r.stdout
 
-    # The hub waits eight seconds for the whole runner. Neither command needs the other's result.
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        status = pool.submit(read, "login", "--status", timeout=4)
-        raw = read("usage", "--json", timeout=6)
+    # Run the independent queries together to fit the hub deadline on a normal connection.
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        status = pool.submit(read, "login", "--status", timeout=10)
+        raw = read("usage", "--json", timeout=20)
         match = re.search(r"Signed in as\s+([^\s<>]+@[^\s<>]+)", status.result())
     if not match:
         raise AcpError("agy login did not identify the signed-in account")
@@ -14021,7 +14046,7 @@ def usage():
             try:
                 groups = agy_usage(acc["id"])["groups"]
             except AgyMissingCsrf:
-                groups, signed_in = _agy_cli_usage(acc)
+                groups, signed_in = _cached_agy_cli_usage(acc)
                 plan = None
             else:
                 plan, signed_in = agy_status(acc["id"])

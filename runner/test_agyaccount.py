@@ -230,6 +230,7 @@ class LanguageServerCsrfTest(unittest.TestCase):
         os.makedirs(self.daemon)
         acp = type("A", (), {"pid": 4242, "alive": lambda self: True})()
         self.patches = [patch.object(runner, "HOME", self.home),
+                        patch.dict(runner._AGY_CLI_CACHE, {}, clear=True),
                         patch.object(runner.ACP, "get", return_value=acp),
                         patch.object(agyaccount, "accounts", return_value=[dict(agyaccount.DEFAULT)]),
                         patch.dict(runner.LS_PORT, {}, clear=True)]
@@ -300,6 +301,25 @@ class LanguageServerCsrfTest(unittest.TestCase):
         with patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired("agy", 6)):
             with self.assertRaisesRegex(runner.AcpError, "usage timed out"):
                 runner._agy_cli_usage(agyaccount.DEFAULT)
+
+    def test_only_success_is_reused_and_only_until_login_or_interval_changes(self):
+        acc = dict(agyaccount.DEFAULT, home=self.home)
+        fetch = runner._cached_agy_cli_usage
+        with patch.object(runner, "_agy_cli_usage", side_effect=[runner.AcpError("timeout"), 1, 2, 3, 4]) as cli, \
+                patch.object(runner.time, "monotonic", return_value=100) as clock:
+            with self.assertRaises(runner.AcpError):
+                fetch(acc)
+            self.assertEqual(fetch(acc), 1)
+            clock.return_value = 159
+            self.assertEqual(fetch(acc), 1)
+            clock.return_value = 160
+            self.assertEqual(fetch(acc), 2)
+            token = os.path.join(self.daemon, "..", "antigravity-oauth-token-unified")
+            with open(token, "w") as f:
+                f.write("new login")
+            self.assertEqual(fetch(acc), 3)
+            self.assertEqual(fetch(dict(acc, email="other@example.org")), 4)
+            self.assertEqual(cli.call_count, 5)
 
 
 if __name__ == "__main__":
