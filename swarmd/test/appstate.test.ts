@@ -16,6 +16,17 @@ function makeState() {
 }
 
 describe("AppState", () => {
+  it("keeps project order stable across activity, hidden projects and concurrent additions", () => {
+    const state = makeState();
+    expect(state.projectOrder(["B", "A", "C", "A"])).toEqual(["B", "A", "C"]);
+    expect(state.projectOrder(["D", "C", "B"])).toEqual(["B", "A", "C", "D"]);
+    expect(state.reorderProjects(["C", "B"])).toBe(true);
+    for (const order of [null, [], ["A", "A"], ["unknown"], ["C", 2]]) {
+      expect(state.reorderProjects(order)).toBe(false);
+    }
+    expect(state.projectOrder(["A", "B", "C"])).toEqual(["C", "A", "B", "D"]);
+  });
+
   it("leaves a list alone until it has something", () => {
     const state = makeState();
     const list = { sessions: [], sections: ["A"], appPrefs: { x: true } };

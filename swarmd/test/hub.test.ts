@@ -216,6 +216,38 @@ describe("Hub /v1/sessions and /v1/meta", () => {
     expect(JSON.parse(sessionReqs[0].body)).toEqual({ text: "fallback chat", cwd: "~/workspace", compact_at: 400000 });
   });
 
+  it("shares manual project order, appends new folders and ignores subsequent activity", async () => {
+    const { hub, connectRunner, sockets } = makeHub();
+    const sessions: { id: string; cwd: string; updated: number }[] = [];
+    connectRunner("mac", { always_on: true, default: true }, req => {
+      if (req.method === "POST" && req.path === "/v1/sessions") {
+        const { cwd } = JSON.parse(req.body!);
+        const session = { id: "s" + sessions.length, cwd, updated: sessions.length + 1 };
+        sessions.push(session);
+        return { body: { session } };
+      }
+      return { body: { sessions } };
+    });
+    const post = (path: string, body: object) => hub.fetch(new Request("https://hub.test/v1/" + path, {
+      method: "POST", body: JSON.stringify(body),
+    }));
+    const order = async () => (await (await hub.fetch(new Request("https://hub.test/v1/sessions?v=2"))).json() as any).projectOrder;
+    for (const cwd of ["/Users/a/work/A", "/home/b/work/B/", "/Users/a/other/B"]) {
+      expect((await post("sessions", { cwd, text: "hello" })).status).toBe(200);
+    }
+    expect(await order()).toEqual(["B", "A"]);
+    sessions[0].updated = 100;
+    expect(await order()).toEqual(["B", "A"]);
+    const events: string[] = [];
+    sockets.push({ ws: { readyState: 1, send(raw: string) { events.push(raw); }, close() {} }, tags: ["feed"] });
+    expect((await post("projects/reorder", { order: ["A", "B"] })).status).toBe(200);
+    expect(events.some(raw => JSON.parse(raw).e.includes('"type":"list"'))).toBe(true);
+    expect((await post("projects/reorder", { order: ["A", "A"] })).status).toBe(400);
+    expect((await post("sessions", { cwd: "~/workspace", text: "new" })).status).toBe(200);
+    sessions[3].updated = 300;
+    expect(await order()).toEqual(["A", "B", "Workspace"]);
+  });
+
   it("POST /v1/sessions returns the adopted board agent id matching GET /v1/sessions?v=2 agents map", async () => {
     const { hub, connectRunner } = makeHub();
     connectRunner("cloud", { always_on: true, default: true }, (req) => {

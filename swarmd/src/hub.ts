@@ -17,6 +17,14 @@ import { artifactDirPrefixes, artifactKeys, mimeOf } from "./fspage";
 
 
 const json = (body: unknown, status = 200) => Response.json(body, { status });
+/** Match SidebarFolds.project(of:) on the clients, including shared projects on different machines. */
+export function sidebarProject(cwd: unknown): string {
+  const path = String(cwd ?? "").trim().replace(/\/+$/, "");
+  if (!path || path === "~" || path === "/root" || /^\/(Users|home)\/[^/]+$/.test(path)) return "Home";
+  const name = path.slice(path.lastIndexOf("/") + 1).normalize("NFC");
+  return name === "workspace" ? "Workspace" : name;
+}
+
 /** The channels page asks to show the person's own posts with ?person=1 (the app still sends ?<person id>=1). */
 const showsPerson = (url: URL) => url.searchParams.get("person") === "1" || url.searchParams.get(person.id) === "1";
 
@@ -507,9 +515,21 @@ export class Hub implements DurableObject {
     }
 
     const pins = { toplevel: topMeta };
+    // Activity seeds the initial order only. Later activity cannot move a saved project.
+    const rows = new Map(flatSessions.map(row => [row.id, row]));
+    const latest = new Map<string, number>();
+    for (const host of topMeta) {
+      const project = sidebarProject(rows.get(host.session)?.cwd);
+      for (const pin of [host, ...host.children]) {
+        const time = Number(rows.get(pin.session)?.sort_at) || 0;
+        latest.set(project, Math.max(latest.get(project) ?? 0, time));
+      }
+    }
+    const names = [...latest.keys()].sort((a, b) => latest.get(b)! - latest.get(a)! || a.localeCompare(b));
+    const projectOrder = this.appState.projectOrder(names).filter(name => latest.has(name));
     const appPrefs = this.appState.prefs() ?? {};
     const boot = this.events.boot();
-    return { boot, seq: head, sessions: flatSessions, pins, agents: idsBySession, appPrefs };
+    return { boot, seq: head, sessions: flatSessions, pins, agents: idsBySession, appPrefs, projectOrder };
   }
 
   /** Fetches `/v1/board` across online runners with singleflight dedupe, short fresh cache, and
@@ -646,6 +666,12 @@ export class Hub implements DurableObject {
       }
       return json({ error: say("机器离线", "machine offline") }, 503);
     };
+    if (request.method === "POST" && parts.length === 2 && parts[0] === "projects" && parts[1] === "reorder") {
+      const body = await request.json().catch(() => null) as { order?: unknown } | null;
+      if (!this.appState.reorderProjects(body?.order)) return json({ error: "Invalid project order" }, 400);
+      this.broadcastEvent({ type: "list" });
+      return json({ ok: true });
+    }
     if (request.method === "POST" && parts.length === 2 && parts[0] === "pins" && parts[1] === "reorder") {
       const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
       const res = this.board.reorderPins(body.host ?? "toplevel", body.order ?? []);

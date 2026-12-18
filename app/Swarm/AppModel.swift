@@ -24,6 +24,58 @@ final class AppModel {
     }
     /// Top-level pinned sessions in manual `pin_order` order.
     private(set) var topLevelPins: [SessionSummary] = []
+    private(set) var projectOrder: [String] = []
+    @ObservationIgnored private var savingProjects = false
+    @ObservationIgnored private var projectRevision = 0
+    @ObservationIgnored private var hubOrdersProjects = false
+    private var pendingOrderKey: String { "pendingProjectOrder." + base }
+
+    var sidebarProjects: [(name: String, hosts: [SessionSummary])] {
+        SidebarFolds.projects(topLevelPins, project: { SidebarFolds.project(of: $0.cwd) }, order: projectOrder)
+    }
+
+    func moveProjects(_ order: [String]) {
+        let visible = sidebarProjects.map(\.name)
+        guard order != visible, order.count == visible.count, Set(order) == Set(visible) else { return }
+        projectOrder = order
+        projectRevision += 1
+        UserDefaults.standard.set(order, forKey: "sidebarProjectOrder." + base)
+        UserDefaults.standard.set(order, forKey: pendingOrderKey)
+        saveProjectOrder()
+    }
+
+    /// Serialize consecutive drags. Keep the latest intent through disconnects and older hubs.
+    private func saveProjectOrder() {
+        guard hubOrdersProjects, !savingProjects,
+              let pending = UserDefaults.standard.stringArray(forKey: pendingOrderKey) else { return }
+        let key = pendingOrderKey
+        let client = api
+        savingProjects = true
+        Task {
+            defer {
+                savingProjects = false
+                if key != pendingOrderKey || UserDefaults.standard.stringArray(forKey: key) != pending {
+                    saveProjectOrder()
+                }
+            }
+            do {
+                try await client.post("/v1/projects/reorder", ["order": pending], timeout: 12)
+                if UserDefaults.standard.stringArray(forKey: key) == pending {
+                    UserDefaults.standard.removeObject(forKey: key)
+                }
+                projectRevision += 1
+                try? await refreshList()
+            } catch {
+                if case APIError.status(400, _) = error,
+                   UserDefaults.standard.stringArray(forKey: key) == pending {
+                    UserDefaults.standard.removeObject(forKey: key)
+                    try? await refreshList()
+                }
+                lastError = error.localizedDescription
+            }
+        }
+    }
+
     /// Children pinned under each top-level host session id, in manual `pin_order` order.
     private(set) var childrenByHostID: [String: [SessionSummary]] = [:]
     /// Child session id -> host session id, for O(1) parent lookup.
@@ -665,6 +717,8 @@ final class AppModel {
     var base: String {
         didSet {
             UserDefaults.standard.set(base, forKey: "base")
+            hubOrdersProjects = false
+            projectOrder = []
             restart()
             NotificationManager.shared.syncPushRegistrationIfNeeded()
         }
@@ -1024,7 +1078,10 @@ final class AppModel {
     // MARK: List & Detail fetching
 
     func refreshList() async throws {
+        let revision = projectRevision
+        let origin = base
         let list = try await api.sessions()
+        guard origin == base else { return }
         Perf.begin("refreshList")
         defer { Perf.end("refreshList") }
 
@@ -1048,6 +1105,33 @@ final class AppModel {
             .filter { $0.isPinned && !$0.isSubagent }
             .map(applyingOptimisticRead)
         if sessions != pinnedRows { sessions = pinnedRows }
+
+        if revision == projectRevision {
+            hubOrdersProjects = list.projectOrder != nil
+            let defaults = UserDefaults.standard
+            let localKey = "sidebarProjectOrder." + base
+            let pending = defaults.stringArray(forKey: pendingOrderKey)
+            // During a staged rollout the old hub has no order yet. Freeze its initial activity order once.
+            let saved = pending ?? list.projectOrder ?? defaults.stringArray(forKey: localKey)
+            var groups = SidebarFolds.projects(topLevelPins, project: { SidebarFolds.project(of: $0.cwd) },
+                                               order: saved ?? [])
+            if saved == nil {
+                func latest(_ hosts: [SessionSummary]) -> Double {
+                    hosts.reduce(0) { current, host in
+                        pinnedChildren(of: host.id).reduce(max(current, host.effectiveSortAt)) {
+                            max($0, $1.effectiveSortAt)
+                        }
+                    }
+                }
+                groups.sort { latest($0.hosts) > latest($1.hosts) }
+            }
+            let names = groups.map(\.name)
+            if projectOrder != names {
+                projectOrder = names
+                defaults.set(names, forKey: localKey)
+            }
+            if pending != nil { saveProjectOrder() }
+        }
 
         let fromHub = list.boot == "hub"
         if !fromHub && boot != list.boot {

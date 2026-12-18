@@ -114,6 +114,9 @@ Use these; do not draw another version. Names are where the one implementation l
   insert first at the top level. Keep folded groups folded and wait for the hub's placement
   before showing the new row. This only decides initial placement, never subsequent moves.
   Pin Under remains available from the command palette for keyboard access.
+  Project headers group hosts by folder name across machines. The hub seeds their order once from
+  activity and appends new projects. Drag a header or use Move Up / Move Down to change the shared
+  order. This leaves conversation pins intact. A dot marks unread activity even on a folded project.
   Folding is synced on the server (`pin_folded`, SSE `pins`): a
   top-level host with pinned children folds them from `FoldControl` (`FoldChevron`) at the row's
   trailing edge. When folded, children are hidden completely (no avatar indicator, no badge, no

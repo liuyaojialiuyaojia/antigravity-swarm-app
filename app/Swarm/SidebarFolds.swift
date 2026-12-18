@@ -221,27 +221,28 @@ extension SidebarFolds {
         return last == "workspace" ? "Workspace" : last
     }
 
-    /// Top-level hosts grouped by project, keeping their order inside each group; groups by latest
-    /// activity first (`activity` covers a host and its children), then by name.
+    /// Saved project order, then newly seen projects. Preserve pin order within each project.
     static func projects<T>(
         _ hosts: [T],
         project: (T) -> String,
-        activity: (T) -> Double
+        order: [String]
     ) -> [(name: String, hosts: [T])] {
-        var names: [String] = []
-        var groups: [String: [T]] = [:]
-        var latest: [String: Double] = [:]
-        for host in hosts {
-            let name = project(host)
-            if groups[name] == nil { names.append(name) }
-            groups[name, default: []].append(host)
-            latest[name] = max(latest[name] ?? -.infinity, activity(host))
+        var groups = Dictionary(grouping: hosts, by: project)
+        return (order + hosts.map(project)).compactMap { name in
+            guard let rows = groups.removeValue(forKey: name) else { return nil }
+            return (name, rows)
         }
-        names.sort { a, b in
-            let la = latest[a] ?? 0, lb = latest[b] ?? 0
-            return la != lb ? la > lb : a.localizedStandardCompare(b) == .orderedAscending
-        }
-        return names.map { ($0, groups[$0] ?? []) }
+    }
+
+    /// Project headers are siblings only. A drop never nests or reorders conversations.
+    static func projectDrop(_ names: [String], source: String, over target: String, fraction: CGFloat) -> Drop? {
+        guard source != target, names.contains(source), (0...1).contains(fraction) else { return nil }
+        var order = names.filter { $0 != source }
+        guard let i = order.firstIndex(of: target) else { return nil }
+        let before = fraction < 0.5
+        order.insert(source, at: i + (before ? 0 : 1))
+        guard order != names else { return nil }
+        return Drop(source: source, hostID: nil, order: order, marker: before ? .before(target) : .after(target))
     }
 
     /// A drop worked out on one project's rows, lifted to the whole top level the hub orders:

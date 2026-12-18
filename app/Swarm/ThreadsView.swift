@@ -13,6 +13,7 @@ struct ThreadsView: View {
     /// A column that is always visible (iPad, Mac): the system's sidebar look and selection.
     var sidebar = false
     @State private var drag = PinDrag()
+    @State private var projectDrag = PinDrag()
     @State private var query = ""
     @State private var contentHits: [SearchHit] = []
     @State private var contentSearching = false
@@ -31,6 +32,32 @@ struct ThreadsView: View {
 #endif
 
 #if targetEnvironment(macCatalyst)
+    // Catalyst section headers are supplementary views. Resolve the insertion gap from
+    // the pointer directly so a drop can also land between headers, over a project's chats.
+    @State private var headerFrames: [String: CGRect] = [:]
+    @GestureState private var projectPreview: SidebarFolds.Drop?
+
+    private func headerDrop(_ source: String, _ names: [String], _ point: CGPoint) -> SidebarFolds.Drop? {
+        guard let start = headerFrames[source], point.x >= start.minX - 12, point.x <= start.maxX + 12 else { return nil }
+        let visible = names.filter { headerFrames[$0] != nil }
+        if let next = visible.first(where: { point.y < headerFrames[$0]!.midY }) {
+            return SidebarFolds.projectDrop(names, source: source, over: next, fraction: 0)
+        }
+        guard let last = visible.last else { return nil }
+        return SidebarFolds.projectDrop(names, source: source, over: last, fraction: 1)
+    }
+
+    private func headerDrag(_ source: String, _ names: [String]) -> some Gesture {
+        DragGesture(minimumDistance: 4, coordinateSpace: .global)
+            .updating($projectPreview) { value, preview, _ in
+                preview = headerDrop(source, names, value.location)
+            }
+            .onEnded { value in
+                guard !searchingNow, let drop = headerDrop(source, names, value.location) else { return }
+                withAnimation(Motion.standard) { model.moveProjects(drop.order) }
+            }
+    }
+
     private static let rowSide: CGFloat = -2.5
 #else
     private static let rowSide: CGFloat = 0
@@ -61,6 +88,7 @@ struct ThreadsView: View {
     private struct ProjectSection: Identifiable {
         let name: String
         let count: Int
+        let unread: Bool
         let folded: Bool
         let rows: [RenderedRow]
         /// The drop tree of this project alone, so a drag stays inside its project.
@@ -77,20 +105,16 @@ struct ThreadsView: View {
         let searching = searchingNow
         let folded = foldedProjects
         let children = model.childrenByHostID.mapValues { $0.map(\.id) }
-        let groups = SidebarFolds.projects(
-            model.topLevelPins,
-            project: { SidebarFolds.project(of: $0.cwd) },
-            activity: { host in
-                model.pinnedChildren(of: host.id).reduce(host.effectiveSortAt) { max($0, $1.effectiveSortAt) }
-            }
-        )
+        let groups = model.sidebarProjects
         var out: [ProjectSection] = []
         for group in groups {
             var rows: [RenderedRow] = []
             var total = 0
+            var unread = false
             for host in group.hosts {
                 let kids = model.pinnedChildren(of: host.id)
                 total += 1 + kids.count
+                unread = unread || model.isUnread(host) || kids.contains { model.isUnread($0) }
                 if searching {
                     let hostMatches = matchesQuery(host)
                     let matchingKids = kids.filter(matchesQuery)
@@ -114,7 +138,7 @@ struct ThreadsView: View {
             out.append(ProjectSection(
                 name: group.name,
                 count: searching ? rows.count : total,
-                folded: isFolded,
+                unread: unread, folded: isFolded,
                 rows: rows,
                 tree: SidebarFolds.Tree(rows: rows.map(\.treeRow), top: group.hosts.map(\.id), children: children)
             ))
@@ -134,10 +158,11 @@ struct ThreadsView: View {
         let _ = Perf.count("body.ThreadsView")
         let sections = projectSections
         let rows = sections.flatMap(\.rows)
+        let canReorder = !searchingNow && (rows.count >= 2 || sections.count >= 2)
         chatList(sections: sections, rows: rows)
             .onAppear {
                 if sidebar { nav.keys.sidebarVisible = true }
-                syncReorderingOnAppear(canReorder: !searchingNow && rows.count >= 2)
+                syncReorderingOnAppear(canReorder: canReorder)
             }
             .onDisappear {
                 if sidebar { nav.keys.sidebarVisible = false }
@@ -176,16 +201,16 @@ struct ThreadsView: View {
             .onChange(of: nav.drawer) { _, drawer in
                 if !sidebar, drawer != .threads { exitReordering(animated: false) }
             }
-            .onChange(of: rows.count) { _, count in
-                if count < 2 { exitReordering(animated: true) }
+            .onChange(of: canReorder) { _, allowed in
+                if !allowed { exitReordering(animated: true) }
             }
             .navigationTitle("Chats")
             .navigationBarTitleDisplayMode(.inline)
             .refreshable { try? await model.refreshList() }
-            .modifier(ReorderBarChrome(canReorder: !searchingNow && rows.count >= 2, isEditing: isReordering, toggle: toggleReordering))
+            .modifier(ReorderBarChrome(canReorder: canReorder, isEditing: isReordering, toggle: toggleReordering))
             .modifier(FootChrome(sidebar: sidebar, newChat: newChat))
             .onChange(of: nav.keys.reorderingSidebar) { _, want in
-                syncReorderingFromNav(want, canReorder: !searchingNow && rows.count >= 2)
+                syncReorderingFromNav(want, canReorder: canReorder)
             }
     }
 
@@ -201,6 +226,7 @@ struct ThreadsView: View {
 
     private func exitReordering(animated: Bool) {
         drag.reset()
+        projectDrag.reset()
 #if !targetEnvironment(macCatalyst)
         guard editMode.isEditing || nav.keys.reorderingSidebar else { return }
         if animated {
@@ -299,6 +325,7 @@ struct ThreadsView: View {
     ) -> some View {
         let tree = SidebarFolds.Tree(rows: rows.map(\.treeRow), top: model.topLevelPins.map(\.id),
                                      children: model.childrenByHostID.mapValues { $0.map(\.id) })
+        let projectTree = SidebarFolds.Tree(rows: [], top: sections.map(\.name), children: [:])
         let core = List {
             Section {
                 ForEach(Page.allCases, id: \.self) { page in
@@ -374,11 +401,34 @@ struct ThreadsView: View {
                         .deleteDisabled(true)
                     }
                 } header: {
-                    ProjectHeader(name: section.name, count: section.count, expanded: !section.folded,
+                    ProjectHeader(name: section.name, count: section.count, unread: section.unread, expanded: !section.folded,
                                   sidebar: sidebar, searching: searchingNow) {
                         guard !nav.isIgnoringDrawerTap else { return }
                         toggleProject(section.name)
                     }
+                    .modifier(PinRowChrome(surface: PinSurface(
+                        id: section.name, tree: projectTree, folded: false, drag: projectDrag, projects: true,
+                        commit: { drop in
+                            guard !searchingNow else { return }
+                            withAnimation(Motion.standard) { model.moveProjects(drop.order) }
+                        }
+                    ), searching: searchingNow || sections.count < 2, editing: editing))
+#if targetEnvironment(macCatalyst)
+                    .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { frame in
+                        headerFrames[section.name] = frame
+                    }
+                    .onDisappear { headerFrames.removeValue(forKey: section.name) }
+                    .contentShape(Rectangle())
+                    .highPriorityGesture(headerDrag(section.name, projectTree.top), isEnabled: !searchingNow && sections.count > 1)
+                    .overlay {
+                        if let marker = projectPreview?.marker,
+                           marker == .before(section.name) || marker == .after(section.name) {
+                            Capsule().fill(Color.accentColor).frame(height: 2)
+                                .frame(maxHeight: .infinity, alignment: marker == .before(section.name) ? .top : .bottom)
+                                .allowsHitTesting(false)
+                        }
+                    }
+#endif
                 }
             }
 
@@ -418,7 +468,7 @@ struct ThreadsView: View {
         core
             .environment(\.editMode, $editMode)
             .onChange(of: editMode) { _, mode in
-                if !mode.isEditing { drag.reset() }
+                if !mode.isEditing { drag.reset(); projectDrag.reset() }
                 if nav.keys.reorderingSidebar != mode.isEditing {
                     nav.keys.reorderingSidebar = mode.isEditing
                 }
@@ -449,11 +499,20 @@ private struct PinRowChrome: ViewModifier {
 #endif
         }
         .contextMenu {
-            if !editing { AgentMenu(id: surface.id) }
+            if surface.projects {
+                if !editing && !searching, let index = surface.tree.top.firstIndex(of: surface.id) {
+                    if index > 0 {
+                        Button("Move Up", systemImage: "arrow.up") { moveProject(to: index - 1, before: true) }
+                    }
+                    if index + 1 < surface.tree.top.count {
+                        Button("Move Down", systemImage: "arrow.down") { moveProject(to: index + 1, before: false) }
+                    }
+                }
+            } else if !editing { AgentMenu(id: surface.id) }
         }
         .background {
 #if targetEnvironment(macCatalyst)
-            if !searching { surface }
+            if !searching && !surface.projects { surface }
 #else
             if editing && !searching { surface }
 #endif
@@ -474,6 +533,14 @@ private struct PinRowChrome: ViewModifier {
                 }
             }
         }
+    }
+
+    private func moveProject(to index: Int, before: Bool) {
+        let names = surface.tree.top
+        guard names.indices.contains(index),
+              let drop = SidebarFolds.projectDrop(names, source: surface.id, over: names[index],
+                                                  fraction: before ? 0 : 1) else { return }
+        surface.commit(drop)
     }
 
     private func line(_ drop: SidebarFolds.Drop) -> some View {
@@ -854,6 +921,7 @@ private struct FoldControl: View {
 private struct ProjectHeader: View {
     let name: String
     let count: Int
+    let unread: Bool
     let expanded: Bool
     let sidebar: Bool
     let searching: Bool
@@ -872,6 +940,10 @@ private struct ProjectHeader: View {
                     .font(.ui(size: 12))
                     .foregroundStyle(.tertiary)
                     .monospacedDigit()
+                if unread && !searching {
+                    Circle().fill(Color.accentColor).frame(width: 6, height: 6)
+                        .accessibilityHidden(true)
+                }
                 Spacer(minLength: 4)
                 if !searching {
                     FoldChevron(expanded: expanded, size: ui(10))
@@ -889,7 +961,7 @@ private struct ProjectHeader: View {
         .onHover { hovering = $0 }
         .textCase(nil)
         .accessibilityLabel("\(name), \(count) conversations")
-        .accessibilityValue(expanded ? "Expanded" : "Folded")
+        .accessibilityValue((expanded ? "Expanded" : "Folded") + (unread ? ", unread" : ""))
         .accessibilityAddTraits(.isHeader)
     }
 

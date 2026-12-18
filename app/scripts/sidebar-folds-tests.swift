@@ -161,5 +161,19 @@ check(F.position(in: [1, Double(1).nextUp], at: 1) == nil, "exhausted ranks need
 check(F.position(in: [0], at: 0) == -1000, "insert before a zero rank")
 check(F.position(in: [], at: 0) == 1000, "first child")
 
+// Saved project order wins over the order in which the hosts arrived.
+let paths = ["/Users/alice/Research/B", "/home/bob/Paper/A/", "/home/bob/Paper/B", "~/workspace"]
+let groups = F.projects(paths, project: { F.project(of: $0) }, order: ["A", "hidden", "A", "B"])
+check(groups.map(\.name) == ["A", "B", "Workspace"], "ignore hidden and repeated entries and append new projects")
+check(groups[1].hosts == [paths[0], paths[2]], "same project on two machines keeps its pin order")
+let names = groups.map(\.name)
+check(F.projectDrop(names, source: "A", over: "Workspace", fraction: 0.9)?.order ==
+      ["B", "Workspace", "A"], "move a whole project to the end")
+check(F.projectDrop(names, source: "Workspace", over: "A", fraction: 0.2)?.order ==
+      ["Workspace", "A", "B"], "move a whole project to the beginning")
+check(F.projectDrop(names, source: "A", over: "B", fraction: 0.2) == nil, "ignore a no-op")
+check(F.projectDrop(names, source: "hidden", over: "A", fraction: 0.8) == nil, "reject a vanished source")
+check(F.projectDrop(names, source: "B", over: "missing", fraction: 0.1) == nil, "reject a vanished target")
+
 if failures > 0 { print("sidebar folds tests: \(failures) FAILED"); exit(1) }
 print("sidebar folds tests: PASSED")

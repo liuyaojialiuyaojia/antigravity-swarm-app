@@ -43,6 +43,26 @@ export class AppState {
     this.sql.exec("INSERT OR REPLACE INTO app_state (key, body) VALUES (?, ?)", key, JSON.stringify(value));
   }
 
+  /** Persist the first sidebar order. A project keeps its place while unpinned. */
+  projectOrder(visible: string[] = []): string[] {
+    const saved = (this.read("project_order") ?? []) as string[];
+    const order = [...new Set([...saved, ...visible])];
+    if (order.length !== saved.length) this.write("project_order", order);
+    return order;
+  }
+
+  /** Only move the projects the sender saw. Concurrent additions and hidden projects keep their slots. */
+  reorderProjects(order: unknown): boolean {
+    const saved = this.projectOrder();
+    const known = new Set(saved);
+    if (!Array.isArray(order) || !order.length || order.some(name => !known.has(name))) return false;
+    const moving = new Set(order);
+    if (moving.size !== order.length) return false;
+    let i = 0;
+    this.write("project_order", saved.map(name => moving.has(name) ? order[i++] : name));
+    return true;
+  }
+
   /** The machine whose runner says it is the default one (the cloud runtime). */
   defaultMachine(): string | undefined {
     const value = this.read("default_machine");

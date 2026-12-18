@@ -61,6 +61,10 @@ final class PinDrag: NSObject, UIDragInteractionDelegate, UIDropInteractionDeleg
               session.localDragSession === active, anchor.bounds.height > 0 else { return nil }
         let point = session.location(in: anchor)
         guard anchor.bounds.insetBy(dx: 0, dy: -1).contains(point) else { return nil }
+        if row.projects {
+            return SidebarFolds.projectDrop(row.tree.top, source: source, over: row.id,
+                                            fraction: min(1, max(0, point.y / anchor.bounds.height)))
+        }
         return row.tree.drop(source: source, over: row.id,
                              fraction: min(1, max(0, point.y / anchor.bounds.height)),
                              dx: session.location(in: window).x - startX)
@@ -112,8 +116,8 @@ final class PinAnchor: UIView {
 
     func attach() {
         var view = superview
-        while let current = view, !(current is UICollectionViewCell) { view = current.superview }
-        let cell = window == nil ? nil : (view as? UICollectionViewCell)?.contentView
+        while let current = view, !(current is UICollectionReusableView) { view = current.superview }
+        let cell = window == nil ? nil : ((view as? UICollectionViewCell)?.contentView ?? view)
         if lift?.view === cell { return }
         if let old = lift?.view, row?.drag.anchors.object(forKey: old) === self {
             row?.drag.anchors.removeObject(forKey: old)
@@ -137,6 +141,7 @@ struct PinSurface: UIViewRepresentable {
     let tree: SidebarFolds.Tree
     let folded: Bool
     let drag: PinDrag
+    var projects = false
     let commit: (SidebarFolds.Drop) -> Void
 
     func makeUIView(context: Context) -> PinAnchor {
