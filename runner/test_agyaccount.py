@@ -3,6 +3,7 @@
 import json
 import os
 import shutil
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -199,10 +200,6 @@ class UsageAccountsTest(unittest.TestCase):
         self.assertTrue(acc["limits"][0]["key"])
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class LanguageServerCsrfTest(unittest.TestCase):
     """agy 1.6 answers 401 without the CSRF token it publishes in daemon/cli_<port>.json."""
 
@@ -256,5 +253,54 @@ class LanguageServerCsrfTest(unittest.TestCase):
 
     def test_a_refusal_without_token_says_so(self):
         runner.LS_PORT[4242] = self.port
-        with self.assertRaisesRegex(runner.AcpError, "CSRF"):
+        with self.assertRaisesRegex(runner.AgyMissingCsrf, "CSRF"):
             runner.language_server("RetrieveUserQuotaSummary", {})
+
+    def test_rejected_token_does_not_start_cli(self):
+        with open(os.path.join(self.daemon, "cli_%d.json" % self.port), "w") as f:
+            json.dump({"pid": 4242, "httpPort": self.port, "csrfToken": "invalid"}, f)
+        with patch.object(runner, "_agy_cli_usage") as cli, patch.object(runner, "claude_accounts", return_value=[]), \
+                patch.object(runner.codex_engine, "codex_accounts", return_value=[]):
+            row, = runner.usage()["accounts"]
+            self.assertIn("token rejected", row["error"])
+            cli.assert_not_called()
+
+    def test_cli_fallback_uses_same_home_and_reports_email_and_limits(self):
+        runner.LS_PORT[4242] = self.port
+        group = {"name": "Gemini Models", "description": "Models: Gemini 4", "buckets": [
+            {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.25,
+             "reset_time": "2026-12-24T10:02:56Z"},
+            {"id": "gemini-5h", "window": "5h", "remaining_fraction": 0, "disabled": True}]}
+        payload = {"status": "SUCCESS", "command": {"name": "usage", "data": {"groups": [group]}}}
+
+        def run(cmd, **kw):
+            self.assertEqual(kw["env"]["HOME"], self.home)
+            self.assertEqual(kw["env"]["HTTPS_PROXY"], "http://proxy")
+            self.assertEqual(kw["stdin"], subprocess.DEVNULL)
+            out = {("usage", "--json"): json.dumps(payload),
+                   ("login", "--status"): "Signed in as one@example.org (Google OAuth)."}
+            return subprocess.CompletedProcess(cmd, 0, out[tuple(cmd[1:])])
+
+        with patch.object(runner, "claude_accounts", return_value=[]), \
+                patch.object(runner.codex_engine, "codex_accounts", return_value=[]), \
+                patch.object(runner, "ENV", {"HOME": self.home, "HTTPS_PROXY": "http://proxy"}), \
+                patch.object(subprocess, "run", side_effect=run):
+            row, = runner.usage()["accounts"]
+            self.assertEqual((row["email"], row["plan"]), ("one@example.org", None))
+            week, hours = row["limits"]
+            self.assertEqual((week["remaining"], week["reset"], week["key"]), (0.25, 1798106576, True))
+            self.assertEqual((hours["remaining"], hours["disabled"]), (0, True))
+            with self.assertRaisesRegex(runner.AcpError, "does not match"):
+                runner._agy_cli_usage(dict(agyaccount.DEFAULT, email="two@example.org"))
+            group["buckets"] = []
+            with self.assertRaisesRegex(runner.AcpError, "invalid agy usage"):
+                runner._agy_cli_usage(agyaccount.DEFAULT)
+
+    def test_cli_timeout_is_an_account_error(self):
+        with patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired("agy", 6)):
+            with self.assertRaisesRegex(runner.AcpError, "usage timed out"):
+                runner._agy_cli_usage(agyaccount.DEFAULT)
+
+
+if __name__ == "__main__":
+    unittest.main()

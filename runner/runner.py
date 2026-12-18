@@ -116,6 +116,7 @@ import urllib.error
 import urllib.request
 import uuid
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlparse
@@ -13429,6 +13430,10 @@ def delete_rule(name):
 LS_PORT = {}
 
 
+class AgyMissingCsrf(AcpError):
+    """The local agy server requires a token but published none for this process."""
+
+
 def agy_discovery(pid):
     """What agy (1.6+) writes for local clients once signed in: `daemon/cli_<port>.json` under the
     account's home, holding the process's port and the CSRF token its language server requires
@@ -13476,14 +13481,64 @@ def language_server(method, body, timeout=20, sid=None, account=None):
             if e.code == 404:  # answered: the port is right, the thing asked for is not there
                 LS_PORT[pid] = port
                 raise KeyError(method)
-            if e.code == 401:  # the port is right; agy has no discovery file yet (not signed in at start)
-                raise AcpError("agy refused %s: no CSRF token (restart agy once it is signed in)" % method)
+            if e.code == 401:
+                if not disc.get("csrfToken"):
+                    raise AgyMissingCsrf("agy refused %s: no CSRF token" % method)
+                raise AcpError("agy refused %s: CSRF token rejected" % method)
             continue
         except (OSError, ValueError):
             continue
         LS_PORT[pid] = port
         return data
     raise AcpError("agy did not answer %s" % method)
+
+
+def _agy_cli_usage(acc):
+    """Some signed-in Linux agy 1.6 processes do not publish a discovery file.
+    Use the same account and proxy as ACP. The hub joins the plan by signed-in email."""
+    env = agyaccount.env(acc, base=ENV)
+
+    def read(*args, timeout):
+        try:
+            r = subprocess.run([AGY[0], *args], env=env, cwd=env["HOME"], stdin=subprocess.DEVNULL,
+                               capture_output=True, text=True, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            raise AcpError("agy %s timed out" % args[0]) from None
+        if r.returncode:
+            raise AcpError("agy %s exited %d" % (args[0], r.returncode))
+        return r.stdout
+
+    # The hub waits eight seconds for the whole runner. Neither command needs the other's result.
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        status = pool.submit(read, "login", "--status", timeout=4)
+        raw = read("usage", "--json", timeout=6)
+        match = re.search(r"Signed in as\s+([^\s<>]+@[^\s<>]+)", status.result())
+    if not match:
+        raise AcpError("agy login did not identify the signed-in account")
+    email = match.group(1)
+    if acc.get("email") and acc["email"].strip().lower() != email.lower():
+        raise AcpError("agy login does not match the configured account")
+    try:
+        result = json.loads(raw)
+        command = result["command"]
+        if result["status"] != "SUCCESS" or command["name"] != "usage":
+            raise ValueError
+        groups = []
+        for group in command["data"]["groups"]:
+            buckets = []
+            for b in group["buckets"]:
+                remaining = b.get("remaining_fraction", 0)
+                if type(remaining) not in (float, int) or not 0 <= remaining <= 1:
+                    raise ValueError
+                buckets.append({"id": b["id"], "window": b["window"], "remaining": remaining,
+                                "reset": iso_time(b.get("reset_time")), "disabled": b.get("disabled", False)})
+            models = (group.get("description") or "").split(":", 1)[-1].strip()
+            groups.append({"name": group["name"], "models": models, "buckets": buckets})
+        if not any(g["buckets"] for g in groups):
+            raise ValueError
+    except (ValueError, KeyError, TypeError, AttributeError):
+        raise AcpError("invalid agy usage response") from None
+    return groups, email
 
 
 def agy_usage(account=None):
@@ -13963,9 +14018,14 @@ def usage():
         name, email = acc["usage_name"], acc["email"]
         account_id, slot = acc.get("account_id") or "", acc.get("id") or ""
         try:
-            agy = agy_usage(acc["id"])
-            plan, signed_in = agy_status(acc["id"])
-            out.append(antigravity_account(agy["groups"], plan=plan, name=name, email=email or signed_in,
+            try:
+                groups = agy_usage(acc["id"])["groups"]
+            except AgyMissingCsrf:
+                groups, signed_in = _agy_cli_usage(acc)
+                plan = None
+            else:
+                plan, signed_in = agy_status(acc["id"])
+            out.append(antigravity_account(groups, plan=plan, name=name, email=email or signed_in,
                                            account_id=account_id, slot=slot))
         except (AcpError, KeyError, OSError) as e:
             row = {"name": name, "kind": "antigravity", "email": email, "plan": None,
