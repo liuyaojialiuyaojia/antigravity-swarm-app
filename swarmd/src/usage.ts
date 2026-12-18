@@ -3,6 +3,8 @@
 // that are asleep (last valid snapshot, up to 24 h), and caches the merged response in Hub
 // so multiple Apple devices do not hammer /api/oauth/usage (2026-12-04, usage-429).
 
+import { say } from "./text";
+
 export interface UsageLimit {
   id: string;
   title: string;
@@ -40,6 +42,8 @@ export interface UsagePayload {
 export interface StoredUsageAccount {
   account: UsageAccount;
   savedAt: number;
+  /** Keep only the account mapping after a Claude denial, never its old allowances. */
+  denied?: boolean;
   /** The machines that reported this account. Once every one of them answers without it, it was
    *  switched or signed out there and is dropped, instead of lingering 24 h as a "sleeping" account
    *  (app-bugs#391: the cloud's codex slot moved to another login and the old one showed twice).
@@ -98,8 +102,13 @@ function hasLimits(a: UsageAccount | undefined): boolean {
   return Boolean(a && Array.isArray(a.limits) && a.limits.length > 0 && !a.error);
 }
 
+function claudeDenied(a: UsageAccount): boolean {
+  return a.kind === "claude" && a.error === "Claude usage answered 403";
+}
+
 function rank(a: UsageAccount): number {
-  if (hasLimits(a) && !a.stale) return 3;
+  if (hasLimits(a) && !a.stale) return 4;
+  if (claudeDenied(a)) return 3;
   if (hasLimits(a)) return 2;
   if (!a.error) return 1;
   return 0;
@@ -187,17 +196,38 @@ export function mergeUsage(
   // Slots each machine could not read this time (an error row): what it held there stays.
   const unread = new Set<string>();
 
+  // Re-key persisted snapshots with the current accountKey so snapshots saved under an older
+  // keying scheme collapse into the same entry instead of leaking as stale duplicates.
+  const prevByKey: Record<string, StoredUsageAccount> = {};
+  for (const entry of Object.values(previous?.accounts ?? {})) {
+    if (!entry?.account || nowMs - entry.savedAt > USAGE_STALE_MAX_MS || (!entry.denied && !hasLimits(entry.account))) continue;
+    const key = accountKey(entry.account);
+    const existing = prevByKey[key];
+    if (!existing || entry.savedAt > existing.savedAt) prevByKey[key] = entry;
+  }
+
+  // A 403 can omit the email, and account IDs can differ across machines.
+  // Only resolve an anonymous denial through a unique prior login on that machine and slot.
+  function reportKey(machine: string, a: UsageAccount): string {
+    if (claudeDenied(a) && a.slot && !a.email?.trim() && !a.note?.includes("@")) {
+      const matches = Object.entries(prevByKey).filter(([, entry]) =>
+        entry.account.kind === "claude" && entry.account.slot === a.slot && entry.machines?.includes(machine));
+      if (matches.length === 1) return matches[0][0];
+    }
+    return accountKey(a);
+  }
+
   for (const [machine, body] of answers) {
     if (!Array.isArray(body?.accounts)) continue;
     answered.add(machine);
     for (const acc of body.accounts as UsageAccount[]) {
       if (!acc || typeof acc.name !== "string") continue;
-      const key = accountKey(acc);
+      const key = reportKey(machine, acc);
       const cur = seen.get(key);
       seen.set(key, cur ? pickBetter(key, cur, acc) : acc);
       if (!reporters.has(key)) reporters.set(key, new Set());
       reporters.get(key)!.add(machine);
-      if (!hasLimits(acc)) unread.add(slotOf(machine, acc));
+      if (!hasLimits(acc) && !claudeDenied(acc)) unread.add(slotOf(machine, acc));
     }
   }
   // Who holds an account now: the machines that just reported it, plus earlier reporters that are
@@ -209,16 +239,6 @@ export function mergeUsage(
     }
     return [...set].sort();
   };
-
-  // Re-key persisted snapshots with the current accountKey so snapshots saved under an older
-  // keying scheme collapse into the same entry instead of leaking as stale duplicates.
-  const prevByKey: Record<string, StoredUsageAccount> = {};
-  for (const entry of Object.values(previous?.accounts ?? {})) {
-    if (!entry?.account || nowMs - entry.savedAt > USAGE_STALE_MAX_MS || !hasLimits(entry.account)) continue;
-    const key = accountKey(entry.account);
-    const existing = prevByKey[key];
-    if (!existing || entry.savedAt > existing.savedAt) prevByKey[key] = entry;
-  }
 
   const hasRealClaude = [...seen.entries()].some(([k, a]) => !isAntigravityKey(k) && !isCodexKey(k) && !isUnsignedPlaceholder(a))
     || Object.keys(prevByKey).some((k) => !isAntigravityKey(k) && !isCodexKey(k));
@@ -249,14 +269,25 @@ export function mergeUsage(
       };
       merged.set(key, normalized);
       nextStoredAccounts[key] = { account: normalized, savedAt: nowMs, machines: holders(key, prev) };
+    } else if (claudeDenied(acc)) {
+      const error = say("无法访问 Claude 额度，请检查订阅或账号权限（403）",
+                        "Claude quota access denied. Check your subscription or account permissions (403).");
+      merged.set(key, { ...acc, plan: null, limits: [], error });
+      if (prev) {
+        const { name, kind, slot, email, account_id, note } = prev.account;
+        nextStoredAccounts[key] = {
+          account: { name, kind, slot, email, account_id, note, limits: [] },
+          denied: true, savedAt: nowMs, machines: holders(key, prev),
+        };
+      }
     } else {
       if (prev) nextStoredAccounts[key] = { ...prev, machines: holders(key, prev) };
-      merged.set(key, prev && isTransientError(acc.error) ? { ...stripError(prev.account), stale: true } : acc);
+      merged.set(key, prev && !prev.denied && isTransientError(acc.error) ? { ...stripError(prev.account), stale: true } : acc);
     }
   }
 
   for (const [key, entry] of Object.entries(nextStoredAccounts)) {
-    if (!merged.has(key)) {
+    if (!merged.has(key) && !entry.denied) {
       merged.set(key, { ...stripError(entry.account), stale: true });
     }
   }

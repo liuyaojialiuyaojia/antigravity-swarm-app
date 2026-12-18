@@ -96,6 +96,65 @@ describe("mergeUsage", () => {
   });
 });
 
+describe("Claude quota access denied", () => {
+  const ok = {
+    kind: "claude", slot: "claude-code", name: "Claude", account_id: "claude:default",
+    email: "a@example.com", plan: "Max 20x",
+    limits: [{ id: "weekly_all", title: "Week", remaining: 0.9, key: true }],
+  };
+  const other = { ...ok, account_id: "claude:work" };
+  const failed = { ...ok, email: "", error: "Claude usage answered 403", limits: [] };
+  const denied = { ...failed, account_id: other.account_id };
+  const first = mergeUsage([["mac", { accounts: [ok] }], ["server", { accounts: [other] }]], undefined, 0);
+
+  it("replaces both machines' anonymous 403s and the last good snapshot with one status", () => {
+    const poll = (previous: StoredUsage, now: number) =>
+      mergeUsage([["server", { accounts: [denied] }], ["mac", { accounts: [failed] }]], previous, now);
+    const one = poll(first.stored, 1000);
+    const two = poll(one.stored, 2000);
+    for (const { payload, stored } of [one, two]) {
+      expect(payload.accounts).toHaveLength(1);
+      expect(payload.accounts[0]).toMatchObject({ error: expect.stringContaining("403"), plan: null, limits: [] });
+      expect(payload.accounts[0].stale).toBeFalsy();
+      expect(stored.accounts["claude:a@example.com"].account.limits).toEqual([]);
+      expect(mergeUsage([], stored, 3000).payload.accounts).toEqual([]);
+    }
+    const restored = mergeUsage([["mac", { accounts: [ok] }]], two.stored, 4000);
+    expect(restored.payload.accounts).toEqual([ok]);
+    expect(restored.stored.accounts["claude:a@example.com"].denied).toBeUndefined();
+  });
+
+  it("prefers a fresh answer to a denial but never a stale allowance", () => {
+    for (const stale of [false, true]) {
+      const { payload } = mergeUsage([
+        ["server", { accounts: [denied] }], ["mac", { accounts: [{ ...ok, stale }] }],
+      ], first.stored, 1000);
+      expect(payload.accounts).toHaveLength(1);
+      expect(payload.accounts[0].limits).toEqual(stale ? [] : ok.limits);
+    }
+  });
+
+  it("keeps different logins in the same slot on different machines separate", () => {
+    const b = { ...ok, email: "b@example.com" };
+    const before = mergeUsage([["mac", { accounts: [ok] }], ["server", { accounts: [b] }]], undefined, 0);
+    const after = mergeUsage([["server", { accounts: [failed] }], ["mac", { accounts: [ok] }]], before.stored, 1000);
+    expect(after.payload.accounts).toHaveLength(2);
+    expect(after.payload.accounts).toContainEqual(ok);
+    expect(after.stored.accounts["claude:b@example.com"].denied).toBe(true);
+    const switched = mergeUsage([["mac", { accounts: [{ ...failed, email: b.email }] }]], first.stored, 1000);
+    expect(switched.payload.accounts).toHaveLength(2);
+    expect(switched.payload.accounts).toContainEqual({ ...ok, stale: true });
+  });
+
+  it("does not attribute a new machine or another slot to the old account", () => {
+    for (const [machine, slot] of [["new", ok.slot], ["mac", "claude-code-2"]]) {
+      const { payload } = mergeUsage([[machine, { accounts: [{ ...failed, slot }] }]], first.stored, 1000);
+      expect(payload.accounts).toHaveLength(2);
+      expect(payload.accounts).toContainEqual({ ...ok, stale: true });
+    }
+  });
+});
+
 describe("mergeUsage with two Antigravity accounts", () => {
   const limit = (remaining: number) => [{ id: "gemini-weekly", title: "Gemini, Week", remaining, key: true }];
   const ultra = {
