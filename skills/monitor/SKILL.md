@@ -20,14 +20,14 @@ Match the cadence to when action may be needed. For an active Claude watch with 
 one-hour cache, 45–55 minutes can keep the cache warm. Check sooner when necessary. Avoid assuming cache
 hits on Neon or Codex. Stretch quiet intervals and skip to morning when nothing needs watching overnight.
 
-Filter, count or diff against the previous state. Full logs and pages accumulate in context. Keep the last
-seen ID and status on your checklist.
+Use a script for routine checks such as exit status, progress and free GPU memory. Read changes since the
+last check and keep the last seen ID and status on your checklist.
 
 ### End quietly & stop cleanly
 
 Track routine checks on your checklist with each owner and next check time. Use `NO_REPLY` for quiet checks.
-Reply visibly to direct or forwarded requests. Send results to the coordinator, or to {{name}} when watching
-for {{him}} directly. When the watch ends, report the final state and stop scheduling wake-ups.
+Reply visibly to direct or forwarded requests. Batch related results for the coordinator, or for {{name}} when
+watching for {{him}} directly. Flag blockers promptly. Report the final state and stop scheduling when done.
 
 ## What you are watching
 
@@ -36,9 +36,9 @@ for {{him}} directly. When the watch ends, report the final state and stop sched
 Check only the assigned target. Handle or record changes and alert the owner in the channel, or {{name}}
 when only {{he}} can act. Avoid scanning the entire board with `agents` on each check.
 
-For frequent streams, let a small background script filter events into a local inbox. Wake the agent when
-judgment or action is needed, with a slower `post(at)` fallback if useful. Process everything after the saved
-cursor and advance it only after handling each event so a mid-turn failure cannot lose work.
+When a script can reliably signal completion, stalls and failures, use those events to wake the agent with
+a slower `post(at)` fallback. Otherwise check at the next useful interval. Advance the saved cursor only
+after handling each event so a mid-turn failure cannot lose work.
 
 #### Coverage: silence is not success
 
