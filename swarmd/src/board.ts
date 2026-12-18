@@ -1285,8 +1285,8 @@ export class Board {
         a,
         say(`${a.name} 的回合多次被中断`, `${a.name}'s turn was cut short again and again`),
         say(
-          `@${a.name} 的回合因${why}中断，30 分钟内已达到自动续跑上限（${AUTO_RESUME_MAX} 次），已停止自动续跑。请检查其进度后决定是否继续。`,
-          `@${a.name}'s turn was cut short by ${why} and reached the limit of ${AUTO_RESUME_MAX} automatic resumes within 30 minutes, so it stopped resuming. Check its progress and decide whether to continue.`,
+          `@${a.name} 的回合因${why}中断，30 分钟内已达到自动续跑上限（${AUTO_RESUME_MAX} 次），已停止自动续跑。请先核对进度。如有未完成的工作，先尝试让原 Agent 继续，确认无法恢复后再考虑接替。`,
+          `@${a.name}'s turn was cut short by ${why} and reached the limit of ${AUTO_RESUME_MAX} automatic resumes within 30 minutes, so it stopped resuming. Check progress first. If work remains, try to resume the original agent. Consider taking over only if it cannot resume.`,
         ),
       );
       return false;

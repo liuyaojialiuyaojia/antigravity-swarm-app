@@ -1043,6 +1043,7 @@ describe("auto-resume on restart", () => {
     const leadWake = afterCap.find((m) => m.type === "send" && m.agent === "lead");
     expect(leadWake).toBeDefined();
     expect(leadWake.text).toContain("已达到自动续跑上限");
+    expect(leadWake.text).toContain("先尝试让原 Agent 继续，确认无法恢复后再考虑接替");
 
     // Once >30 minutes pass since the first resume, budget opens up again
     board2.receive("mac", { type: "turn_end", agent: "lead", turn: board2.agent("lead")!.turn, stop: "end_turn" });
