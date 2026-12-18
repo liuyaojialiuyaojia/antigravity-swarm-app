@@ -44,7 +44,7 @@ struct AgentScanCard: View {
         .onChange(of: state.isBusy) { _, busy in
             if busy { cycleStart = Date.timeIntervalSinceReferenceDate }
         }
-        .task(id: "\(id)|\(state.isBusy)") {
+        .task(id: "\(id)|\(state.isBusy)|\(pendingFromRunner)") {
             await load()
         }
     }
@@ -60,7 +60,13 @@ struct AgentScanCard: View {
         var intervals: [(Double, Double)]? = nil
     }
 
+    // Auto-compact is silent, so the busy flag alone cannot invalidate the last usage.
+    private var pendingFromRunner: Bool { model.summary(id)?.contextPending == true }
+    private var contextPending: Bool { pendingFromRunner || info?.contextPending == true }
+    private static let pendingMessage = "已压缩，等待下次调用更新"
+
     private var contextHelp: String {
+        if contextPending { return Self.pendingMessage }
         guard let c = info?.context else { return "" }
         return c.groups.filter { $0.tokens > 0 }.map { "\($0.name) \(compact($0.tokens))" }.joined(separator: "\n")
     }
@@ -84,7 +90,8 @@ struct AgentScanCard: View {
             }
         } ?? []
         let actValue: String = act.map { $0.workingSeconds > 0 ? StepText.span($0.workingSeconds) : "0m" } ?? "–"
-        let ctx: [Double] = info?.context.map { c in
+        let context = contextPending ? nil : info?.context
+        let ctx: [Double] = context.map { c in
             guard c.max > 0 else { return [] }
             let sorted = c.groups
                 .filter { $0.tokens > 0 }
@@ -103,12 +110,11 @@ struct AgentScanCard: View {
             if tail >= 0.008 { major.append(tail) }
             return major.isEmpty ? [Double(c.used) / Double(c.max)] : major
         } ?? []
-        let ctxLabel = "Context"
-        let ctxVal: String = info?.context.map { compact($0.used) } ?? "–"
+        let ctxVal = contextPending ? Self.pendingMessage : (context.map { compact($0.used) } ?? "–")
         return [
             Metric(label: "Cache Hit", value: hit.map { "\(Int(($0 * 100).rounded()))%" } ?? "–", shares: [hit ?? 0]),
             Metric(label: "48h Activity", value: actValue, intervals: actIntervals),
-            Metric(label: ctxLabel, value: ctxVal, shares: ctx),
+            Metric(label: "Context", value: ctxVal, shares: ctx),
         ]
     }
 
@@ -231,14 +237,17 @@ struct AgentScanCard: View {
                 ForEach(0..<3, id: \.self) { i in
                     let glow = ch.nodeGlow[i]
                     let sy = layout.shelfYs[i]
+                    let pending = i == 2 && contextPending
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        Text(ms[i].label)
-                            .font(.ui(size: 11, weight: .medium))
-                            .foregroundStyle(tint.opacity(0.62 + glow * 0.30))
-                            .lineLimit(1)
-                        Spacer(minLength: 4)
+                        if !pending {
+                            Text(ms[i].label)
+                                .font(.ui(size: 11, weight: .medium))
+                                .foregroundStyle(tint.opacity(0.62 + glow * 0.30))
+                                .lineLimit(1)
+                            Spacer(minLength: 4)
+                        }
                         Text(ms[i].value)
-                            .font(.ui(size: 15.5, weight: .semibold))
+                            .font(.ui(size: pending ? 11 : 15.5, weight: .semibold))
                             .monospacedDigit()
                             .foregroundStyle(tint.opacity(0.90 + glow * 0.10))
                             .lineLimit(1)
@@ -534,9 +543,21 @@ struct AgentScanCard: View {
     /// The figures come from the runner; while the agent works they are read again every minute.
     private func load() async {
         if info?.id != id { info = nil }
+        if pendingFromRunner {
+            info?.context = nil
+            info?.contextPending = true
+        }
+        var retries = 0
         while !Task.isCancelled {
             if let fresh = try? await model.api.info(id) {
+                guard !Task.isCancelled else { return }
                 withAnimation(Motion.slow) { info = fresh }
+            }
+            // The new reply can reach SQLite just before agy publishes its usage.
+            if info?.contextPending == true && !pendingFromRunner && retries < 3 {
+                retries += 1
+                try? await Task.sleep(for: .seconds(2))
+                continue
             }
             guard state.isBusy else { return }
             try? await Task.sleep(for: .seconds(60))

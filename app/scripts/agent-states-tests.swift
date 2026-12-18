@@ -65,5 +65,21 @@ check(meta.fallbackModels(for: "claude") == legacy.models, "legacy Claude catalo
 check(meta.fallbackModels(for: "cli") == meta.models, "default catalog")
 check(Meta(models: meta.models).fallbackModels(for: "codex") == nil, "no cross-family fallback")
 
+// A silent compact reaches the Overview through either the live state or /info.
+let decoder = JSONDecoder()
+decoder.keyDecodingStrategy = .convertFromSnakeCase
+let pendingState = try decoder.decode(SessionState.self, from: Data("""
+{"id":"g","title":"g","working":false,"waiting_on_you":false,"updated":1,"preview":"","context_pending":true}
+""".utf8))
+check(pendingState.summary.contextPending == true, "silent compact survives state to summary conversion")
+let pendingInfo = try decoder.decode(SessionInfo.self, from: Data("""
+{"id":"g","messages":1,"steps":2,"context_pending":true}
+""".utf8))
+check(pendingInfo.contextPending == true && pendingInfo.context == nil, "pending usage needs no token count")
+let freshInfo = try decoder.decode(SessionInfo.self, from: Data("""
+{"id":"g","messages":2,"steps":3,"context":{"used":23000,"max":512000,"groups":[]}}
+""".utf8))
+check(freshInfo.contextPending == nil && freshInfo.context?.used == 23000, "regular usage without a pending flag")
+
 if failures > 0 { print("agent states: \(failures) FAILED"); exit(1) }
 print("agent states: PASSED")

@@ -38,6 +38,7 @@ struct SessionSummary: Codable, Identifiable, Hashable, Sendable {
     var machine: String? = nil
     /// Work in the conversation's git folder not yet on GitHub (nil when clean or not a repo).
     var unsynced: Unsynced? = nil
+    var contextPending: Bool? = nil
 
     var isSubagent: Bool { subagent == true }
     var pinValue: String { pin.flatMap { $0.isEmpty ? nil : $0 } ?? "none" }
@@ -546,6 +547,7 @@ struct SessionState: Codable, Hashable, Sendable {
     var machine: String? = nil
     /// Work in the conversation's git folder not yet on GitHub (nil when clean or not a repo).
     var unsynced: Unsynced? = nil
+    var contextPending: Bool? = nil
 
     var isSubagent: Bool { subagent == true }
 
@@ -555,7 +557,7 @@ struct SessionState: Codable, Hashable, Sendable {
                        hasSubs: hasSubs, nextWake: nextWake, updated: updated,
                        sortAt: sortAt, unreadAt: unreadAt, readAt: readAt,
                        preview: preview, model: model, subagents: subagents, shape: shape, face: face, color: color,
-                       subagent: subagent, machine: machine, unsynced: unsynced)
+                       subagent: subagent, machine: machine, unsynced: unsynced, contextPending: contextPending)
     }
 }
 
@@ -1277,6 +1279,7 @@ struct SessionInfo: Codable, Sendable {
     var calls: Int?
     var tokens: Tokens?
     var context: Context?
+    var contextPending: Bool?
     var time: Time?
     var cost: Cost?
     var activity48h: Activity48h?

@@ -4002,6 +4002,7 @@ class Session:
         self.db_stamp = None
         self.updated = 0.0
         self._planner_finished_at = None  # agy terminal step, independent of older command writes
+        self.context_checkpoint = -1
         self.planner_done = -1  # index of the newest finished model response
         self.open_planner = set()
         self.db_slim_snap = {}
@@ -4201,6 +4202,7 @@ class Session:
             updated=max(self.updated, changed) if used_immutable else changed,
             # The newest finished model response, by step index: a count would go down when agy clears old
             # steps, leaving a streamed tail that waits for it to grow on screen for good.
+            context_checkpoint=next((h[0] for h in reversed(heads) if _is_checkpoint(h[1:])), -1),
             planner_done=max((h[0] for h in heads if h[1] == 15 and h[2] in DONE), default=-1),
             open_planner={"s%d" % h[0] for h in heads if h[1] == 15 and h[2] not in DONE},
             user_steps=sum(1 for h in heads if h[1] == 14),
@@ -4220,6 +4222,7 @@ class Session:
             if not plan["gone"]:
                 return False
             self.steps = {}
+            self.context_checkpoint = -1
             self.step_times = {}
             self.retried_steps = set()
             self._wave_step_base = -1
@@ -4249,7 +4252,7 @@ class Session:
                 if any(it.get(k) != v for k, v in out.items()):
                     it.update(out)
                     self.db_slim_snap[it["id"]] = json.dumps(slim_item(it), ensure_ascii=False, sort_keys=True)
-        for k in ("planner_done", "open_planner", "user_steps", "last_step", "running"):
+        for k in ("context_checkpoint", "planner_done", "open_planner", "user_steps", "last_step", "running"):
             setattr(self, k, plan[k])
         self._want_ttft(plan["heads"])
         self.dirty = True
@@ -4815,6 +4818,15 @@ class Session:
                    else STORE.default_model if self.source == "cli" else None)
         return resolve_model_id(self.model or self.mine.get("model") or default, self.models)
 
+    def context_pending(self, calls=None):
+        """Agy keeps reporting the old prompt until the first call after a successful compact.
+        Use the DB for live state and the call's own index when metadata lags behind the DB."""
+        if self.source != "cli" or self.context_checkpoint < 0:
+            return False
+        indices = calls[-1].get("stepIndices") if calls else None
+        last = max(map(int, indices)) if indices else self.planner_done
+        return last <= self.context_checkpoint
+
     def summary(self):
         silent, desc_idx, _, _ = self._steps_meta()
         folded = self._commentary()
@@ -4861,6 +4873,7 @@ class Session:
             "preview": short((last.get("cite") if last.get("kind") == "inbox" and last.get("cite") else last.get("text")) or item_fallback_label(last), 140) if last else "",
             "model": self.effective_model,
             "engine": "claude" if self.source == "claude" else "codex" if self.source == "codex" else "agy",
+            **({"context_pending": self.context_pending()} if self.source == "cli" else {}),
             "unsynced": GITSYNC.get(self.effective_cwd),  # work in the folder not yet on GitHub; the app shows it
             "shape": self.mine.get("shape"),
             "face": self.mine.get("face"),
@@ -5552,6 +5565,10 @@ AUTO_COMPACT_TIMEOUT = 120  # seconds to wait for ACP session/prompt("/compact")
 STEP_TYPE_CHECKPOINT = 23  # agy CORTEX_STEP_TYPE_CHECKPOINT (written by /compact with <summary>)
 STEP_STATUS_DONE = 3
 STEP_STATUS_CLEARED = 5
+
+
+def _is_checkpoint(meta):
+    return bool(meta) and meta[0] == STEP_TYPE_CHECKPOINT and meta[1] in (STEP_STATUS_DONE, STEP_STATUS_CLEARED)
 
 
 def _normalize_compact_at(value):
@@ -10601,9 +10618,7 @@ class Store:
                 new_steps_local = {idx for idx in s.steps if idx > pre_max_step}
                 checkpoints_local = [
                     idx for idx in new_steps_local
-                    if s.steps[idx][0]
-                    and s.steps[idx][0][0] == STEP_TYPE_CHECKPOINT
-                    and s.steps[idx][0][1] in (STEP_STATUS_DONE, STEP_STATUS_CLEARED)
+                    if _is_checkpoint(s.steps[idx][0])
                 ]
                 post_cleared_local = sum(
                     1 for (meta, _) in s.steps.values() if meta and meta[1] == STEP_STATUS_CLEARED
@@ -14306,7 +14321,7 @@ def _agy_context_usage(s):
                                 sid=s.id, timeout=15).get("generatorMetadata") or []
     except (KeyError, AcpError, OSError):
         return 0, 0
-    if not calls:
+    if not calls or s.context_pending(calls):
         return 0, 0
     last_model = calls[-1].get("chatModel") or {}
     window = (last_model.get("chatStartMetadata") or {}).get("contextWindowMetadata") or {}
@@ -14364,6 +14379,8 @@ def _build_info_and_calls(s):
                 break
         except AcpError:
             break
+    if s.context_pending(calls):
+        out["context_pending"] = True
     if not calls:
         return out, items, [], []
     total = {"input": 0, "cached": 0, "output": 0, "thinking": 0}
@@ -14406,7 +14423,9 @@ def _build_info_and_calls(s):
             "cost": _call_unit_cost(mname, "gemini-4-neon", inp=inp, cache_read=cached, out=billed_out),
         })
     out.update(calls=len(calls), tokens=total, model_name=name, cost=cost.result(),
-               context=context_parts(calls), perf=perf_summary(call_records))
+               perf=perf_summary(call_records))
+    if not out.get("context_pending"):
+        out["context"] = context_parts(calls)
     try:
         steps = language_server("GetCascadeTrajectorySteps", {"cascadeId": s.id}, timeout=40,
                                 sid=s.id).get("steps") or []

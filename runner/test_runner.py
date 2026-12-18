@@ -2769,6 +2769,47 @@ class SessionInfoPartsTest(unittest.TestCase):
         self.assertEqual(sorted(m["name"] for m in got["models"]), ["Claude Opus 5.5", "Gemini 4 Neon"])
         self.assertFalse(got["estimated"])
 
+    def test_agy_context_waits_for_call_after_compact(self):
+        calls = [{"stepIndices": [1], "chatModel": {"usage": {"inputTokens": "405664"}}}]
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(runner.DIRS, cli=tmp), \
+             mock.patch.object(runner, "language_server", return_value={"generatorMetadata": calls}):
+            s = runner.Session("compact-info", "cli")
+            _write_db(s.db_path, [(1, 15, 3, _make_planner_step(answer="done")),
+                                  (2, 14, 3, _make_user_step("/compact")),
+                                  (3, 23, 2, b"")])
+            self.assertEqual(runner.session_info(s)["context"]["used"], 405664)
+            self.assertFalse(s.summary()["context_pending"])
+
+            def append_steps(rows):
+                _write_db(s.db_path, rows)
+                s.db_stamp = None
+                s.read_db()
+
+            append_steps([(3, 23, 3, b"")])
+            self.assertTrue(s.state()["context_pending"])
+            info = runner.session_info(s)
+            self.assertTrue(info["context_pending"])
+            self.assertNotIn("context", info)
+            self.assertEqual(info["tokens"]["input"], 405664)
+            self.assertEqual(runner.agy_context_used(s), 0)
+
+            # A cold read, new user input and a delayed metadata response must not revive old usage.
+            s = runner.Session(s.id, "cli")
+            append_steps([(3, 23, 5, b""), (4, 14, 3, _make_user_step("next"))])
+            self.assertTrue(s.summary()["context_pending"])
+            with mock.patch.object(runner, "language_server", return_value={}):
+                self.assertTrue(runner.session_info(s)["context_pending"])
+            append_steps([(5, 15, 3, _make_planner_step(answer="reply"))])
+            self.assertFalse(s.summary()["context_pending"])
+            self.assertTrue(runner.session_info(s)["context_pending"])
+            calls.append({"stepIndices": ["5"], "chatModel": {"usage": {"inputTokens": "23000"}}})
+            info = runner.session_info(s)
+            self.assertFalse(info.get("context_pending"))
+            self.assertEqual(info["context"]["used"], 23000)
+            self.assertEqual(runner.agy_context_used(s), 23000)
+            calls[-1].pop("stepIndices")
+            self.assertEqual(runner.session_info(s)["context"]["used"], 23000)
+
     def test_context_splits_messages_and_thinking(self):
         calls = [
             {"stepIndices": [1], "chatModel": {"usage": {"thinkingOutputTokens": "300"}}},
