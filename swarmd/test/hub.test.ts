@@ -123,7 +123,7 @@ describe("Hub /v1/sessions and /v1/meta", () => {
     }));
     for (const [engine, override, expected] of [
       ["claude-code-2", undefined, 400000], ["antigravity", 0, 400000],
-      ["codex-2", undefined, 500000], ["claude-code", 650000, 650000],
+      ["codex-2", undefined, 400000], ["codex", 0, 400000], ["codex", 500000, 500000], ["claude-code", 650000, 650000],
     ] as const) {
       const res = await hub.fetch(new Request("https://hub.test/v1/sessions", {
         method: "POST", body: JSON.stringify({ engine, text: "go", compact_at: override }),

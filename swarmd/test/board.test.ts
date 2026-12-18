@@ -1583,19 +1583,19 @@ describe("auto-resume on restart", () => {
     const engines = { ...t.engines, codex: { models: ["gpt"], default: "gpt" } };
     t.board.receive("mac", { type: "hello", home: "~", engines, busy: [] });
     t.board.start({ name: "w", text: "go", model: "claude-code" });
-    for (const [engine, threshold] of [["claude-code", 400000], ["codex", 500000], ["antigravity", 400000]] as const) {
+    for (const [engine, threshold] of [["claude-code", 400000], ["codex", 400000], ["antigravity", 400000]] as const) {
       if (engine !== "claude-code") t.board.setModel("w", engine);
       expect(t.sent.at(-1)).toMatchObject({ type: "send", engine, compact_at: threshold });
       t.board.receive("mac", { type: "session", agent: "w", session_id: engine });
-      expect(t.named.at(-1).agents.w.compact_at).toBe(engine === "codex" ? undefined : threshold);
+      expect(t.named.at(-1).agents.w.compact_at).toBe(threshold);
       t.end("w");
     }
     t.call("w", "update", { compact_at: 500000 });
     t.board.setModel("w", "claude-code");
     expect(t.sent.at(-1).compact_at).toBe(500000);
     t.end("w");
-    expect(t.call("w", "update", { model: "codex", compact_at: 0 }).text).toContain("default (500000 tokens)");
-    expect(t.sent.at(-1).compact_at).toBe(500000);
+    expect(t.call("w", "update", { model: "codex", compact_at: 0 }).text).toContain("default (400000 tokens)");
+    expect(t.sent.at(-1).compact_at).toBe(400000);
   });
 
   it("converts the old 500k default once and never rewrites custom choices on restart", () => {

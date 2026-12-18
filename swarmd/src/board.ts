@@ -130,7 +130,7 @@ function integer(value: unknown, name: string): number | undefined {
 
 export function defaultCompactAt(engine: string): number {
   const family = engineFamily(engine);
-  return family === "claude-code" || family === "antigravity" ? 400_000 : RUNNER_COMPACT_DEFAULT;
+  return family === "claude-code" || family === "antigravity" || family === "codex" ? 400_000 : RUNNER_COMPACT_DEFAULT;
 }
 
 function effectiveCompactAt(value: unknown, engine: string): number {
