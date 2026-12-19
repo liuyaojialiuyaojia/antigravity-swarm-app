@@ -470,11 +470,17 @@ final class AppModel {
     var draftRevision = 0
     /// Currently visible conversation ids (main column + right pane); ref-counted across transitions.
     @ObservationIgnored private var visibleCounts: [String: Int] = [:]
+    /// Per-session auto-retry tasks for visible chats currently stuck on an offline mirror snapshot.
+    @ObservationIgnored private var offlineRetryTasks: [String: Task<Void, Never>] = [:]
     var visibleSessionIDs: Set<String> { Set(visibleCounts.keys) }
 
     func retainVisible(_ id: String) {
         visibleCounts[id, default: 0] += 1
         touchDetail(id)
+        if details[id]?.state.offline == true {
+            stale.insert(id)
+            scheduleOfflineRetry(id)
+        }
         if NotificationManager.shared.isAppActive {
             markRead(id)
         }
@@ -482,7 +488,42 @@ final class AppModel {
 
     func releaseVisible(_ id: String) {
         guard let n = visibleCounts[id] else { return }
-        if n <= 1 { visibleCounts.removeValue(forKey: id) } else { visibleCounts[id] = n - 1 }
+        if n <= 1 {
+            visibleCounts.removeValue(forKey: id)
+            cancelOfflineRetry(id)
+        } else {
+            visibleCounts[id] = n - 1
+        }
+    }
+
+    private func cancelOfflineRetry(_ id: String) {
+        offlineRetryTasks.removeValue(forKey: id)?.cancel()
+    }
+
+    /// Gently re-fetches a visible conversation that fell back to an offline Mirror snapshot so a brief
+    /// runner reconnect (3–15 s) clears "Machine offline" automatically without manual reload.
+    private func scheduleOfflineRetry(_ id: String) {
+        guard visibleCounts[id] != nil, details[id]?.state.offline == true else { return }
+        guard offlineRetryTasks[id] == nil else { return }
+        offlineRetryTasks[id] = Task { [weak self] in
+            let delays: [Double] = [3, 4, 5, 8, 12, 15]
+            var step = 0
+            while !Task.isCancelled {
+                let delay = delays[min(step, delays.count - 1)]
+                step += 1
+                try? await Task.sleep(for: .seconds(delay))
+                guard !Task.isCancelled, let self else { return }
+                guard self.visibleCounts[id] != nil, self.details[id]?.state.offline == true else { break }
+                if self.loading[id] == nil {
+                    await self.load(id, force: true)
+                }
+                guard !Task.isCancelled else { return }
+                if self.details[id]?.state.offline != true { break }
+            }
+            if !Task.isCancelled {
+                self?.offlineRetryTasks.removeValue(forKey: id)
+            }
+        }
     }
 
     /// Pulls any unsent text saved by a failed lock-screen / background notification Reply into `drafts`.
@@ -1278,7 +1319,13 @@ final class AppModel {
                 }
                 touchDetail(id)
                 evictDetails()
-                if missingUpdate { markDetailGap(id) } else { stale.remove(id) }
+                if incoming.state.offline == true {
+                    stale.insert(id)
+                    scheduleOfflineRetry(id)
+                } else {
+                    cancelOfflineRetry(id)
+                    if missingUpdate { markDetailGap(id) } else { stale.remove(id) }
+                }
                 failed[id] = nil
             } catch is CancellationError {
                 return
@@ -1501,6 +1548,9 @@ final class AppModel {
                     markDetailGap(st.id)
                 }
                 details[st.id]?.state = st
+                if st.offline != true {
+                    cancelOfflineRetry(st.id)
+                }
             }
             report(st.summary, seq: e.seq)
             var wasUnreadBefore = false
