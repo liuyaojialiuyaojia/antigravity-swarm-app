@@ -3059,6 +3059,77 @@ def agy_mcp_servers():
     return [{"type": "http", "name": "agentix", "url": url, "headers": []}] if url else []
 
 
+_AGY_MCP_PRELOAD_FAIL = "Failed to preload the session's MCP servers"
+_AGY_MCP_PRELOAD_BACKOFFS = (2.0, 4.0, 6.0)
+
+
+def _agy_acp_log_path(acp):
+    """Path to the live `agy acp` server log for `acp`, or None if unavailable."""
+    pid = getattr(acp, "pid", None)
+    if not pid:
+        return None
+    home = getattr(acp, "account_home", "") or HOME
+    log_dir = os.path.join(home, ".gemini", "antigravity-cli", "log")
+    matches = glob.glob(os.path.join(log_dir, "acp-server-*-%s.log" % pid))
+    if not matches:
+        return None
+    try:
+        return max(matches, key=os.path.getmtime)
+    except OSError:
+        return matches[0]
+
+
+def _agy_acp_log_size(path):
+    if not path:
+        return 0
+    try:
+        return os.path.getsize(path)
+    except OSError:
+        return 0
+
+
+def _agy_mcp_preload_failed(path, offset):
+    """True when `agy acp` logged a transient MCP preload failure after byte `offset`."""
+    if not path:
+        return False
+    try:
+        with open(path, "rb") as f:
+            if offset > 0:
+                f.seek(offset)
+            chunk = f.read(131072).decode("utf-8", errors="replace")
+        return _AGY_MCP_PRELOAD_FAIL in chunk
+    except OSError:
+        return False
+
+
+def _agy_retry_mcp_preload(call_fn, acp, sid, cwd, mcp, result, log_path, log_off, label="session/load"):
+    """If `agy acp` silently timed out its ~5s MCP preload (e.g. during a brief NIC/proxy flap),
+    close and reload the session with backoff so `agentix` MCP tools are actually mounted."""
+    if not mcp:
+        return result
+    if log_path is None:
+        log_path = _agy_acp_log_path(acp)
+        log_off = 0
+    for retry, delay in enumerate(_AGY_MCP_PRELOAD_BACKOFFS, 1):
+        if not _agy_mcp_preload_failed(log_path, log_off):
+            return result
+        log("agy MCP preload failed on %s, retrying" % label, sid, "%d/%d" % (retry, len(_AGY_MCP_PRELOAD_BACKOFFS)))
+        try:
+            call_fn("session/close", {"sessionId": sid}, timeout=20)
+        except (AcpError, OSError):
+            pass
+        time.sleep(delay)
+        if log_path is None:
+            log_path = _agy_acp_log_path(acp)
+        log_off = _agy_acp_log_size(log_path)
+        reloaded = call_fn("session/load", {"sessionId": sid, "cwd": cwd, "mcpServers": mcp}, timeout=180) or {}
+        if isinstance(reloaded, dict):
+            result = {**(result if isinstance(result, dict) else {}), **reloaded}
+    if _agy_mcp_preload_failed(log_path, log_off):
+        log("agy MCP preload still failed after retries", sid)
+    return result
+
+
 def with_db(path, fn):
     """Run fn(connection) on a conversation file, read only."""
     res, _ = _with_db(path, fn)
@@ -9254,7 +9325,13 @@ class Store:
                             prev_host = (self.agy.get(s.id) or {}).get("last_host")
                         if prev_host and getattr(acp, "host_pid", None) and prev_host != acp.host_pid:
                             self.mark_agy_host_stale(s.id, prev_host)
+                    agy_log = _agy_acp_log_path(acp) if (s.source == "cli" and mcp) else None
+                    agy_log_off = _agy_acp_log_size(agy_log)
                     result = self.rpc(s).call(method, params, timeout=180) or {}
+                    if s.source == "cli" and mcp:
+                        result = _agy_retry_mcp_preload(
+                            self.rpc(s).call, acp, s.id, load_cwd, mcp, result, agy_log, agy_log_off, label="session/load"
+                        )
                     if s.source == "codex" and result.get("skippedMcpServers"):
                         log("codex session/resume skippedMcpServers", s.id, result.get("skippedMcpServers"))
                 current = self._models(s, result, update_model=(s.source not in ("claude", "codex") or not want))
@@ -9747,10 +9824,16 @@ class Store:
         if hit is None:
             raise AcpError("Antigravity 账号 %s 未在当前机器配置" % engine)
         aid = hit["id"]
+        mcp = agy_mcp_servers()
         last = None
+        agy_log = None
+        agy_log_off = 0
         for attempt in range(5):
+            existing_acp = (getattr(ACP, "by_folder", None) or {}).get(AcpPool.key(cwd, aid))
+            agy_log = _agy_acp_log_path(existing_acp) if (mcp and existing_acp) else None
+            agy_log_off = _agy_acp_log_size(agy_log)
             try:
-                result = ACP.call("session/new", {"cwd": cwd, "mcpServers": agy_mcp_servers()}, timeout=120, account=aid) or {}
+                result = ACP.call("session/new", {"cwd": cwd, "mcpServers": mcp}, timeout=120, account=aid) or {}
                 break
             except AcpError as e:
                 last = e
@@ -9761,6 +9844,12 @@ class Store:
         # Before the Session exists: `loaded` and every pool lookup ask which account serves it.
         self.set_agy_account(sid, aid)
         acp = ACP.get(cwd, account=aid)
+        if mcp:
+            def _new_call(m, p, timeout=180):
+                return ACP.call(m, p, timeout=timeout, account=aid)
+            result = _agy_retry_mcp_preload(
+                _new_call, acp, sid, cwd, mcp, result, agy_log, agy_log_off, label="session/new"
+            )
         self.record_agy_host(sid, acp)
         self.mark_board(sid, agent)
         if _normalize_compact_at(compact_at) != DEFAULT_COMPACT_AT:

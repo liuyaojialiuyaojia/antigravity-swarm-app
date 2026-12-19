@@ -8562,6 +8562,49 @@ class LiveTailDuplicateRegressionTest(unittest.TestCase):
         live = [it for it in s.items() if it.get("live")]
         self.assertEqual([it["text"] for it in live], ["Hi"])
 
+    def test_agy_mcp_preload_retry_ignores_older_failures_and_retries_new_ones(self):
+        log_dir = os.path.join(self.tmp.name, ".gemini", "antigravity-cli", "log")
+        os.makedirs(log_dir, exist_ok=True)
+        log_file = os.path.join(log_dir, "acp-server-20261219_195023-424242.log")
+        with open(log_file, "w", encoding="utf-8") as f:
+            f.write("W1219 19:50:00 Failed to preload the session's MCP servers: context deadline exceeded\n")
+        acp = types.SimpleNamespace(pid=424242, account_home=self.tmp.name)
+        found = runner._agy_acp_log_path(acp)
+        self.assertEqual(found, log_file)
+        off0 = runner._agy_acp_log_size(found)
+        calls = []
+
+        def fake_call(method, params, timeout=180):
+            calls.append((method, params))
+            if method == "session/load":
+                # First retry still fails; second retry succeeds without writing an error line.
+                if sum(1 for m, _ in calls if m == "session/load") == 1:
+                    with open(log_file, "a", encoding="utf-8") as f:
+                        f.write("W1219 19:50:40 Failed to preload the session's MCP servers: context deadline exceeded\n")
+                return {"models": {"currentModelId": "m2"}}
+            return {}
+
+        mcp = [{"type": "http", "name": "agentix", "url": "http://example/mcp", "headers": []}]
+        # 1) Old failure before off0 must not trigger a retry.
+        res0 = runner._agy_retry_mcp_preload(
+            fake_call, acp, "sid-1", "/tmp", mcp, {"sessionId": "sid-1"}, found, off0
+        )
+        self.assertEqual(calls, [])
+        self.assertEqual(res0, {"sessionId": "sid-1"})
+
+        # 2) New failure after off0 triggers close + reload with backoff until a reload succeeds.
+        with open(log_file, "a", encoding="utf-8") as f:
+            f.write("W1219 19:50:36 Failed to preload the session's MCP servers: context deadline exceeded\n")
+        with mock.patch.object(runner.time, "sleep") as sleep_mock:
+            res1 = runner._agy_retry_mcp_preload(
+                fake_call, acp, "sid-1", "/tmp", mcp, {"sessionId": "sid-1", "models": {"currentModelId": "m1"}},
+                found, off0, label="session/new",
+            )
+        self.assertEqual([m for m, _ in calls], ["session/close", "session/load", "session/close", "session/load"])
+        self.assertEqual(sleep_mock.call_args_list, [mock.call(2.0), mock.call(4.0)])
+        self.assertEqual(res1, {"sessionId": "sid-1", "models": {"currentModelId": "m2"}})
+
+
 
 
 
