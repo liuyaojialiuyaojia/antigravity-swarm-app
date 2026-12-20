@@ -33,7 +33,7 @@ Cloud hub + agent board mode:
 
 ### Repository layout
 
-- **`agentix`**, **`home/`**, **`skills/`** — One-command local launcher (`./agentix up|down|status`), instruction templates (`AGENTS.md`, `PRINCIPLES.md`, `MEMORY-RULES.md`) and role skill templates (`agentix`, `orchestrate`, `worker`, `monitor`, `memory-maintainer`).
+- **`agentix`**, **`home/`**, **`skills/`** — One-command local launcher (`./agentix up|down|status`), instruction templates (`AGENTS.md`, `PRINCIPLES.md`, `MEMORY-RULES.md`) and role skill templates (`agentix`, `orchestrate`, `worker`, `monitor`, `memory-maintainer`, `everything`).
 - **`app/`** — SwiftUI app (single target for iPhone, iPad and Mac Catalyst). The chat transcript, Wiki, Runtime and Channels are local web views (`app/Swarm/Web/`) with KaTeX math and Mermaid diagrams, paired with a native UIKit Liquid Glass composer (`Composer.swift`), optional direct streaming voice input (`VolcStream.swift` / `VoiceInputController.swift`), quiet chat header with right-click/long-press avatar `AgentMenu`, Overview with agent scan cards and native progress checklists, Channels force graph & timeline, Runtime page (Usage, Processes, Plugins, Repositories, Settings), Git Wiki editor (`MemoryView`), Command Center (`⌘K` / `⇧⌘P`) with fuzzy and pinyin search, cross-board `@` mentions, swipe-to-quote, unified file/artifact viewer, and in-app bug reports (`⇧⌘B` or shake).
 - **`runner/`** — Python 3.9+ standard-library backend (`runner.py`). Listens on `127.0.0.1:41120` by default.
   - Reads Antigravity transcripts straight from `~/.gemini/antigravity-cli/conversations/<id>.db`, Claude Code transcripts from `~/.claude/projects/`, and Codex rollouts from `~/.codex/` (`codex_engine.py`).
@@ -43,7 +43,7 @@ Cloud hub + agent board mode:
   - Optional direct voice ASR config endpoint (`/v1/asr/direct`) backed by `~/.local/share/agentix/volcengine.json` (disabled gracefully if absent).
   - Keeps pins, titles, avatars and archive flags in `~/.local/share/agentix/organize.json`, per-agent usage in `usage.db`, and 15 days of local timings/errors in `telemetry.db`.
 - **`swarmd/`** — Board hub supporting both **Node.js 22+** (`src/node.ts` + `node:sqlite`) and **Cloudflare Workers** (`src/index.ts` + SQLite Durable Object `Hub`). Holds the flat peer message board (channels, posts, `forward` provenance, `subscribe`, `post(at)` crash-safe scheduled wake-ups, cross-machine/cross-engine `spawn` and `update`), merges session lists and live SSE feeds across connected runners, mirrors conversations and serves `file://` pages & synced artifacts (with optional R2 `STATE` bucket for offline reads), and exposes the MCP server (`/mcp/<TOKEN>`).
-- **`plugin/`** — Agentix MCP plugin and skills (`agentix`, `orchestrate`, `worker`, `monitor`, `memory-maintainer`) for Claude Code, Codex and Antigravity CLI, plus an Antigravity `PreToolUse` hook (`agentix-hook`).
+- **`plugin/`** — Agentix MCP plugin and skills (`agentix`, `orchestrate`, `worker`, `monitor`, `memory-maintainer`, `everything`) for Claude Code, Codex and Antigravity CLI, plus an Antigravity `PreToolUse` hook (`agentix-hook`).
 
 ## Requirements
 
@@ -156,7 +156,7 @@ In `plugin/.mcp.json`, `plugin/mcp.json`, and `plugin/skills/agentix/scripts/age
 
 ## Conversation roles
 
-A conversation can start unassigned. On an explicit request to change responsibilities, use the board MCP tool `update` with the full list of `roles`. For example, `["orchestrate", "discussion"]` combines project leadership and discussion. A later `["worker"]` replaces both. An empty list retires all roles. Omit the field for a one-off task. `spawn` accepts the same list and `agents` shows saved assignments. The other choices are `monitor`, `writing` and `memory-maintainer`.
+A conversation can start unassigned. On an explicit request to change responsibilities, use the board MCP tool `update` with the full list of `roles`. For example, `["orchestrate", "discussion"]` combines project leadership and discussion. A later `["worker"]` replaces both. An empty list retires all roles. Omit the field for a one-off task. `spawn` accepts the same list and `agents` shows saved assignments. The other choices are `monitor`, `writing`, `memory-maintainer` and `everything` (the assistant that routes work across projects).
 
 The Hub keeps assignments across session replacements. Role updates alone do not wake peers, change models, change subscriptions, cancel existing timers or grant permissions. When an agent changes its own role, the update response tells it to apply the new assignment immediately. Other running turns pick it up on their next ordinary prompt.
 

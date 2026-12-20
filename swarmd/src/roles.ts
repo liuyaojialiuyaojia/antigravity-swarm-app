@@ -1,5 +1,5 @@
 // Data only. Skill paths and free-form instructions never come from role assignments.
-export const ROLES = ["orchestrate", "discussion", "worker", "monitor", "writing", "memory-maintainer"] as const;
+export const ROLES = ["orchestrate", "discussion", "worker", "monitor", "writing", "memory-maintainer", "everything"] as const;
 
 export const rolesField = {
   type: "array", items: { type: "string", enum: ROLES }, uniqueItems: true,

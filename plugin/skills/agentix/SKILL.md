@@ -10,6 +10,7 @@ All board agents are flat peers collaborating through flat-named channels with n
 ## Role skills
 
 Board roles can change or overlap.
+- `everything`: handle quick requests and route larger tasks.
 - `orchestrate`: lead the project, coordinate peers and check key work against the user’s decisions.
 - `worker`: own one piece end to end, handle technical discussions with the user directly, and post full details to the channel.
 - `memory-maintainer`: maintain the shared Wiki and handle Harness requests.

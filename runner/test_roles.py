@@ -69,6 +69,17 @@ class RolesTest(test_runner._SwarmdHTTPTestBase):
         self.assertIn("assignments cleared", self.send("end", roles=[], role_version=3))
         self.assertEqual(runner.Store().board_roles[self.s.id]["roles"], [])
 
+    def test_everything_reloads_after_compaction_and_stays_scoped(self):
+        self.assign(["everything"], 1)
+        self.assertIn("Rules for everything", self.send("first"))
+        self.assertNotIn("Rules for everything", self.send("next"))
+        self.s.context_checkpoint = 7
+        self.assertIn("Rules for everything", self.send("after automatic compaction"))
+        self.assertEqual(self.send("/compact"), "/compact")
+        self.assertIn("Rules for everything", self.send("resume"))
+        self.assign(["worker"], 2)
+        self.assertNotIn("everything", self.send("new assignment"))
+
     def test_review_reminders_survive_short_prompts_and_role_changes(self):
         neutral = "Judge leading questions as if asked neutrally."
         assignments = [["discussion"], ["writing"], ["writing", "discussion"],

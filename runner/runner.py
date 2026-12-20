@@ -2318,7 +2318,8 @@ def strip_coordinator_prompt(text):
 
 # Accept only known roles. No role data from the network is used as a path.
 ROLE_SKILLS = {"orchestrate": "orchestrate", "worker": "worker", "monitor": "monitor",
-               "writing": "paper-writing", "memory-maintainer": "memory-maintainer", "discussion": None}
+               "writing": "paper-writing", "memory-maintainer": "memory-maintainer", "discussion": None,
+               "everything": "everything"}
 # Prefer the shared library. The default Claude home may belong to another user.
 ROLE_SKILL_ROOTS = (library.ROLES, library.FOLDER, ".codex/skills", ".gemini/config/skills")
 

@@ -814,8 +814,7 @@ export class Board {
    *  eligibility (true iff pinned & unfolded), to one machine or all. */
   names(machine?: string): void {
     const wakes = this.upcomingWakes();
-    const allAgents = this.all("SELECT name, session_id, display_name, engine, compact_at, roles, role_version, pin, pin_folded, working FROM agents WHERE session_id IS NOT NULL");
-    const byName = new Map<string, Row>(allAgents.map((a) => [String(a.name), a]));
+    const allAgents = this.all("SELECT name, machine, session_id, display_name, engine, compact_at, roles, role_version, pin, pin_folded, working FROM agents WHERE session_id IS NOT NULL");
     // Also fetch any host without a session_id so child notify checks work accurately.
     const topFold = new Map<string, boolean>();
     for (const r of this.all("SELECT name, pin, pin_folded FROM agents WHERE pin = 'toplevel'")) {
@@ -829,12 +828,14 @@ export class Board {
       }
       return false;
     };
-    const agents = Object.fromEntries(allAgents.map((a) => {
+    // All runners need the directory, but only the session host interprets its roles.
+    // An older runner can reject the entire update on an unknown role.
+    const directory = (host: string) => Object.fromEntries(allAgents.map((a) => {
       const compactAt = effectiveCompactAt(a.compact_at, a.engine);
       return [a.name, {
         session: a.session_id,
         label: a.display_name || undefined,
-        ...roleFields(a),
+        ...(a.machine === host ? roleFields(a) : {}),
         wake: wakes.get(a.name)?.at,
         wake_title: wakes.get(a.name)?.title || undefined,
         compact_at: compactAt !== RUNNER_COMPACT_DEFAULT ? compactAt : undefined,
@@ -843,9 +844,8 @@ export class Board {
         working: Number(a.working) > 0 || undefined,
       }];
     }));
-    void byName;
     for (const m of machine ? [machine] : Object.keys(this.machines())) {
-      if (this.link.connected(m)) this.link.send(m, { type: "names", agents });
+      if (this.link.connected(m)) this.link.send(m, { type: "names", agents: directory(m) });
     }
   }
 

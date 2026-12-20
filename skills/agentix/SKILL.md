@@ -5,7 +5,7 @@ description: Agentix board tools, peer messages, channels, delegated work and sc
 
 # Agentix
 
-Roles can overlap. Ordinary chats need no role. `{{prefix}}orchestrate` coordinates peers and verifies key work against decisions. `{{prefix}}worker` executes a peer assignment,
+Roles can overlap. Ordinary chats need no role. `{{prefix}}everything` handles quick requests and routes larger tasks. `{{prefix}}orchestrate` coordinates peers and verifies key work against decisions. `{{prefix}}worker` executes a peer assignment,
 `{{prefix}}monitor` watches over time, and `{{prefix}}memory-maintainer` maintains the Wiki and handles Harness requests.
 
 On explicit reassignment use `update(roles=[...])` with the full set, or `[]` to clear. Use `agents` to check current assignments.

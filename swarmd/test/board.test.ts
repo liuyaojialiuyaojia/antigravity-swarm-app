@@ -1897,6 +1897,33 @@ describe("auto-resume on restart", () => {
 });
 
 describe("persistent board roles", () => {
+  it("persists everything without passing the role to an unpinned helper", () => {
+    const t = setup();
+    t.board.start({ name: "desk", model: "antigravity/gemini-3.8-flash-low", text: "go" });
+    t.board.receive("mac", { type: "session", agent: "desk", session_id: "D1" });
+    t.end("desk");
+    const before = t.sent.length;
+    expect(t.call("desk", "update", { roles: ["everything"] }).isError).toBe(false);
+    expect(t.sent.length).toBe(before);
+    expect(t.named.at(-1).agents.desk.roles).toEqual(["everything"]);
+    t.online.add("cloud");
+    t.board.names("cloud");
+    const remote = t.named.at(-1).agents.desk;
+    expect(remote.session).toBe("D1");
+    expect(remote).not.toHaveProperty("roles");
+    expect(remote).not.toHaveProperty("role_version");
+    const restored = new Board(t.sql, { send: () => true, connected: () => true });
+    expect(restored.bySession("D1")?.roles).toBe('["everything"]');
+    expect(t.call("desk", "spawn", {
+      id: "helper", name: "Helper", channel: "slides", brief_title: "Slides",
+      brief: "Prepare slides", repo: "none", pin: "none",
+    }).isError).toBe(false);
+    expect(t.board.agent("helper")).toMatchObject({
+      pin: "none", roles: null, engine: "antigravity", model: "gemini-3.8-flash-low",
+    });
+    expect(t.board.notifiable(t.board.agent("helper"))).toBe(false);
+  });
+
   it("flags outstanding duties only when a role is dropped, without cancelling the watch", () => {
     const t = setup();
     t.board.start({ name: "watch", model: "claude-code/opus", text: "go", roles: ["monitor"] });

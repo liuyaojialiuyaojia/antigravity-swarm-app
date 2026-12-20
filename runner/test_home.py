@@ -76,8 +76,12 @@ class NewHomeTest(unittest.TestCase):
         # Every role skill, rendered for Ada, where each engine looks for skills.
         skills = sorted(p.name for p in (SWARM / "skills").iterdir() if (p / "SKILL.md").is_file())
         self.assertIn("memory-maintainer", skills)
+        self.assertIn("everything", skills)
         for folder in (".claude/skills", ".codex/skills", ".gemini/config/skills"):
             self.assertEqual(sorted(p.name for p in (home / folder).iterdir()), skills)
+            assistant = (home / folder / "everything/SKILL.md").read_text()
+            self.assertIn('pin="none"', assistant)
+            self.assertIn("when Ada needs", assistant)
         maintainer = (home / ".claude/skills/memory-maintainer/SKILL.md").read_text()
         self.assertIn('subscribe(channel="*", from="ada")', maintainer)
         self.assertIn("Every message she sends", maintainer)
