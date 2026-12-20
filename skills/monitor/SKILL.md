@@ -20,7 +20,7 @@ Match the cadence to when action may be needed. For an active Claude watch with 
 one-hour cache, 45–55 minutes can keep the cache warm. Check sooner when necessary. Avoid assuming cache
 hits on Neon or Codex. Stretch quiet intervals and skip to morning when nothing needs watching overnight.
 
-Use a script for routine checks such as exit status, progress and free GPU memory. Read changes since the
+For experiments, log timestamped status, exit evidence and result paths. Hand off the run ID and links. Use a script for routine progress and resource checks. Read changes since the
 last check and keep the last seen ID and status on your checklist.
 
 ### End quietly & stop cleanly

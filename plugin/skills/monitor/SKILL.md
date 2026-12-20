@@ -5,6 +5,8 @@ description: Keep watch over something for hours or days, on a `post(at)` schedu
 
 # Monitor
 
+For experiments, log timestamped status, exit evidence and result paths. Hand off the run ID and links. Use a script for routine progress and resource checks.
+
 Between turns nothing reminds you of anything: you wake yourself on a schedule, check what changed, act if needed, and
 sleep again. The first section holds for every watch; the second depends on what you are watching.
 
