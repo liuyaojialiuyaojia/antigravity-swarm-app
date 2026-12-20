@@ -69,6 +69,17 @@ class RolesTest(test_runner._SwarmdHTTPTestBase):
         self.assertIn("assignments cleared", self.send("end", roles=[], role_version=3))
         self.assertEqual(runner.Store().board_roles[self.s.id]["roles"], [])
 
+    def test_writing_prefers_shared_library_and_ignores_foreign_claude_home(self):
+        foreign = self.home / ".claude/skills/paper-writing/SKILL.md"
+        foreign.parent.mkdir(parents=True)
+        foreign.write_text("foreign rules")
+        self.assertNotIn(".claude/skills", runner.ROLE_SKILL_ROOTS)
+        self.assertIn("Rules for paper-writing", runner.role_block(["writing"], True))
+        shared = self.home / "skills/paper-writing/SKILL.md"
+        shared.parent.mkdir(parents=True)
+        shared.write_text("shared rules")
+        self.assertIn("shared rules", runner.role_block(["writing"], True))
+
     def test_role_skill_scope(self):
         self.assertIn("Rules for paper-writing", runner.role_block(["writing"], True))
         for bad in (["../file"], ["worker"]*2, "monitor", ["invented"], [None]):

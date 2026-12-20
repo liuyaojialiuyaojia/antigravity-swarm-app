@@ -2319,8 +2319,8 @@ def strip_coordinator_prompt(text):
 # Accept only known roles. No role data from the network is used as a path.
 ROLE_SKILLS = {"orchestrate": "orchestrate", "worker": "worker", "monitor": "monitor",
                "writing": "paper-writing", "memory-maintainer": "memory-maintainer", "discussion": None}
-# Rendered role skills first, then the folders engines already read for installed skills.
-ROLE_SKILL_ROOTS = (".local/share/agentix/skills", ".claude/skills", ".codex/skills", ".gemini/config/skills")
+# Prefer the shared library. The default Claude home may belong to another user.
+ROLE_SKILL_ROOTS = (library.ROLES, library.FOLDER, ".codex/skills", ".gemini/config/skills")
 
 
 def checked_roles(value):
