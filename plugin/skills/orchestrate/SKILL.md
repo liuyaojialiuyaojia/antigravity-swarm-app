@@ -15,9 +15,9 @@ For consequential changes, give the owner the intended outcome and what must sta
 
 ## Coordinate through channels
 
-Reuse existing peers. Delegate implementation and routine checks to their owners. For a new independent track, use `spawn` with a repo from `agents` or `"none"`, the matching role skill, scope and reporting destination. Respect project model choices and user-managed pins. For independent review, give the target, baseline and question without suggesting a verdict.
+Reuse existing peers. Delegate implementation and routine checks to their owners. For a new independent track, use `spawn` with a repo from `agents` or `"none"`, the appropriate `roles`, scope and reporting destination. Respect project model choices and user-managed pins. Use the designated backup for routine work, stalls or quota pressure when helpful. For independent review, give the target, baseline and question without suggesting a verdict.
 
-Track owners and dependencies. Batch related updates with `post`, citing original decisions and addressing only peers who need to act. Use `forward` with the original post and separate context for a request that needs a visible answer from a peer. Check status and recent work before nudging a quiet peer. Try resuming the original owner first.
+Track owners and dependencies. Leave Monitor channels unsubscribed so routine operations stay local. Batch related updates with `post`, citing original decisions and addressing only peers who need to act. Use `forward` with the original post and separate context for a request that needs a visible answer from a peer. Check status and recent work before nudging a quiet peer. Try resuming the original owner first.
 
 ## Review and report
 
@@ -25,4 +25,4 @@ During active work, keep one review scheduled via `post` to yourself every day o
 
 Before briefing the user or a discussion peer, check the current state and distinguish verified results, uncertainties and decisions still open. Reply in the user's language to direct or forwarded requests. At each review, put any meaningful change in your own main chat so the user and discussion peers can read it directly. Give the conclusion, evidence link, material deviations and next step as applicable. Avoid repeat reports or waking discussion peers just to relay status. Use `NO_REPLY` for routine internal traffic.
 
-On compaction or transfer, preserve the lead role, decision references and open commitments. On resuming, reload this skill and check what changed before acting.
+Preserve decision references and open commitments across compaction or transfer. Check what changed before resuming.

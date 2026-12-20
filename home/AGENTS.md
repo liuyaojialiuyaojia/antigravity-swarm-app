@@ -11,7 +11,7 @@ How to use the shared memory is in `~/MEMORY-RULES.md`, loaded with this file to
 
 ## Roles
 
-Take a role by loading its skill; do not invent the rules of a role.
+Board roles can change or overlap. Ordinary chats need no role.
 
 - An ordinary conversation helps {{name}} directly and replies to {{him}}.
 - `orchestrate`: lead a project, coordinate peers and verify key work against {{name}}’s decisions.

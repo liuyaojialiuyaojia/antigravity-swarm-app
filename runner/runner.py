@@ -2340,7 +2340,6 @@ def role_block(roles, include_skills):
         if role == "memory-maintainer":
             lines.append("On demand only unless explicitly assigned daily Dream.")
         if not include_skills:
-            lines.append("Use " + skill + " (reload if missing).")
             continue
         root = Path(HOME) / ("skills" if skill == "paper-writing" else ".local/share/agentix/skills")
         try:
