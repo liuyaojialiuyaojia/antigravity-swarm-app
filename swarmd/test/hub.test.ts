@@ -115,6 +115,24 @@ function makeHub(env: Record<string, unknown> = {}) {
 }
 
 describe("Hub /v1/sessions and /v1/meta", () => {
+  it("delivers and persists App roles before the first turn and rejects invalid input before dispatch", async () => {
+    const {hub, connectRunner, requests} = makeHub();
+    connectRunner("mac", {always_on:true, default:true}, req => ({
+      body: {session: {id:"role-session"}, seen: JSON.parse(req.body || "{}")},
+    }));
+    const create = (roles: string[]) => hub.fetch(new Request("https://hub.test/v1/sessions", {
+      method:"POST", body: JSON.stringify({engine:"codex", text:"go", roles}),
+    }));
+    const count = requests.length;
+    expect((await create(["invalid"])).status).toBe(400);
+    expect(requests).toHaveLength(count);
+    const roles = ["orchestrate", "discussion"];
+    const data: any = await (await create(roles)).json();
+    expect(data.seen.roles).toEqual(roles);
+    const stored: any = await (await hub.fetch(new Request("https://hub.test/api/agents/" + data.agent))).json();
+    expect(JSON.parse(stored.roles)).toEqual(roles);
+  });
+
   it("passes engine defaults or an explicit override before the first App turn", async () => {
     const { hub, connectRunner } = makeHub();
     let id = 0;

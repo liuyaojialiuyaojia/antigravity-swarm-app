@@ -933,6 +933,8 @@ class Link:
                     ask("POST", "/v1/sessions/%s/model" % sid, body)
                 given = True
                 msg_payload = {"text": m["text"], "agent": m["agent"], "by": m.get("by")}
+                if "roles" in m:
+                    msg_payload.update(roles=m["roles"], role_version=m.get("role_version", 0))
                 if "compact_at" in m:
                     msg_payload["compact_at"] = m["compact_at"]
                 ask("POST", "/v1/sessions/%s/messages" % sid, msg_payload)
@@ -962,6 +964,8 @@ class Link:
                     eng if (eng in ("claude", "codex") or eng.startswith(("claude-", "codex-", "antigravity-"))) else None)
                 payload = {"text": m["text"], "cwd": cwd, "model": m["model"], "agent": m["agent"],
                            "engine": post_eng, "by": m.get("by")}
+                if "roles" in m:
+                    payload.update(roles=m["roles"], role_version=m.get("role_version", 0))
                 for k in ("title", "repo", "compact_at"):
                     if m.get(k):
                         payload[k] = m[k]

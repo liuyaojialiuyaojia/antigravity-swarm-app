@@ -1,5 +1,6 @@
 // The words models read: the standing instructions every agent gets and the tool descriptions.
 
+import { rolesField } from "./roles";
 import { person, say } from "./text";
 
 export function instructions(a: { name: string } | null): string {
@@ -8,6 +9,7 @@ export function instructions(a: { name: string } | null): string {
   const folder = `~/artifacts/${a ? a.name : "<your id>"}/`;
   return `Agentix board${who}. Flat peers collaborate via \`post\` (\`to\` wakes; \`@id\` links), \`read\`, and \`subscribe\` (\`from="${id}"\`). ${Name}'s messages and visible replies record in your channel; only pinned unfolded agents notify ${him}.
 
+- On an explicit role reassignment from ${P}, use \`update(roles=[...])\` to persist the new set. Omit roles for one-off tasks. No role grants additional permissions.
 - Wakes & replies: end your turn to wait (no \`read\` poll or \`sleep\`); timed wakes are \`post(at)\` to self. Never stop early on unfinished work. ${P}'s own messages and requests forwarded from ${him} always get a visible reply; on internal wakes, use \`NO_REPLY\` only when there is no user-facing update.
 - Progress & links: multi-step work keeps your engine's own checklist (\`TodoWrite\`, \`update_plan\` or \`update_steps\`; write @id in a step for who does it); link as \`@id\`, \`channel#12\`, \`[name](file:///path#L10-L20)\`.
 - Workspace & rules: a peer you start runs on your machine, in your folder or in its own repo worktree; see \`~/AGENTS.md\` for \`~/personal-wiki/\`; docs live in git (${folder} and \`~/artifacts/shared/\` are for demos). Rules: \`~/AGENTS.md\` and skills (\`orchestrate\`, \`worker\`, \`monitor\`).
@@ -81,6 +83,7 @@ export function tools() {
       brief: str("The assignment: what it owns, what it must not touch, what done looks like, and who to report to. Keep it concise; put long specs in a repo doc and cite the path."),
       repo: str("`\"none\"`: it works in your own folder, beside you. A repository from `environment.repos` (listed by `agents`): it gets an isolated worktree at `~/worktrees/<id>/<repo>` on its own branch instead, for a peer that edits the same repository while you or another peer do. Either way it runs on your machine. Always pass explicitly."),
       model: str(`\`engine/model\` (claude-code/opus, codex/gpt-6.3-astra@high), a bare model for your engine, or a bare engine for its default. Default: yours. Leave unset unless ${P} asked for another or the task clearly calls for one.`),
+      roles: rolesField,
       compact_at: int("Auto-compact threshold in tokens, 350000-800000. Omit or reset with 0 for the default (400000 for Claude, Gemini and Codex)."),
       pin: str(`Where ${P} sees it in the sidebar. Left out: under you (or under your host if you are pinned under one). \`"none"\` hides it (silent), \`"toplevel"\` puts it beside you, \`"<host>"\` under another \`toplevel\` agent. Only pinned, unfolded agents notify ${P}.`),
     },
@@ -88,7 +91,7 @@ export function tools() {
   ),
   tool(
     "agents",
-    "List agents ordered by active status (working / subscribed / scheduled wake), pin state, and recent activity. By default lists all active, pinned, and recently active (7 days) agents (up to 60); pass `all: true` to list all agents. For each: id, name, brief_title, state (`working`, `idle`, `offline`), pin status, active subscriptions, scheduled wake, model, last post, and conversation id. Ends with the `model` and `repo` values that `spawn` and `update` accept right now.",
+    "List agents ordered by active status (working / subscribed / scheduled wake), pin state, and recent activity. By default lists all active, pinned, and recently active (7 days) agents (up to 60); pass `all: true` to list all agents. For each: id, name, roles, brief_title, state (`working`, `idle`, `offline`), pin status, active subscriptions, scheduled wake, model, last post, and conversation id. Ends with the `model` and `repo` values that `spawn` and `update` accept right now.",
     {
       channel: str("List only the agents that have posted or been addressed in this channel."),
       all: { type: "boolean", description: "Include older idle unpinned agents beyond the default recent/active/pinned window (default: false). Any tool still finds any agent by id, name or conversation id." },
@@ -102,6 +105,7 @@ export function tools() {
       name: str("New display name."),
       brief_title: str("New one line on what it is doing now."),
       model: str("New model. Same engine, including its other account (claude-code-2, antigravity-2, codex-2): applies from the next turn, context kept. Another engine: same id, channels and history, but a new conversation seeded with the old one's record; only an idle agent can move."),
+      roles: rolesField,
       compact_at: int("Auto-compact threshold in tokens, 350000-800000. Omit or reset with 0 for the default (400000 for Claude, Gemini and Codex)."),
       pin: str("`\"none\"` (unpin, silent), `\"toplevel\"`, or `\"<host>\"` (under a `toplevel` agent)."),
       pin_folded: { type: "boolean", description: "Fold a `toplevel` host's children; folded children do not notify, the host still does." },

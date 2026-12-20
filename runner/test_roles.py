@@ -1,0 +1,104 @@
+"""Exercise role delivery through the runner HTTP and ACP boundaries."""
+import json
+import time
+from pathlib import Path
+from unittest import mock
+
+import runner
+import test_runner
+
+
+class RolesTest(test_runner._SwarmdHTTPTestBase):
+    def setUp(self):
+        super().setUp()
+        self.s = self._create_cli_session("roles-test", [])
+        self.store = runner.STORE
+        self.home = Path(self.root) / "home"
+        self.patch = mock.patch.object(runner, "HOME", str(self.home))
+        self.patch.start()
+        # The HTTP fixture stubs get() but does not register its host. Model
+        # a single live process so consecutive prompts reuse the loaded session.
+        self.s.cwd = str(self.home)
+        self.fake_acp.cwd = self.store.acp_folder(self.s.id)
+        self.fake_acp.account = self.store.agy_account_of(self.s.id)
+        runner.ACP.by_folder[self.store.acp_key(self.s.id)] = self.fake_acp
+        self.addCleanup(self.patch.stop)
+        for role, skill in runner.ROLE_SKILLS.items():
+            if skill:
+                path = self.home / ("skills" if role == "writing" else ".local/share/agentix/skills") / skill / "SKILL.md"
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("Rules for " + skill)
+
+    def send(self, text, **extra):
+        self.acp_calls.clear()
+        code, _, body = self.request("POST", "/v1/sessions/roles-test/messages", {"text": text, **extra})
+        self.assertEqual(code, 202)
+        self.assertEqual(json.loads(body)["item"]["text"], text)
+        for _ in range(120):
+            prompts = [p["prompt"] for m,p in self.acp_calls if m == "session/prompt"]
+            if prompts and not self.s.turn:
+                break
+            time.sleep(.02)
+        self.assertEqual(len(prompts), 1)
+        raw = prompts[0][0]["text"]
+        self.assertEqual(runner.strip_hidden_blocks(raw), text)
+        return raw
+
+    def assign(self, roles, version):
+        payload = {"agents": {"a": {"session": self.s.id, "roles": roles, "role_version": version}}}
+        self.assertEqual(self.request("POST", "/v1/board/names", payload)[0], 200)
+
+    def test_assign_change_reload_and_clear(self):
+        self.assertNotIn("agentix-roles", self.send("ordinary chat"))
+        self.assign(["orchestrate", "discussion"], 1)
+        first = self.send("continue")
+        self.assertIn("Rules for orchestrate", first)
+        self.assertIn("Explore freely", first)
+        self.assertNotIn("Rules for orchestrate", self.send("next"))
+        self.assertEqual(self.send("/compact"), "/compact")
+        self.assertIn("Rules for orchestrate", self.send("resume"))
+        self.s.context_checkpoint = 5
+        self.assertIn("Rules for orchestrate", self.send("after auto compact"))
+        self.assign(["worker"], 2)
+        self.assign(["orchestrate"], 1)
+        text = self.send("work", by="board")
+        self.assertIn("Rules for worker", text)
+        self.assertNotIn("orchestrate", text)
+        self.assertEqual(runner.Store().board_roles[self.s.id]["roles"], ["worker"])
+        self.assertIn("assignments cleared", self.send("end", roles=[], role_version=3))
+        self.assertEqual(runner.Store().board_roles[self.s.id]["roles"], [])
+
+    def test_role_skill_scope(self):
+        self.assertIn("Rules for paper-writing", runner.role_block(["writing"], True))
+        for bad in (["../file"], ["worker"]*2, "monitor", ["invented"], [None]):
+            with self.assertRaises(ValueError):
+                self.store.set_roles(self.s.id, bad, 5)
+        self.assertNotIn(self.s.id, self.store.board_roles)
+        self.assertIn("On demand only", runner.role_block(["memory-maintainer"], True))
+
+    def test_all_engines_keep_the_prompt_and_control_commands_intact(self):
+        original = [{"type":"text", "text":"plan"}, {"type":"image","data":"a"}]
+        for source in ("cli", "codex", "claude"):
+            s = runner.Session("id-"+source, source)
+            self.store.set_roles(s.id, ["monitor"], 1)
+            blocks = self.store.role_prompt(s, original)
+            self.assertIn("Rules for monitor", blocks[0]["text"])
+            self.assertEqual(original[0]["text"], "plan")
+            self.assertEqual(blocks[1], original[1])
+            cmd = [{"type":"text","text":"/compact"}]
+            self.assertEqual(self.store.role_prompt(s, cmd), cmd)
+            self.assertIn("Rules for monitor", self.store.role_prompt(s, original)[0]["text"])
+
+    def test_native_compact_events_restore_role_text(self):
+        sessions = [runner.CodexSession("cx"), runner.ClaudeSession("cl")]
+        for s in sessions:
+            self.store.set_roles(s.id, ["worker"], 2)
+            def deliver():
+                return self.store.role_prompt(s, [{"type":"text","text":"go"}])[0]["text"]
+            self.assertIn("Rules for worker", deliver())
+            self.assertNotIn("Rules for worker", deliver())
+            if s.source == "claude":
+                s._user_line({"isCompactSummary": True, "message":{"content":"summary"}}, 0, 0, set())
+            else:
+                s._apply_record({"type":"compacted"}, 0, set())
+            self.assertIn("Rules for worker", deliver())

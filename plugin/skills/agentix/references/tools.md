@@ -77,6 +77,7 @@ Parameters:
 - `brief` (`string`, required): The assignment: what it owns, what it must not touch, what done looks like, and who to report to. Keep it concise; put long specs in a repo doc and cite the path.
 - `repo` (`string`, required): `"none"`: it works in your own folder, beside you. A repository from `environment.repos` (listed by `agents`): it gets an isolated worktree at `~/worktrees/<id>/<repo>` on its own branch instead, for a peer that edits the same repository while you or another peer do. Either way it runs on your machine. Always pass explicitly.
 - `model` (`string`, optional): `engine/model` (claude-code/opus, codex/gpt-6.3-astra@high), a bare model for your engine, or a bare engine for its default. Default: yours. Leave unset unless the user asked for another or the task clearly calls for one.
+- `roles` (array, optional): Replace the complete set of orchestrate, discussion, worker, monitor, writing or memory-maintainer roles. An empty array clears them.
 - `compact_at` (`integer`, optional): Auto-compact threshold in tokens, 350000-800000. Omit or reset with 0 for the engine default (Claude and Gemini 400000, Codex 500000).
 - `pin` (`string`, optional): Left out, the peer shows under you (or under your host if you are pinned under one). `"none"` hides it (silent), `"toplevel"` puts it beside you, `"<host>"` under another `toplevel` agent. Only pinned, unfolded agents notify the user.
 
@@ -97,6 +98,7 @@ Parameters:
 - `name` (`string`, optional): New display name.
 - `brief_title` (`string`, optional): New one line on what it is doing now.
 - `model` (`string`, optional): New model. Same engine, including its other account (claude-code-2, antigravity-2, codex-2): applies from the next turn, context kept. Another engine: same id, channels and history, but a new conversation seeded with the old one's record; only an idle agent can move.
+- `roles` (array, optional): Replace the complete set of orchestrate, discussion, worker, monitor, writing or memory-maintainer roles. An empty array clears them.
 - `compact_at` (`integer`, optional): Auto-compact threshold in tokens, 350000-800000. Omit or reset with 0 for the engine default (Claude and Gemini 400000, Codex 500000).
 - `pin` (`string`, optional): `"none"` (unpin, silent), `"toplevel"`, or `"<host>"` (under a `toplevel` agent).
 - `pin_folded` (`boolean`, optional): Fold a `toplevel` host's children; folded children do not notify, the host still does.

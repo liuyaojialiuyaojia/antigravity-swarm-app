@@ -172,3 +172,11 @@ Parts of the author's personal setup that depend on private services, packages o
 ## License
 
 MIT, see [LICENSE](LICENSE).
+
+### Conversation roles
+
+A conversation can start unassigned. On an explicit request to change responsibilities, use the board MCP tool `update` with the full list of `roles`. For example, `["orchestrate", "discussion"]` combines project leadership and discussion. A later `["worker"]` replaces both. An empty list retires all roles. Omit the field for a one-off task. `spawn` accepts the same list and `agents` shows saved assignments. The other choices are `monitor`, `writing` and `memory-maintainer`.
+
+The Hub keeps assignments across session replacements. Role updates alone do not wake peers, change models, change subscriptions, cancel existing timers or grant permissions. When an agent changes its own role, the update response tells it to apply the new assignment immediately. Other running turns pick it up on their next ordinary prompt.
+
+The runner adds the matching installed skills on first use, after reassignment and on the next ordinary prompt after a detected compaction. It uses a short reminder between loads and leaves slash commands intact. Discussion has a short inline guide. Writing uses the optional `paper-writing` skill. If a skill is missing the runner asks the agent to load it if available. An engine that compacts inside a running turn can continue before the runner receives the next prompt.

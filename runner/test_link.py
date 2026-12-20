@@ -675,21 +675,23 @@ class LinkTest(unittest.IsolatedAsyncioTestCase):
         # New session turn carries compact_at in POST /v1/sessions.
         self.hub.send({
             "type": "send", "agent": "w1", "turn": 1, "engine": "claude-code", "model": "haiku",
-            "cwd": self.dir.name, "session_id": None, "text": "hello", "compact_at": 400000,
+            "cwd": self.dir.name, "session_id": None, "text": "hello", "compact_at": 400000, "roles": ["worker"], "role_version": 3,
         })
         end1, _ = await self.hub.until("turn_end", timeout=15)
         self.assertEqual(end1["agent"], "w1")
         self.assertEqual((Local.made or {}).get("compact_at"), 400000)
 
+        self.assertEqual(Local.made["roles"], ["worker"])
+        self.assertEqual(Local.made["role_version"], 3)
         # Existing session turn carries compact_at in POST /v1/sessions/<sid>/messages (including 0 to clear).
         Local.looks = 0
         self.hub.send({
             "type": "send", "agent": "w1", "turn": 2, "engine": "claude-code", "model": "haiku",
-            "cwd": self.dir.name, "session_id": "h1", "text": "again", "compact_at": 0,
+            "cwd": self.dir.name, "session_id": "h1", "text": "again", "compact_at": 0, "roles": [], "role_version": 4,
         })
         end2, _ = await self.hub.until("turn_end", timeout=15)
         self.assertEqual((end2["agent"], end2["turn"]), ("w1", 2))
-        self.assertTrue(any(path == "/v1/sessions/h1/messages" and data.get("compact_at") == 0 for path, data in Local.message_posts))
+        self.assertTrue(any(path == "/v1/sessions/h1/messages" and data.get("compact_at") == 0 and data.get("roles") == [] and data.get("role_version") == 4 for path, data in Local.message_posts))
 
     async def test_codex_engine_forwarded_on_new_and_existing_sessions(self):
         # Regression for app-bugs#378: spawn(..., model="codex/...") sent engine="codex" (or "codex-2")

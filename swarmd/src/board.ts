@@ -1,6 +1,7 @@
 // The board itself: flat peer agents, channels, posts, pure 2-level pin tree, wake/kill lifecycle and tools.
 // It knows nothing about Workers; hub.ts gives it SQLite and the runners' sockets.
 
+import { ROLES } from "./roles";
 import { ablation } from "./ablation";
 import { channelOf, cut, engineFamily, mentions, parseModel, person, sameEngineFamily, say, slug, stamp, uniqueName } from "./text";
 import type { EngineInfo } from "./text";
@@ -88,7 +89,7 @@ CREATE TABLE IF NOT EXISTS agents (
   taken TEXT, stopped_at INTEGER NOT NULL DEFAULT 0, resumes TEXT NOT NULL DEFAULT '[]',
   chat_step INTEGER NOT NULL DEFAULT 0, repo TEXT NOT NULL DEFAULT '',
   retries INTEGER NOT NULL DEFAULT 0, retry_at INTEGER NOT NULL DEFAULT 0,
-  compact_at INTEGER NOT NULL DEFAULT 0,
+  compact_at INTEGER NOT NULL DEFAULT 0, roles TEXT, role_version INTEGER NOT NULL DEFAULT 0,
   pin TEXT NOT NULL DEFAULT 'none',
   pin_order REAL NOT NULL DEFAULT 0,
   pin_folded INTEGER NOT NULL DEFAULT 0,
@@ -160,6 +161,17 @@ export function parseCompactAt(value: unknown): number | undefined {
   return n;
 }
 
+export function parseRoles(value: unknown): string[] | undefined {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value) || value.some(r => !ROLES.includes(r)) || new Set(value).size !== value.length)
+    return refuse(`roles must be a list of distinct choices from ${ROLES.join(", ")} or [] to clear`);
+  return value;
+}
+
+function roleFields(a: Row) {
+  return a.roles ? { role_version: a.role_version, roles: JSON.parse(a.roles) as string[] } : {};
+}
+
 function list(value: unknown): string[] {
   if (value === undefined || value === null) return [];
   return (Array.isArray(value) ? value.map(String) : String(value).split(/[\s,]+/)).filter(Boolean);
@@ -179,6 +191,17 @@ export class Board {
 
   constructor(private sql: Sql, private link: Link, private now: () => number = Date.now) {
     sql.exec(SCHEMA);
+    // NULL means never assigned. [] explicitly retires any role in the old history.
+    try { sql.exec("SELECT roles FROM agents LIMIT 0"); }
+    catch (e) {
+      if (!/no such column: roles/i.test(String(e))) throw e;
+      sql.exec("ALTER TABLE agents ADD COLUMN roles TEXT");
+    }
+    try { sql.exec("SELECT role_version FROM agents LIMIT 0"); }
+    catch (e) {
+      if (!/no such column: role_version/i.test(String(e))) throw e;
+      sql.exec("ALTER TABLE agents ADD COLUMN role_version INTEGER NOT NULL DEFAULT 0");
+    }
     // Older boards stored the default as 500k. Convert it once, so a later explicit
     // 500k choice survives both engine switches and subsequent Hub restarts.
     if (!this.one("SELECT 1 FROM app_state WHERE key = 'compact_auto_v1'")) {
@@ -608,7 +631,9 @@ export class Board {
       quiet >= 30 ? `quiet for ${quiet >= 120 ? `${Math.floor(quiet / 60)} h` : `${quiet} min`}` : "",
       wake ? `wakes itself at ${stamp(wake)}` : "",
     ].filter(Boolean).join(", ");
-    return `- @${a.name}${label ? ` (${label})` : ""}: ${state}.${a.brief_title ? ` ${a.brief_title}` : ""}`;
+    const roles = roleFields(a).roles;
+    const assignment = roles ? `, roles [${roles.join(", ")}]` : "";
+    return `- @${a.name}${label ? ` (${label})` : ""}: ${state}${assignment}.${a.brief_title ? ` ${a.brief_title}` : ""}`;
   }
 
   private availableRepos(): string[] {
@@ -789,7 +814,7 @@ export class Board {
    *  eligibility (true iff pinned & unfolded), to one machine or all. */
   names(machine?: string): void {
     const wakes = this.upcomingWakes();
-    const allAgents = this.all("SELECT name, session_id, display_name, engine, compact_at, pin, pin_folded, working FROM agents WHERE session_id IS NOT NULL");
+    const allAgents = this.all("SELECT name, session_id, display_name, engine, compact_at, roles, role_version, pin, pin_folded, working FROM agents WHERE session_id IS NOT NULL");
     const byName = new Map<string, Row>(allAgents.map((a) => [String(a.name), a]));
     // Also fetch any host without a session_id so child notify checks work accurately.
     const topFold = new Map<string, boolean>();
@@ -809,6 +834,7 @@ export class Board {
       return [a.name, {
         session: a.session_id,
         label: a.display_name || undefined,
+        ...roleFields(a),
         wake: wakes.get(a.name)?.at,
         wake_title: wakes.get(a.name)?.title || undefined,
         compact_at: compactAt !== RUNNER_COMPACT_DEFAULT ? compactAt : undefined,
@@ -1026,6 +1052,7 @@ export class Board {
     const fresh = ablation.has("fresh") && !resumed && !(direct.length && !intro);
     const sent = this.link.send(a.machine, {
       type: "send", agent: name, turn: a.turn + 1, engine: a.engine, cwd: a.cwd, model: a.model,
+      ...roleFields(a),
       compact_at: effectiveCompactAt(a.compact_at, a.engine),
       ...(a.repo ? { repo: a.repo } : {}),
       session_id: fresh ? null : a.session_id, text,
@@ -1083,8 +1110,8 @@ export class Board {
     return [
       `[agentix] You are ${a.name}${a.display_name ? ` (${a.display_name})` : ""} on the board: ${a.brief_title || "no brief title yet"}. ${moved} `
         + "This is a new conversation that takes over from the old one: you do not remember it, but its record is below and the work is yours now.",
-      "Take over its role, the open work and every promise it made. Timers and background waits of the old conversation stopped with it: set "
-        + "again with your own tools whatever is still due. Where it used tools you do not have, use your own equivalents. "
+      (a.roles ? `Current roles: ${roleFields(a).roles?.join(", ") || "none"}. These supersede older assignments. ` : "Take over its role. ")
+        + "Continue open work and commitments. Check existing board wakes before replacing missing timers or local waits. Where it used tools you do not have, use your own equivalents. "
         + (record.omitted
           ? `The record leaves out tool results and the oldest steps (1 to ${record.omitted}); read_conversation(agent="${a.name}", steps=[...]) fetches any step in full when you need it.`
           : `The record leaves out tool results; read_conversation(agent="${a.name}", steps=[...]) fetches any step in full when you need it.`),
@@ -1449,16 +1476,19 @@ export class Board {
   // The user's side (the app) -----------------------------------------------------------------------
 
   /** A new conversation started manually by the user: pinned at `toplevel` tail by default. */
-  start(input: { name?: string; text: string; cwd?: string; model: string }): Row {
+  start(input: { name?: string; text: string; cwd?: string; model: string; roles?: string[] }): Row {
+    const roles = parseRoles(input.roles);
     const place = this.defaultPlace(null);
     const a = this.create(input.name || this.id(), place, this.model(input.model, null, place.machine), null);
+    if (roles) this.sql.exec("UPDATE agents SET roles = ? WHERE name = ?", JSON.stringify(roles), a.name);
     this.setPin(String(a.name), "toplevel");
     this.say(a.name, input.text);
     return this.agent(a.name)!;
   }
 
   /** Adopts a conversation onto the board (idempotent by `session_id`). Defaults to `pin = 'none'` unless `pin` is passed. */
-  adopt(machine: string, input: { name?: string; cwd?: string; engine?: string; model?: string; session_id?: string; display_name?: string; pin?: string; compact_at?: number }): Row {
+  adopt(machine: string, input: { name?: string; cwd?: string; engine?: string; model?: string; session_id?: string; display_name?: string; pin?: string; compact_at?: number; roles?: string[] }): Row {
+    const roles = parseRoles(input.roles);
     const sid = input.session_id ? String(input.session_id) : "";
     if (sid && this.isRetired(sid) && !this.bySession(sid)) refuse(`conversation ${sid} was retired when its agent moved`);
     if (input.name) {
@@ -1482,6 +1512,7 @@ export class Board {
       ? "~/workspace"
       : rawCwd;
     const a = this.create(this.id(), { machine, path: normCwd }, { engine: String(input.engine || "unknown"), model: String(input.model ?? "") }, null);
+    if (roles) this.sql.exec("UPDATE agents SET roles = ? WHERE name = ?", JSON.stringify(roles), a.name);
     if (input.compact_at) this.sql.exec("UPDATE agents SET compact_at = ? WHERE name = ?", input.compact_at, a.name);
     if (input.display_name) this.sql.exec("UPDATE agents SET display_name = ? WHERE name = ?", oneLine(input.display_name), a.name);
     if (input.session_id) {
@@ -1968,6 +1999,7 @@ export class Board {
       }
       const place = this.placeBeside(me);
       const model = this.model(args.model, me, place.machine);
+      const roles = parseRoles(args.roles);
       const compactAt = parseCompactAt(args.compact_at) ?? COMPACT_AUTO;
 
       // Resolve pin target before inserting so invalid pin targets refuse cleanly.
@@ -1981,7 +2013,7 @@ export class Board {
       if ("cite" in args) refuse(`spawn no longer accepts cite. Use forward only to hand off ${person.name}'s request.`);
       const cited = args.forward === undefined ? undefined : this.resolveForward(args.forward, channel);
       const a = this.create(String(args.id), place, model, channel, repo);
-      this.sql.exec("UPDATE agents SET display_name = ?, brief_title = ?, compact_at = ?, spawned_by = ? WHERE name = ?", oneLine(args.name), briefTitle, compactAt, me.name, a.name);
+      this.sql.exec("UPDATE agents SET display_name = ?, brief_title = ?, compact_at = ?, spawned_by = ?, roles = ? WHERE name = ?", oneLine(args.name), briefTitle, compactAt, me.name, roles ? JSON.stringify(roles) : null, a.name);
       if (pinTarget !== "none") {
         this.setPin(String(a.name), pinTarget);
       }
@@ -2079,6 +2111,7 @@ export class Board {
       const a = args.agent ? this.existing(args.agent) : me;
       const targetPlace = { machine: a.machine, path: a.cwd };
       const model = args.model !== undefined ? this.model(args.model, a, a.machine) : undefined;
+      const roles = parseRoles(args.roles);
       const compactAt = parseCompactAt(args.compact_at);
       const targetModel = model ?? { engine: a.engine, model: a.model };
       const engineChanged = targetModel.engine !== a.engine;
@@ -2100,6 +2133,17 @@ export class Board {
       }
 
       const changed: string[] = [];
+      if (roles) {
+        this.sql.exec("UPDATE agents SET roles = ?, role_version = role_version + 1 WHERE name = ?", JSON.stringify(roles), a.name);
+        this.names();
+        changed.push(roles.length ? `roles [${roles.join(", ")}]` : "roles cleared");
+        if (me.name === a.name) {
+          changed.push("apply the replacement now and drop prior roles");
+          if (roles.includes("discussion")) changed.push("explore freely, check the lead’s latest report and relay confirmed decisions with sources");
+          const skills = roles.filter(r => r !== "discussion").map(r => r === "writing" ? "paper-writing" : r);
+          if (skills.length) changed.push(`load ${skills.join(", ")}`);
+        }
+      }
       if (args.name !== undefined) {
         this.sql.exec("UPDATE agents SET display_name = ? WHERE name = ?", oneLine(args.name), a.name);
         this.retitle(a.name);

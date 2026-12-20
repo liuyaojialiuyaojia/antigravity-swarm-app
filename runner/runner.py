@@ -2316,14 +2316,51 @@ def strip_coordinator_prompt(text):
     return COORDINATOR_BLOCK.sub("\n\n", text).strip() if COORDINATOR_OPEN in text else text
 
 
-# Blocks the agent reads and the transcript, previews and titles do not show: the app's "Send Audio as
-# Attachment" note at the end of a voice message, and the runner's <sent-at> line with the time the user sent it.
-HIDDEN_BLOCK = re.compile(r"\s*<(voice-recording|sent-at)>.*?</\1>\s*", re.S)
+# Accept only known roles. No role data from the network is used as a path.
+ROLE_SKILLS = {"orchestrate": "orchestrate", "worker": "worker", "monitor": "monitor",
+               "writing": "paper-writing", "memory-maintainer": "memory-maintainer", "discussion": None}
+
+
+def checked_roles(value):
+    if (not isinstance(value, list) or not all(isinstance(r, str) and r in ROLE_SKILLS for r in value)
+            or len(value) != len(set(value))):
+        raise ValueError("invalid Agentix roles")
+    return list(value)
+
+
+def role_block(roles, include_skills):
+    if not roles:
+        return "<agentix-roles>All prior role assignments cleared. Ordinary conversation.</agentix-roles>"
+    lines = ["Current Agentix roles: " + ", ".join(roles) + ". Replace older assignments. No new permissions."]
+    for role in roles:
+        skill = ROLE_SKILLS[role]
+        if role == "discussion":
+            lines.append("Explore freely. Check the lead's latest report before advising. Pass confirmed decisions with source posts, separating proposals.")
+            continue
+        if role == "memory-maintainer":
+            lines.append("On demand only unless explicitly assigned daily Dream.")
+        if not include_skills:
+            lines.append("Use " + skill + " (reload if missing).")
+            continue
+        root = Path(HOME) / ("skills" if skill == "paper-writing" else ".local/share/agentix/skills")
+        try:
+            body = (root / skill / "SKILL.md").read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            body = ""
+        if not body.strip() or len(body) > 24000 or "</agentix-roles>" in body:
+            lines.append("Load the " + skill + " skill if available.")
+        else:
+            lines.append(body.strip())
+    return "<agentix-roles>\n" + "\n".join(lines) + "\n</agentix-roles>"
+
+
+# Runner metadata is omitted from bubbles, previews and board history.
+HIDDEN_BLOCK = re.compile(r"\s*<(voice-recording|sent-at|agentix-roles)>.*?</\1>\s*", re.S)
 SENT_ZONE = "Asia/Shanghai"
 
 
 def strip_hidden_blocks(text):
-    if "<voice-recording>" not in text and "<sent-at>" not in text:
+    if "<voice-recording>" not in text and "<sent-at>" not in text and "<agentix-roles>" not in text:
         return text
     return HIDDEN_BLOCK.sub("\n\n", text).strip()
 
@@ -6023,6 +6060,8 @@ class ClaudeSession(Session):
                 except (binascii.Error, ValueError):
                     meta = {}
                 media.append((src.get("media_type") or "image/png", meta))
+        if m.get("isCompactSummary"):
+            self._role_stamp = None
         if m.get("isMeta") or m.get("isCompactSummary") or m.get("isVisibleInTranscriptOnly"):
             return
         reports = [t for t in texts if t.lstrip().startswith("<task-notification>")]
@@ -6706,6 +6745,8 @@ class CodexSession(Session):
     def _apply_record(self, rec, ts, changed):
         typ = rec.get("type")
         payload = rec.get("payload") if isinstance(rec.get("payload"), dict) else {}
+        if typ == "compacted":
+            self._role_stamp = None
         if typ == "session_meta":
             if payload.get("cwd") and not self.cwd:
                 self.cwd = payload["cwd"]
@@ -6733,6 +6774,7 @@ class CodexSession(Session):
                     idx = self._idx + 1
                     changed.add(self._step(15, 3, [{"id": "s%dt" % idx, "kind": "thought", "text": text}], ts))
             elif ev == "context_compacted":
+                self._role_stamp = None
                 idx = self._idx + 1
                 changed.add(self._step(STEP_TYPE_CHECKPOINT, 3, [{"id": "s%dc" % idx, "kind": "thought", "text": "上下文已自动压缩"}], ts))
             elif ev == "turn_aborted":
@@ -7338,6 +7380,7 @@ class Store:
         self.board_labels = {}  # board agent name -> the name the app shows for it, the text of those links
         self.board_wakes = {}  # conversation id -> unix seconds of earliest scheduled board wake
         self.board_wake_titles = {}  # conversation id -> title of earliest scheduled board wake
+        self.board_roles = {}  # session id -> versioned assignment, including explicit clears
         self.board_compact_at = {}  # conversation id -> per-agent auto-compact token threshold
         self.board_notify = {}  # conversation id -> bool (pinned & unfolded push eligibility from swarmd)
         self.board_pinned = {}  # conversation id -> bool (pinned in sidebar)
@@ -7349,6 +7392,11 @@ class Store:
             self.board_labels = saved.get("labels") or {}
             self.board_wakes = saved.get("wakes") or {}
             self.board_wake_titles = saved.get("wake_titles") or {}
+            self.board_roles = {
+                k: v for k, v in (saved.get("roles") or {}).items()
+                if isinstance(v, dict) and isinstance(v.get("version"), int) and isinstance(v.get("roles"), list)
+                and all(isinstance(r, str) and r in ROLE_SKILLS for r in v["roles"])
+            }
             self.board_compact_at = {
                 k: int(v) for k, v in (saved.get("compact_at") or {}).items()
                 if isinstance(v, (int, float))
@@ -8713,7 +8761,7 @@ class Store:
             _atomic_write_json(BOARD_SESSIONS, {"agents": self.board, "names": self.board_names,
                                                 "labels": self.board_labels, "wakes": self.board_wakes,
                                                 "wake_titles": self.board_wake_titles,
-                                                "compact_at": self.board_compact_at,
+                                                "roles": self.board_roles, "compact_at": self.board_compact_at,
                                                 "notify": self.board_notify,
                                                 "pinned": self.board_pinned})
             self._board_save_pending = False
@@ -8836,6 +8884,39 @@ class Store:
         return {"session_id": sid, "cwd": board_cwd(s.effective_cwd or s.cwd), "engine": eng,
                 "model": s.model or "", "agent": agent}
 
+    def set_roles(self, sid, roles, version):
+        if roles is None:
+            return
+        value = {"roles": checked_roles(roles), "version": int(version)}
+        with self.lock:
+            previous = self.board_roles.get(sid)
+            if previous and previous["version"] >= value["version"]:
+                return
+            self.board_roles[sid] = value
+            self._save_board_sessions()
+
+    def role_prompt(self, s, prompt):
+        """Attach at dispatch, so queued messages use the current assignment.
+        Keep slash commands intact. Do not change bubbles, retries or the board's copy."""
+        with self.lock:
+            entry = getattr(self, "board_roles", {}).get(s.id)
+            if not entry or not prompt:
+                return prompt
+            if any(b.get("type") == "text" and b.get("text", "").lstrip().startswith("/") for b in prompt):
+                s._role_stamp = None
+                return prompt
+            stamp = (entry["version"], tuple(entry["roles"]), s.context_checkpoint,
+                     id(getattr(s, "loaded_host", None)), getattr(s, "loaded_gen", 0))
+            full = getattr(s, "_role_stamp", None) != stamp
+            s._role_stamp = stamp
+        block = role_block(entry["roles"], full)
+        result = list(prompt)
+        for i in reversed(range(len(result))):
+            if result[i].get("type") == "text":
+                result[i] = dict(result[i], text=result[i]["text"] + "\n\n" + block)
+                return result
+        return result + [{"type": "text", "text": block}]
+
     def compact_at_of(self, sid):
         """Per-agent auto-compact token threshold for `sid` (defaults to DEFAULT_COMPACT_AT = 500k)."""
         with self.lock:
@@ -8915,6 +8996,7 @@ class Store:
             if isinstance(a, dict):
                 if a.get("session"):
                     sid = a["session"]
+                    self.set_roles(sid, a.get("roles"), a.get("role_version", 0))
                     if isinstance(a.get("compact_at"), (int, float)):
                         norm = _normalize_compact_at(a["compact_at"])
                         if norm != DEFAULT_COMPACT_AT:
@@ -9691,7 +9773,7 @@ class Store:
                 self.save_org()
 
     def new_claude_session(self, text, cwd, model=None, attachments=None, agent=None, by=None, engine=None,
-                           title=None, compact_at=None):
+                           title=None, compact_at=None, roles=None, role_version=0):
         """A new Claude Code conversation on the chosen account (defaults to claude-code)."""
         cwd = os.path.realpath(cwd or HOME)
         hit = claude_account_find(engine)
@@ -9709,6 +9791,7 @@ class Store:
                           timeout=120) or {}
         sid = result["sessionId"]
         self.mark_board(sid, agent)
+        self.set_roles(sid, roles, role_version)
         if compact_val != DEFAULT_COMPACT_AT:
             self.set_compact_at(sid, compact_val)
         t = now()
@@ -9742,7 +9825,7 @@ class Store:
         return s
 
     def new_codex_session(self, text, cwd, model=None, attachments=None, agent=None, by=None, engine=None,
-                          title=None, compact_at=None):
+                          title=None, compact_at=None, roles=None, role_version=0):
         """A new Codex (ChatGPT subscription) conversation on the chosen account."""
         cwd = os.path.realpath(cwd or HOME)
         hit = codex_engine.codex_account_find(engine)
@@ -9768,6 +9851,7 @@ class Store:
         with self.lock:
             self.codex_nonces[nonce] = sid
         self.mark_board(sid, agent)
+        self.set_roles(sid, roles, role_version)
         if compact_val != DEFAULT_COMPACT_AT:
             self.set_compact_at(sid, compact_val)
         t = now()
@@ -9802,7 +9886,7 @@ class Store:
         return s
 
     def new_session(self, text, cwd, model=None, attachments=None, engine=None, agent=None, by=None,
-                    title=None, repo=None, compact_at=None):
+                    title=None, repo=None, compact_at=None, roles=None, role_version=0):
         """`agent` names the board agent swarmd started this conversation for; without it the conversation becomes a
         peer agent of its own."""
         cwd = _expand_home(cwd or HOME)  # the app names a folder on another machine as ~/path
@@ -9816,10 +9900,10 @@ class Store:
             raise ValueError("文件夹不存在：%s" % cwd)
         if engine and (engine == "claude" or engine.startswith("claude-")):
             return self.new_claude_session(text, cwd, model, attachments, agent, by, engine=engine,
-                                           title=title, compact_at=compact_at)
+                                           title=title, compact_at=compact_at, roles=roles, role_version=role_version)
         if engine and (engine == "codex" or engine.startswith("codex-")):
             return self.new_codex_session(text, cwd, model, attachments, agent, by, engine=engine,
-                                          title=title, compact_at=compact_at)
+                                          title=title, compact_at=compact_at, roles=roles, role_version=role_version)
         hit = agyaccount.find(engine)
         if hit is None:
             raise AcpError("Antigravity 账号 %s 未在当前机器配置" % engine)
@@ -9852,6 +9936,7 @@ class Store:
             )
         self.record_agy_host(sid, acp)
         self.mark_board(sid, agent)
+        self.set_roles(sid, roles, role_version)
         if _normalize_compact_at(compact_at) != DEFAULT_COMPACT_AT:
             self.set_compact_at(sid, compact_at)
         t = now()
@@ -9888,6 +9973,7 @@ class Store:
                         if sid in self.board or sid in self.board_compact_at:
                             self.board.pop(sid, None)
                             self.board_compact_at.pop(sid, None)
+                            self.board_roles.pop(sid, None)
                             self._save_board_sessions()
                         if sid in self.agy:
                             self.agy.pop(sid, None)
@@ -9908,6 +9994,7 @@ class Store:
                 if sid in self.board or sid in self.board_compact_at:
                     self.board.pop(sid, None)
                     self.board_compact_at.pop(sid, None)
+                    self.board_roles.pop(sid, None)
                     self._save_board_sessions()
                 if sid in self.agy:
                     self.agy.pop(sid, None)
@@ -10140,7 +10227,7 @@ class Store:
                     "_session/steering",
                     {
                         "sessionId": s.id,
-                        "prompt": prompt,
+                        "prompt": self.role_prompt(s, prompt),
                         "_meta": {"steering": {"idleBehavior": "promptRequired"}},
                     },
                     timeout=30,
@@ -10300,7 +10387,7 @@ class Store:
                         # answers a cancel, and its exit fails every call still waiting.
                         try:
                             self._ensure_agy_model_before_prompt(s)
-                            result = self.rpc(s).call("session/prompt", {"sessionId": s.id, "prompt": prompt}, timeout=None) or {}
+                            result = self.rpc(s).call("session/prompt", {"sessionId": s.id, "prompt": self.role_prompt(s, prompt)}, timeout=None) or {}
                         except AcpError as e:
                             # The process does not hold the conversation although we took it as loaded
                             # (Claude Code returns "Resource not found", Antigravity returns "Session not found"):
@@ -10321,8 +10408,9 @@ class Store:
                             with acp.lock:
                                 acp.adopted.pop(s.id, None)
                             self.ensure_loaded(s)
+                            s._role_stamp = None
                             self._ensure_agy_model_before_prompt(s)
-                            result = self.rpc(s).call("session/prompt", {"sessionId": s.id, "prompt": prompt}, timeout=None) or {}
+                            result = self.rpc(s).call("session/prompt", {"sessionId": s.id, "prompt": self.role_prompt(s, prompt)}, timeout=None) or {}
                         stop = result.get("stopReason")
                         if stop not in (None, "end_turn", "cancelled"):
                             error = stop
@@ -10346,6 +10434,8 @@ class Store:
                     if detached:
                         return
                     end = now()
+                    if error or stop == "cancelled":
+                        s._role_stamp = None
                     last_error, last_stop = error, stop
                     first, text = st.get("first"), st.get("text")
                     TELEMETRY.record("prompt", session=s.id, ms=(end - t0) * 1000, stop=stop, error=error,
@@ -10697,6 +10787,7 @@ class Store:
                     "sessionId": s.id,
                     "prompt": [{"type": "text", "text": "/compact"}],
                 }, timeout=AUTO_COMPACT_TIMEOUT)
+                s._role_stamp = None
             except AcpDetached:
                 return False
             except Exception as e:
@@ -15349,10 +15440,13 @@ class Handler(BaseHTTPRequestHandler):
             if parts == ["v1", "hub", "switch"]:
                 return self._json(200, switch_hub(body.get("target")))
             if parts == ["v1", "sessions"]:
+                if "roles" in body:
+                    checked_roles(body["roles"])
                 s = STORE.new_session((body.get("text") or "").strip(), body.get("cwd"), body.get("model"),
                                       body.get("attachments"), body.get("engine"), body.get("agent"),
                                       body.get("by"), title=body.get("title"),
-                                      repo=body.get("repo"), compact_at=body.get("compact_at"))
+                                      repo=body.get("repo"), compact_at=body.get("compact_at"),
+                                      **({"roles": body["roles"], "role_version": body.get("role_version", 0)} if "roles" in body else {}))
                 return self._json(200, {"session": s.summary()})
             if len(parts) >= 6 and parts[:2] == ["v1", "sessions"] and parts[3] == "artifacts" and parts[-1] == "feedback":
                 sid = unquote(parts[2])
@@ -15366,6 +15460,7 @@ class Handler(BaseHTTPRequestHandler):
                 s = STORE.get(unquote(parts[2]))
                 if parts[3] == "messages":
                     STORE.mark_board(s.id, body.get("agent"))
+                    STORE.set_roles(s.id, body.get("roles"), body.get("role_version", 0))
                     if "compact_at" in body:
                         STORE.set_compact_at(s.id, body.get("compact_at"))
                     if (not body.get("agent") and s.id not in STORE.board and s.source in ("cli", "claude", "codex")

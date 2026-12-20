@@ -1,6 +1,6 @@
 // The Hub Durable Object: one SQLite database, the runners' WebSockets, the MCP endpoint and the app's API.
 
-import { Board, Refusal, defaultCompactAt, parseCompactAt, type PeerAgent, type Row } from "./board";
+import { Board, Refusal, defaultCompactAt, parseCompactAt, parseRoles, type PeerAgent, type Row } from "./board";
 import { Mirror } from "./mirror";
 import { Shared } from "./shared";
 import { AppState } from "./appstate";
@@ -803,6 +803,7 @@ export class Hub implements DurableObject {
       }
       const cwd = typeof body.cwd === "string" && body.cwd ? body.cwd : "~/workspace";
       // Send the window on the very first turn, before the session is adopted.
+      const roles = parseRoles(body.roles);
       const override = parseCompactAt(body.compact_at);
       forwarded.compact_at = override || defaultCompactAt(String(body.engine || "antigravity"));
       const rewritten = new TextEncoder().encode(JSON.stringify({ ...forwarded, cwd }));
@@ -822,7 +823,7 @@ export class Hub implements DurableObject {
               session_id: sid,
               cwd,
               engine: rawEng,
-              compact_at: override,
+              roles, compact_at: override,
               model: typeof made.session.model === "string" ? made.session.model : "",
               pin: "toplevel",
             });

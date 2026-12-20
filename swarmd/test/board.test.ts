@@ -1895,3 +1895,52 @@ describe("auto-resume on restart", () => {
     expect(mixedWake.text).toContain("> [Cited Ada]\n> 再加个单测");
   });
 });
+
+describe("persistent board roles", () => {
+  it("supports replacement, clearing and engine moves without new wakes", () => {
+    const t = setup();
+    t.board.start({ name: "lead", text: "go", model: "claude-code/opus" });
+    t.board.receive("mac", { type: "session", agent: "lead", session_id: "L1" });
+    t.end("lead");
+    expect(t.sent[0].roles).toBeUndefined();
+    const roles = ["orchestrate", "discussion"];
+    const n = t.sent.length;
+    expect(t.call("lead", "update", { roles }).isError).toBe(false);
+    expect(t.named.at(-1).agents.lead.roles).toEqual(roles);
+    expect(t.sent.length).toBe(n);
+    expect(t.call("lead","agents").text).toContain("roles [orchestrate, discussion]");
+    for (const bad of [null, "worker", ["worker", "worker"], ["../other"], [0]]) {
+      expect(t.call("lead", "update", { roles: bad, name:"bad" }).isError).toBe(true);
+    }
+    expect(t.board.agent("lead")?.display_name).not.toBe("bad");
+    expect(t.call("lead","update",{model:"antigravity"}).isError).toBe(false);
+    expect(t.sent.at(-1).roles).toEqual(roles);
+    expect(t.sent.at(-1).text).toContain("Current roles: orchestrate, discussion");
+    t.board.receive("mac", { type:"session",agent:"lead",session_id:"L2" });
+    t.end("lead");
+    expect(t.call("lead","update",{ roles:["worker"] }).isError).toBe(false);
+    const restored = new Board(t.sql, {send:()=>true,connected:()=>true});
+    expect(restored.bySession("L2")?.roles).toBe('["worker"]');
+    t.call("lead","update",{roles:[]});
+    expect(t.named.at(-1).agents.lead.roles).toEqual([]);
+    expect(t.named.at(-1).agents.lead.role_version).toBe(3);
+    expect(t.board.agent("lead")?.roles).toBe("[]");
+    expect(t.board.agent("lead")?.session_id).toBe("L2");
+  });
+  it("migrates existing agents and supplies the role on a peer's first turn", () => {
+    const t = setup();
+    t.board.start({name:"lead",text:"go",model:"claude-code/opus"});
+    t.sql.exec("ALTER TABLE agents DROP COLUMN role_version");
+    t.sql.exec("ALTER TABLE agents DROP COLUMN roles");
+    const b = new Board(t.sql, {send:()=>true,connected:()=>true});
+    expect(b.agent("lead")?.roles).toBeNull();
+    const args = { id:"writer",name:"Writer",brief_title:"Draft",channel:"draft",brief:"Write",repo:"none" };
+    expect(t.call("lead","spawn",{...args,roles:["bogus"]}).isError).toBe(true);
+    expect(t.board.agent("writer")).toBeUndefined();
+    expect(t.call("lead","spawn",{...args,roles:["writing"]}).isError).toBe(false);
+    expect(t.sent.at(-1).roles).toEqual(["writing"]);
+    expect(t.board.agent("writer")?.roles).toBe('["writing"]');
+    const a = t.board.adopt("mac",{session_id:"m",roles:["discussion"]});
+    expect(t.board.agent(a.name)?.roles).toBe('["discussion"]');
+  });
+});
