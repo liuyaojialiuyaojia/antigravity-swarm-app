@@ -204,8 +204,13 @@ def install_rules(home, person=None):
         text = own.read_text(encoding="utf8") if own.exists() else render.render((HOME_TEMPLATES / RULES).read_text(encoding="utf8"), person)
         atomic_text(rules, text)
     # Claude Code gets the rules through the ACP systemPrompt (guide_blocks), not ~/.claude/rules.
-    for mount in (".gemini/config/plugins/%s-agentix/rules/%s" % (shared.MARKETPLACE, RULES), ".codex/rules/memory-rules.md"):
-        link(home / mount, rules)
+    # Use the same always-on directory as the board guide. An unregistered
+    # plugin directory can exist without being loaded by Antigravity.
+    legacy = home / ".gemini/config/plugins" / (shared.MARKETPLACE + "-agentix") / "rules" / RULES
+    link(home / ".codex/rules/memory-rules.md", rules)
+    link(home / ".gemini/config/rules/memory-rules.md", rules)
+    if legacy.is_symlink() and legacy.readlink() == rules:
+        legacy.unlink()
 
 
 GUIDES = ("AGENTS.md", "PRINCIPLES.md", RULES)

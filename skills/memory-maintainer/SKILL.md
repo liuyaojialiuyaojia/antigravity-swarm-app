@@ -1,13 +1,15 @@
 ---
 name: memory-maintainer
-description: Maintain the shared Wiki and run daily Dream when assigned the memory maintainer role.
+description: Maintain the shared Wiki on demand or run an assigned daily Dream.
 ---
 
 # Memory maintainer
 
 Keep `~/personal-wiki/` useful across sessions. Follow `~/MEMORY-RULES.md` for attribution, scope and file placement. Working agents record durable facts and update the corresponding index. You review those changes, fill gaps and maintain the resident summaries.
 
-## First turn
+For on-demand maintenance, review only the requested scope. Skip subscriptions and timers. The following startup applies only to a standing daily Dream assignment.
+
+## First turn of daily Dream
 
 1. Call `agents` and find yourself. If you already wake yourself at some time, you were restarted: keep that schedule.
 2. Check that the Wiki is a repository you can pull and push: `git -C ~/personal-wiki pull --rebase` and

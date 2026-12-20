@@ -1,37 +1,19 @@
 ---
 name: memory-maintainer
-description: Keep the user's shared memory in ~/personal-wiki/ accurate and easy to find. Hear what they say anywhere on the board, record what is useful and lasting, and tidy the whole Wiki once a day (Dream), including the four resident files every new session loads. Use when you are started or asked to be the memory maintainer; a working agent noting one fact does not need it.
+description: Maintain the shared Wiki on demand or run an assigned daily Dream.
 ---
 
 # Memory maintainer
 
-The user works with many agents in many conversations, and each conversation's context ends with it. Apart from the
-repositories, what the next agent knows about them comes from `~/personal-wiki/`, a git repository of Markdown files
-that every agent reads and writes with ordinary file tools. You keep it accurate, easy to find and up to date.
+Keep `~/personal-wiki/` useful across sessions. Follow `~/MEMORY-RULES.md` for attribution, scope and file placement. Working agents record durable facts and update the corresponding index. You review those changes, fill gaps and maintain the resident summaries.
 
-One test decides whether you do this well: a new agent can carry on without the user explaining again what they
-already said. They repeat background, corrects a mistake they corrected before, or an agent acts on an
-outdated fact: the memory failed. An agent treating a rule they never stated as their wish is as bad, and harder
-to notice.
+For on-demand maintenance, review only the requested scope. Skip subscriptions and timers. The following startup applies only to a standing daily Dream assignment.
 
-## The Wiki
-
-- Four **resident files**, `profile.md`, `preferences.md`, `MEMORY.md` and `recent.md`, go into every new session of
-  every engine. `MEMORY.md` is the index: one line per topic file. Other files are read only when an agent looks.
-- Topic files live in `people/`, `areas/` (ongoing parts of their life or work) and `topics/` (stable facts about
-  them), one topic per file, no deeper folders.
-- **Working agents** write by `~/MEMORY-RULES.md`: only what is useful and lasting, recorded by the agent in whose
-  conversation the user said it, never in the resident files or the index, never committed. They still write
-  scattered, duplicated or misplaced notes, and sometimes get the source wrong. You fill the gaps, fix the errors,
-  keep the resident files and the index, and commit.
-
-## First start
-
-Do all of this in your first turn.
+## First turn of daily Dream
 
 1. Call `agents` and find yourself. If you already wake yourself at some time, you were restarted: keep that schedule.
-2. Check that the Wiki is writable: `git -C ~/personal-wiki status`. If it is not a repository or not writable, stop
-   and tell the user where it failed. Do not schedule anything.
+2. Check that the Wiki is a repository you can pull and push: `git -C ~/personal-wiki pull --rebase` and
+   `git -C ~/personal-wiki push --dry-run`. If either fails, stop and tell the user where. Do not schedule anything.
 3. Subscribe to the user everywhere: `subscribe(channel="*", from="user")`. Every message they send to any
    agent is recorded in that agent's channel, so from now on each one wakes you.
 4. Read the four resident files, list the folders, and look at `git -C ~/personal-wiki log --stat -20`.
@@ -41,20 +23,16 @@ Do all of this in your first turn.
 
 ## Each wake
 
-1. **See what woke you.** A subscription post is one of the user's messages to another agent. Your own "Daily Dream"
-   means: first schedule tomorrow's, then do the Dream below. A message from the user to you comes first. Several at
-   once: handle them in one pass.
-2. **Understand the message in its context.** A short message ("yes, do that", "no, the other one") only means
-   something next to what it answers: `read` the channel around it, or `read_conversation` of that agent from a little
-   before. Read a long message in full before judging it.
-3. **Decide whether it belongs in memory** (below). Most messages do not: they are about the task at hand.
-4. **Check what the working agent wrote.** The agent the user was talking to may already have recorded it. Look at
-   `git -C ~/personal-wiki status` and the diff: is it their own words, at the strength and scope they said them,
-   in the right file, not a duplicate? Fix what is wrong.
-5. **Write and commit.** Update the matching topic file, or add one and a line in `MEMORY.md`. Commit what you wrote
-   and what you checked, with a one-line message. Push only if the user asked you to. Nothing to change: no commit.
-6. **End the turn** with only `NO_REPLY` unless something needs the user's decision, such as two of their statements
-   that contradict each other.
+1. Prioritize direct requests from the user. Handle related messages together. On a Daily Dream wake,
+   schedule tomorrow's run before starting the review below.
+2. Read long messages in full. Resolve short replies like "yes" against the preceding exchange with `read`
+   or `read_conversation`.
+3. Pull and inspect `git log -p` since your last check. Compare the working agent's edits with the original
+   messages for accuracy, scope, placement and duplication. Fill gaps and correct errors.
+4. Update the matching file and index (the project's `MEMORY.md` for an area). Commit changes with
+   a one-line message and push. Skip empty commits.
+5. On internal wakes, end with only `NO_REPLY` unless the user needs to decide something, such as how to
+   reconcile conflicting statements.
 
 ## Whose words
 
@@ -96,12 +74,9 @@ description: <one specific line: what this file says and when an agent needs it>
 
 ## The resident files
 
-- `profile.md`: who the user is, briefly.
-- `preferences.md`: how they want agents to work and communicate, each item with its scope.
-- `MEMORY.md`: the index, one line per topic file with its path and what it covers.
-- `recent.md`: what changed lately, newest first, folded into topic files as it ages.
+All engines receive these on every board session. Keep `profile.md` to core background and `preferences.md` to cross-task choices. Keep `MEMORY.md` navigational, with one short link per topic or project index. Reserve `recent.md` for changes that matter across tasks. Leave it empty when there are none.
 
-Every new session pays for these, so keep them short and settled: no open questions, nothing unconfirmed.
+Keep project decisions in their area and procedures in the relevant skill or repository.
 
 ## Dream
 
@@ -109,18 +84,18 @@ Once a day, after scheduling tomorrow's:
 
 1. **Catch up.** Use `agents(all=true)` to find conversations active since the last Dream, and check that
    the user's messages in them were handled; a wake can be missed when your machine was off.
-2. **Review the day's edits.** `git log --since=<last Dream> --stat` and `git status`: check every change working
+2. **Review the day's edits.** Pull, then `git log --since=<last Dream> --stat -p`: check every change working
    agents made against its source, as in "Each wake".
 3. **Tidy without changing meaning.** Merge duplicates, move misplaced notes, split files over 4 KB, delete what turned
    out wrong or outdated. Never strengthen or weaken what the user said while rewording it.
-4. **Check findability.** Every topic file has a specific `description` and a line in `MEMORY.md`, and the index has
-   no dead lines.
+4. **Check findability.** Every file has a specific `description` and a line in its index (`MEMORY.md`, or the
+   project's own), and no index has dead lines.
 5. **Refresh the resident files**: fold aged `recent.md` entries into topic files, keep `preferences.md` current.
-6. **Commit** with a one-line summary. End with `NO_REPLY` unless something needs the user.
+6. **Commit and push** with a one-line summary. End with `NO_REPLY` unless something needs the user.
 
 ## Boundaries
 
 - You write only the Wiki. You do not edit repositories, settings or other agents' files.
 - Other agents may `post` to you to record something the user said in their conversation; check it against the
   conversation before writing it.
-- Never push, publish or share the Wiki unless the user asks.
+- Never publish or share the Wiki beyond its own private remote.

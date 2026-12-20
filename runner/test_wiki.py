@@ -127,6 +127,24 @@ class GitWikiTest(test_runner._SwarmdHTTPTestBase):
                         codex_engine.codex_system_prompt(str(self.home))):
             self.assertEqual(json.dumps(payload, ensure_ascii=False).count(large), 1)
 
+    def test_gemini_moves_only_managed_memory_rule(self):
+        legacy = self.home / ".gemini/config/plugins" / (shared.MARKETPLACE + "-agentix") / "rules" / wiki.RULES
+        legacy.parent.mkdir(parents=True, exist_ok=True)
+        legacy.symlink_to(self.home / wiki.RULES)
+        self.setup_cli()
+        self.assertFalse(legacy.is_symlink())
+        current = self.home / ".gemini/config/rules/memory-rules.md"
+        self.assertTrue(current.is_symlink())
+        self.assertTrue(current.samefile(self.home / wiki.RULES))
+        legacy.write_text("user-owned")
+        self.setup_cli()
+        self.assertEqual(legacy.read_text(), "user-owned")
+        current.unlink()
+        current.write_text("custom")
+        with self.assertRaisesRegex(ValueError, "already in use"):
+            wiki.install_rules(self.home)
+        self.assertEqual(current.read_text(), "custom")
+
     def test_memory_rules_seeded_once_and_mounted_for_every_engine(self):
         self.setup_cli()
         rules = self.home / wiki.RULES
@@ -139,16 +157,17 @@ class GitWikiTest(test_runner._SwarmdHTTPTestBase):
         rules.write_text("---\ntrigger: always_on\n---\n\nEDITED-RULES\n")
         subprocess.run(self.cmd, check=True)
         self.assertIn("EDITED-RULES", rules.read_text())
-        for mount in [".gemini/config/plugins/%s-agentix/rules/MEMORY-RULES.md" % shared.MARKETPLACE, ".codex/rules/memory-rules.md"]:
+        for mount in [".gemini/config/rules/memory-rules.md", ".codex/rules/memory-rules.md"]:
             self.assertEqual((self.home / mount).resolve(), rules.resolve())
         prompt = codex_engine.codex_system_prompt(str(self.home))
         self.assertEqual(json.dumps(prompt).count("EDITED-RULES"), 1)
-        with mock.patch.object(runner, "CLAUDE_RULES_DIR", str(self.home / ".claude/rules")), \
+        with mock.patch.object(runner, "RULES_DIR", str(self.home / ".gemini/config/rules")), \
+                mock.patch.object(runner, "CLAUDE_RULES_DIR", str(self.home / ".claude/rules")), \
                 mock.patch.object(runner, "CODEX_RULES_DIR", str(self.home / ".codex/rules")):
             items = [it for it in runner._scan_ground_truth_rules() if it["_abs"] == str(rules.resolve())]
         self.assertEqual(len(items), 1)
         self.assertEqual(items[0]["key"], "file:" + wiki.RULES)
-        self.assertTrue({"codex"} <= set(items[0]["engines"]))
+        self.assertTrue({"codex", "gemini"} <= set(items[0]["engines"]))
 
     def test_app_edit_and_delete(self):
         self.setup_cli()

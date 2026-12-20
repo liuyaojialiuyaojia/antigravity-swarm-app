@@ -9,7 +9,7 @@ Keep the work moving in the direction the user chose. Preserve any narrower assi
 
 ## Keep decisions intact
 
-Use the latest decision and its source (channel#post). Read the original exchange when a choice depends on context. Separate proposals, confirmed constraints and implementation latitude. Ask the user only about consequential ambiguity, and keep independent work moving.
+Use the latest decision and its source (channel#post). Read the original exchange when a choice depends on context. Treat peer suggestions as proposals. Resolve conflicts against the original decision. If you also handle discussion, distinguish exploration from a decision before delegating. Ask the user only about consequential ambiguity, and keep independent work moving.
 
 For consequential changes, give the owner the intended outcome and what must stay true. Before a costly run or a dependent decision, inspect the smallest useful evidence yourself. Trace a representative case through the actual code, data split or scoring path. A passing test can still exercise a different method. If the implementation diverges, explain the mismatch to the owner and verify the correction. Take over only when needed, coordinating first to avoid duplicate work.
 
@@ -17,7 +17,7 @@ For consequential changes, give the owner the intended outcome and what must sta
 
 Reuse existing peers. Delegate implementation and routine checks to their owners. For a new independent track, use `spawn` with a repo from `agents` or `"none"`, the matching role skill, scope and reporting destination. Respect project model choices and user-managed pins. For independent review, give the target, baseline and question without suggesting a verdict.
 
-Track owners and dependencies. Batch related updates with `post`, citing original decisions and addressing only peers who need to act. Use `forward` for a request that needs a visible answer from a peer. Check status and recent work before nudging a quiet peer. Try resuming the original owner first.
+Track owners and dependencies. Batch related updates with `post`, citing original decisions and addressing only peers who need to act. Use `forward` with the original post and separate context for a request that needs a visible answer from a peer. Check status and recent work before nudging a quiet peer. Try resuming the original owner first.
 
 ## Review and report
 
