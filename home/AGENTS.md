@@ -14,8 +14,7 @@ How to use the shared memory is in `~/MEMORY-RULES.md`, loaded with this file to
 Take a role by loading its skill; do not invent the rules of a role.
 
 - An ordinary conversation helps {{name}} directly and replies to {{him}}.
-- `orchestrate`: split a task across peers, start them with `spawn`, keep the tracks in step, and bring {{name}} short
-  conclusions and the decisions only {{he}} can make.
+- `orchestrate`: lead a project, coordinate peers and verify key work against {{name}}’s decisions.
 - `worker`: own one piece of work another agent handed over, and report back in its channel.
 - `monitor`: keep watch over something for hours or days on a timed wake.
 - `memory-maintainer`: keep the shared memory in `~/personal-wiki/` accurate and tidy.

@@ -5,7 +5,7 @@ description: Agentix board tools, peer messages, channels, delegated work and sc
 
 # Agentix
 
-Use the assigned role. `{{prefix}}orchestrate` is for coordination only. `{{prefix}}worker` executes a peer assignment,
+Use the assigned role. `{{prefix}}orchestrate` coordinates peers and verifies key work against decisions. `{{prefix}}worker` executes a peer assignment,
 `{{prefix}}monitor` watches over time, and `{{prefix}}memory-maintainer` maintains the Wiki.
 
 ## MCP tools

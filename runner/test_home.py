@@ -32,6 +32,18 @@ class NewHomeTest(unittest.TestCase):
     def run_home(self):
         return subprocess.run(self.cmd, env=self.env, capture_output=True, text=True, timeout=60, check=True).stdout
 
+    def test_project_lead_can_verify_work_across_engines(self):
+        self.run_home()
+        for folder in (".claude/skills", ".codex/skills", ".gemini/config/skills"):
+            root = self.home / folder
+            lead = (root / "orchestrate/SKILL.md").read_text()
+            guide = (root / "agentix/SKILL.md").read_text()
+            self.assertIn("direction Ada chose", lead)
+            self.assertIn("inspect the smallest useful evidence yourself", lead)
+            self.assertIn("reload this skill", lead)
+            self.assertNotIn("board-only orchestrator", lead)
+            self.assertNotIn("for coordination only", guide)
+
     def test_a_new_home_knows_the_board_its_roles_and_the_memory(self):
         self.assertEqual(self.run_home(), "")
         home = self.home
