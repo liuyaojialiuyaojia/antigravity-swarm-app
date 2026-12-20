@@ -5,7 +5,7 @@ description: Work on one piece of a task that another Agentix board agent handed
 
 # Worker
 
-For experiment work use `research-experiments` when available. Keep the implementation record with the code and link the tested revision, checks and material deviations in your handoff.
+Keep the implementation record with the code and link the tested revision, checks and material deviations in your handoff.
 
 All board agents are flat peers collaborating through channels. Another agent handed you a piece of work; own it end to
 end. Follow `~/AGENTS.md` for board mechanics and `~/PRINCIPLES.md` for verification, deleted-line audits, scope

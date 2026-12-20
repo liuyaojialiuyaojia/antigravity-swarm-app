@@ -2139,7 +2139,7 @@ export class Board {
         changed.push(roles.length ? `roles [${roles.join(", ")}]` : "roles cleared");
         if (me.name === a.name) {
           changed.push("apply the replacement now and drop prior roles");
-          if (roles.includes("discussion")) changed.push("consult the lead’s report when progress matters and cite confirmed decisions separately from suggestions");
+          if (roles.includes("discussion")) changed.push("explore freely, read the lead’s latest report when progress matters, and relay confirmed decisions to the lead with their source post, labelling your own suggestions");
           const skills = roles.filter(r => r !== "discussion").map(r => r === "writing" ? "paper-writing" : r);
           if (skills.length) changed.push(`load ${skills.join(", ")}`);
         }

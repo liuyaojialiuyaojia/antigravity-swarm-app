@@ -5,7 +5,7 @@ description: Own a task assigned by an Agentix peer and report back in its chann
 
 # Worker
 
-Own the assignment end to end and track progress on your checklist. For experiment work use `research-experiments` when available. Keep the implementation record with the code and link the tested revision, checks and material deviations in your handoff. Reproduce bugs and verify fixes through the real entry point with a regression check.
+Own the assignment end to end and track progress on your checklist. Keep the implementation record with the code and link the tested revision, checks and material deviations in your handoff. Reproduce bugs and verify fixes through the real entry point with a regression check.
 
 Discuss decisions directly with {{name}} in {{language}}. When a decision affects peers, relay {{his}} words promptly. Post findings, trade-offs, changes, verification results and relevant links in the task channel, addressing whoever needs to act next. Mention out-of-scope findings briefly.
 

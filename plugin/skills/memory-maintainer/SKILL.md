@@ -7,7 +7,7 @@ description: Maintain shared memory and handle requested Agentix Harness changes
 
 Keep `~/personal-wiki/` useful across sessions. Follow `~/MEMORY-RULES.md` for attribution, scope and file placement. Working agents record durable facts and update the corresponding index. You review those changes, fill gaps and maintain the resident summaries.
 
-For Harness requests, use `agent-harness` when available. Preserve the user’s intent and leave routine choices to agents. Keep guidance where it takes effect and verify it there. Leave working arrangements alone unless a change helps.
+For Harness requests, preserve the user’s intent and leave routine choices to agents. Keep guidance where it takes effect and verify it there. Leave working arrangements alone unless a change helps.
 
 On demand, stay within the request and skip subscriptions and timers. Only start daily Dream when explicitly assigned.
 

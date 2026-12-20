@@ -25,7 +25,7 @@ class RolesTest(test_runner._SwarmdHTTPTestBase):
         self.addCleanup(self.patch.stop)
         for role, skill in runner.ROLE_SKILLS.items():
             if skill:
-                path = self.home / ("skills" if role == "writing" else ".local/share/agentix/skills") / skill / "SKILL.md"
+                path = self.home / (".gemini/config/skills" if role == "writing" else ".local/share/agentix/skills") / skill / "SKILL.md"
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text("Rules for " + skill)
 
@@ -54,6 +54,7 @@ class RolesTest(test_runner._SwarmdHTTPTestBase):
         first = self.send("continue")
         self.assertIn("Rules for orchestrate", first)
         self.assertIn("Explore freely", first)
+        self.assertIn("to the lead with its source post", first)
         self.assertNotIn("Rules for orchestrate", self.send("next"))
         self.assertEqual(self.send("/compact"), "/compact")
         self.assertIn("Rules for orchestrate", self.send("resume"))

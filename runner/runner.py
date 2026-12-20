@@ -2319,6 +2319,8 @@ def strip_coordinator_prompt(text):
 # Accept only known roles. No role data from the network is used as a path.
 ROLE_SKILLS = {"orchestrate": "orchestrate", "worker": "worker", "monitor": "monitor",
                "writing": "paper-writing", "memory-maintainer": "memory-maintainer", "discussion": None}
+# Rendered role skills first, then the folders engines already read for installed skills.
+ROLE_SKILL_ROOTS = (".local/share/agentix/skills", ".claude/skills", ".codex/skills", ".gemini/config/skills")
 
 
 def checked_roles(value):
@@ -2335,17 +2337,19 @@ def role_block(roles, include_skills):
     for role in roles:
         skill = ROLE_SKILLS[role]
         if role == "discussion":
-            lines.append("Explore freely. Consult the lead’s latest report when progress affects your advice. Cite the source when relaying a decision and label your own suggestions.")
+            lines.append("Explore freely. Read the lead’s latest report when progress affects your advice. Relay a confirmed decision to the lead with its source post and label your own suggestions.")
             continue
         if role == "memory-maintainer":
             lines.append("On demand only unless explicitly assigned daily Dream.")
         if not include_skills:
             continue
-        root = Path(HOME) / ("skills" if skill == "paper-writing" else ".local/share/agentix/skills")
-        try:
-            body = (root / skill / "SKILL.md").read_text(encoding="utf-8")
-        except (OSError, UnicodeError):
-            body = ""
+        body = ""
+        for root in ROLE_SKILL_ROOTS:
+            try:
+                body = (Path(HOME) / root / skill / "SKILL.md").read_text(encoding="utf-8")
+                break
+            except (OSError, UnicodeError):
+                continue
         if not body.strip() or len(body) > 24000 or "</agentix-roles>" in body:
             lines.append("Load the " + skill + " skill if available.")
         else:
