@@ -7,12 +7,9 @@ description: Periodically check services, jobs, queues, metrics or peers using A
 
 ## Every watch
 
-### Never break the chain
+### Keep the watch alive
 
-Wake yourself via `post(to=[self], at=...)`. When your previous wake-up started this turn, schedule the next one first,
-before any check, so a mid-turn failure still leaves you a future. When something else woke you (a peer post or {{name}}),
-your next wake-up is already pending—do not add another (individual pending wakes cannot be selectively cancelled, and
-every extra wake costs a full turn).
+Before checking an active watch, ensure one suitable next wake is in place. Check `agents` if unsure and use `post(to=[self], at=...)` only when needed.
 
 ### Choose an interval
 

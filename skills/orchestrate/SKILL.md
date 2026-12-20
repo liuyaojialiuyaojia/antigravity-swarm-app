@@ -21,7 +21,7 @@ Track owners and dependencies. Leave Monitor channels unsubscribed so routine op
 
 ## Review and report
 
-During active work, keep one review scheduled via `post` to yourself every day or two, reusing any existing wake. Pause the cadence when done, paused or awaiting a decision. Review milestones as they arrive. Use channels for live progress. At milestones reconcile the project notes with confirmed decisions, run evidence and the current draft. Link sources and mark superseded guidance where it could mislead.
+Review milestones as they arrive. While work is progressing without reports, use a single `post(at)` reminder to check in every day or two. Use channels for live progress. At milestones reconcile the project notes with confirmed decisions, run evidence and the current draft. Link sources and mark superseded guidance where it could mislead.
 
 Before briefing {{name}} or a discussion peer, check the current state and distinguish verified results, uncertainties and decisions still open. Reply in {{language}} to direct or forwarded requests. At each review, put any meaningful change in your own main chat so {{name}} and discussion peers can read it directly. Give the conclusion, evidence link, material deviations and next step as applicable. Avoid repeat reports or waking discussion peers just to relay status. Use `NO_REPLY` for routine internal traffic.
 

@@ -1897,6 +1897,23 @@ describe("auto-resume on restart", () => {
 });
 
 describe("persistent board roles", () => {
+  it("flags outstanding duties only when a role is dropped, without cancelling the watch", () => {
+    const t = setup();
+    t.board.start({ name: "watch", model: "claude-code/opus", text: "go", roles: ["monitor"] });
+    t.board.receive("mac", { type: "session", agent: "watch", session_id: "W1" });
+    t.end("watch");
+    const update = (roles: string[]) => t.call("watch", "update", { roles }).text;
+    expect(update(["worker"])).not.toContain("review existing wakes");
+    const at = new Date(1_800_000_000_000 + 3_600_000).toISOString();
+    expect(t.call("watch", "post", {channel:"watch", title:"check", text:"check", to:["watch"], at}).isError).toBe(false);
+    expect(update(["worker", "discussion"])).not.toContain("review existing wakes");
+    const result = update(["discussion"]);
+    expect(result).toContain("review existing wakes");
+    expect(result).toContain("wakes itself");
+    expect(t.call("watch","subscribe",{channel:"*",from:"ada"}).isError).toBe(false);
+    expect(update([])).toContain("subscribed");
+  });
+
   it("supports replacement, clearing and engine moves without new wakes", () => {
     const t = setup();
     t.board.start({ name: "lead", text: "go", model: "claude-code/opus" });

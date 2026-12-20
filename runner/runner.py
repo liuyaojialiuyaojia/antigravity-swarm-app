@@ -2335,7 +2335,7 @@ def role_block(roles, include_skills):
     for role in roles:
         skill = ROLE_SKILLS[role]
         if role == "discussion":
-            lines.append("Explore freely. Check the lead's latest report before advising. Pass confirmed decisions with source posts, separating proposals.")
+            lines.append("Explore freely. Consult the lead’s latest report when progress affects your advice. Cite the source when relaying a decision and label your own suggestions.")
             continue
         if role == "memory-maintainer":
             lines.append("On demand only unless explicitly assigned daily Dream.")

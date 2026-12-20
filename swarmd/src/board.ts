@@ -2139,7 +2139,7 @@ export class Board {
         changed.push(roles.length ? `roles [${roles.join(", ")}]` : "roles cleared");
         if (me.name === a.name) {
           changed.push("apply the replacement now and drop prior roles");
-          if (roles.includes("discussion")) changed.push("explore freely, check the lead’s latest report and relay confirmed decisions with sources");
+          if (roles.includes("discussion")) changed.push("consult the lead’s report when progress matters and cite confirmed decisions separately from suggestions");
           const skills = roles.filter(r => r !== "discussion").map(r => r === "writing" ? "paper-writing" : r);
           if (skills.length) changed.push(`load ${skills.join(", ")}`);
         }
@@ -2168,6 +2168,11 @@ export class Board {
 
       const killed = args.kill === true || args.kill === "true";
       const stopped = args.stop === true || args.stop === "true";
+      if (roles && !killed && roleFields(a).roles?.some(r => !roles.includes(r))) {
+        const wakes = this.one("SELECT count(*) AS n FROM later WHERE sender = ?", a.name)?.n;
+        if (Number(wakes) || this.subsOf(a.name).length)
+          changed.push("review existing wakes and subscriptions for work that still needs coverage");
+      }
       if (killed) {
         const res = this.kill(a);
         changed.push(`killed (cleared ${res.cleared.subs} sub(s), ${res.cleared.later} scheduled wake(s), ${res.cleared.inbox} queued inbox item(s))`);
