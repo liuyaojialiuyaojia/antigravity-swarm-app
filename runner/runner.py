@@ -15659,6 +15659,7 @@ def main():
         r2state.start(STORE, register_signal=False)
         link.start()
         shared.start()
+        wiki.start_sync(Path(HOME), log)
         link_board_skills()  # again before every session, as the library may change on another machine
         threading.Thread(target=_claude_oauth_keepalive, daemon=True, name="claude-oauth-keepalive").start()
         if os.path.exists(os.path.join(HOME, ".config", "agentix", "runner.key")):

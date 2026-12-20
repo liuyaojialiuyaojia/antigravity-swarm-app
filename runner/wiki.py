@@ -23,6 +23,72 @@ ORIGIN = getattr(shared.personal, "WIKI_ORIGIN", "")  # where the Wiki is cloned
 WRITE_LOCK = threading.Lock()
 
 
+SYNC_STATE = "disabled"
+
+
+def sync_once(root):
+    """Refresh only a consenting, clean main clone. Never push or stash."""
+    if root.is_symlink() or not (root / ".git").is_dir():
+        return "disabled"
+
+    def run(*args, optional=False):
+        result = subprocess.run(["git", *args], cwd=root, capture_output=True, timeout=25,
+                                env={**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_ASKPASS": "false"})
+        if result.returncode and not (optional and result.returncode == 1):
+            raise ValueError("Wiki Git operation failed: " + args[0])
+        return result.stdout.strip()
+
+    def guard():
+        if run("config", "--local", "--bool", "--get", "agentix.wikiSync", optional=True) != b"true":
+            return "disabled"
+        if run("branch", "--show-current") != b"main" or run("rev-parse", "--symbolic-full-name", "@{u}") != b"refs/remotes/origin/main":
+            return "unexpected branch"
+        if any((root / ".git" / p).exists() for p in (
+                "rebase-merge", "rebase-apply", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "index.lock")):
+            return "busy"
+        if run("status", "--porcelain", "--untracked-files=all"):
+            return "local edits"
+
+    try:
+        reason = guard()
+        if reason:
+            return reason
+        before = run("rev-parse", "HEAD")
+        run("fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "origin",
+            "refs/heads/main:refs/remotes/origin/main")
+        with WRITE_LOCK:
+            reason = guard()
+            if reason or before != run("rev-parse", "HEAD"):
+                return reason or "changed during fetch"
+            target = run("rev-parse", "refs/remotes/origin/main").decode("ascii")
+            if before.decode("ascii") == target:
+                return "current"
+            if run("rev-list", "--max-count=1", "HEAD", "--not", target):
+                return "local commits or divergence"
+            run("merge", "--ff-only", "--no-autostash", "--no-overwrite-ignore", target)
+            return "current"
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return "sync failed"
+
+
+def start_sync(home, log, interval=300):
+    def refresh():
+        global SYNC_STATE
+        delay = threading.Event()
+        while True:
+            state = sync_once(home / "personal-wiki")
+            if state != SYNC_STATE:
+                log("Wiki sync:", state)
+                SYNC_STATE = state
+            if state == "disabled":
+                return
+            delay.wait(interval)
+
+    thread = threading.Thread(target=refresh, daemon=True, name="wiki-sync")
+    thread.start()
+    return thread
+
+
 class Conflict(Exception):
     pass
 
@@ -183,7 +249,7 @@ def setup(home, origin, cold, person=None):
             raise ValueError("Unexpected Wiki origin")
         if not os.access(root, os.W_OK):
             raise ValueError("Wiki is read-only")
-        # No automatic pull or reset. The maintainer reconciles changes in this shared working tree.
+        # Startup stays local. Optional upstream refresh runs separately.
         resident_files(home, "claude")  # Verify all sources and the visibility policy before cutover.
         for index, name in enumerate(RESIDENT):
             rule = f"wiki-{index}-{name}"
@@ -350,7 +416,7 @@ console.log(JSON.stringify(build(commits, files, day(new Date().toISOString()), 
             raise ValueError("Git Wiki timeline failed: " + proc.stderr[-300:])
         return json.loads(proc.stdout)
     if action == "status":
-        return {"mode": "git", "head": git(root, "rev-parse", "HEAD").strip(),
+        return {"mode": "git", "sync": SYNC_STATE, "head": git(root, "rev-parse", "HEAD").strip(),
                 "dirty": bool(git(root, "status", "--porcelain")), "runner": None}
     if action == "dream":
         raise ValueError("Ask the memory-maintainer agent to run Dream")

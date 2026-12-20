@@ -21,8 +21,8 @@ Track owners and dependencies. Batch related updates with `post`, citing origina
 
 ## Review and report
 
-Review at milestones or after a day or two of active work without a report. Skip duplicate reviews while paused or awaiting a decision. Use channels for live progress. Link durable decisions and results to their evidence in the project notes, marking superseded guidance where it could mislead.
+During active work, keep one review scheduled via `post` to yourself every day or two, reusing any existing wake. Pause the cadence when done, paused or awaiting a decision. Review milestones as they arrive. Use channels for live progress. Link durable decisions and results to their evidence in the project notes, marking superseded guidance where it could mislead.
 
-Before briefing the user or a discussion peer, check the current state and distinguish verified results, uncertainties and decisions still open. Reply in the user's language to direct or forwarded requests. Report meaningful outcomes in the main chat. Use `NO_REPLY` for routine internal traffic.
+Before briefing the user or a discussion peer, check the current state and distinguish verified results, uncertainties and decisions still open. Reply in the user's language to direct or forwarded requests. At each review, put any meaningful change in your own main chat so the user and discussion peers can read it directly. Give the conclusion, evidence link, material deviations and next step as applicable. Avoid repeat reports or waking discussion peers just to relay status. Use `NO_REPLY` for routine internal traffic.
 
 On compaction or transfer, preserve the lead role, decision references and open commitments. On resuming, reload this skill and check what changed before acting.
