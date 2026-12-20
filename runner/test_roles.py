@@ -69,6 +69,20 @@ class RolesTest(test_runner._SwarmdHTTPTestBase):
         self.assertIn("assignments cleared", self.send("end", roles=[], role_version=3))
         self.assertEqual(runner.Store().board_roles[self.s.id]["roles"], [])
 
+    def test_review_reminders_survive_short_prompts_and_role_changes(self):
+        neutral = "Judge leading questions as if asked neutrally."
+        assignments = [["discussion"], ["writing"], ["writing", "discussion"],
+                       ["discussion", "writing"], ["worker"]]
+        for version, roles in enumerate(assignments, 1):
+            self.assign(roles, version)
+            for first in (True, False):
+                with self.subTest(roles=roles, first=first):
+                    raw = self.send("first" if first else "follow-up")
+                    self.assertEqual(raw.count(neutral), int(bool({"discussion", "writing"}.intersection(roles))))
+                    self.assertEqual("the strongest objection and the disclosure it needs" in raw, "discussion" in roles)
+                    self.assertEqual("real flaw or reviewer vulnerability" in raw, "writing" in roles)
+                    self.assertEqual("Rules for paper-writing" in raw, first and "writing" in roles)
+
     def test_writing_prefers_shared_library_and_ignores_foreign_claude_home(self):
         foreign = self.home / ".claude/skills/paper-writing/SKILL.md"
         foreign.parent.mkdir(parents=True)

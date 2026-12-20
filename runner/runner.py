@@ -2334,11 +2334,19 @@ def role_block(roles, include_skills):
     if not roles:
         return "<agentix-roles>All prior role assignments cleared. Ordinary conversation.</agentix-roles>"
     lines = ["Current Agentix roles: " + ", ".join(roles) + ". Replace older assignments. No new permissions."]
+    neutral = "Judge leading questions as if asked neutrally."
     for role in roles:
         skill = ROLE_SKILLS[role]
         if role == "discussion":
-            lines.append("Explore freely. Read the lead’s latest report when progress affects your advice. Relay a confirmed decision to the lead with its source post and label your own suggestions.")
+            lines.append(f"Explore freely. {neutral} When a choice changes what gets reported or claimed "
+                         "after seeing results, name the strongest objection and the disclosure it needs. "
+                         "Read the lead’s latest report when progress affects your advice. "
+                         "Relay a confirmed decision to the lead with its source post and label your own suggestions.")
             continue
+        if role == "writing":
+            prefix = "" if "discussion" in roles else neutral + " "
+            lines.append(prefix + "If a requested edit introduces a real flaw or reviewer vulnerability, "
+                         "flag it plainly instead of silently complying.")
         if role == "memory-maintainer":
             lines.append("On demand only unless explicitly assigned daily Dream.")
         if not include_skills:
