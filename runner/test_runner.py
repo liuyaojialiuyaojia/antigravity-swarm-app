@@ -8603,13 +8603,3 @@ class LiveTailDuplicateRegressionTest(unittest.TestCase):
         self.assertEqual([m for m, _ in calls], ["session/close", "session/load", "session/close", "session/load"])
         self.assertEqual(sleep_mock.call_args_list, [mock.call(2.0), mock.call(4.0)])
         self.assertEqual(res1, {"sessionId": "sid-1", "models": {"currentModelId": "m2"}})
-
-
-
-
-
-
-
-
-
-

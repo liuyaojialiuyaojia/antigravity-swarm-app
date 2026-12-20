@@ -32,6 +32,15 @@ class NewHomeTest(unittest.TestCase):
     def run_home(self):
         return subprocess.run(self.cmd, env=self.env, capture_output=True, text=True, timeout=60, check=True).stdout
 
+    def test_config_dir_leaves_default_claude_home_alone(self):
+        from unittest import mock
+        import home
+        with mock.patch.object(home.accounts, "accounts_for", return_value=[object()]), \
+                mock.patch.object(home.accounts, "to_legacy_claude", return_value={"config_dir":"private"}):
+            home.install(self.home, home.person_of(), wiki_on=False)
+        self.assertFalse((self.home / ".claude").exists())
+        self.assertTrue((self.home / ".codex/skills/worker/SKILL.md").is_file())
+
     def test_project_lead_can_verify_work_across_engines(self):
         self.run_home()
         for folder in (".claude/skills", ".codex/skills", ".gemini/config/skills"):

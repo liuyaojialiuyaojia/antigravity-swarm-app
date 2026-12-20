@@ -16,6 +16,7 @@ import re
 import shutil
 from pathlib import Path
 
+import accounts
 import render
 import wiki
 
@@ -66,11 +67,17 @@ def install(home, person, notes=None, wiki_on=True, skills_on=True):
             wiki.atomic_text(own, text)
         for mount in mounts:
             link(home / mount, own, notes)
+    # A shared host may reserve the default Claude home for another user.
+    # The runner links config-dir accounts inside their own homes.
+    folders = SKILL_DIRS
+    claude = accounts.accounts_for("claude-code", home=str(home))
+    if claude and all(accounts.to_legacy_claude(a).get("config_dir") for a in claude):
+        folders = tuple(f for f in folders if f != ".claude/skills")
     rendered = home / ".local/share/agentix/skills"
     for skill in sorted(p for p in SKILLS.iterdir() if (p / "SKILL.md").is_file()):
         role = skill.name in ROLES
         if (role and not skills_on) or (not wiki_on and skill.name == "memory-maintainer"):
-            for folder in SKILL_DIRS:
+            for folder in folders:
                 mount = home / folder / skill.name
                 if mount.is_symlink() and mount.readlink() == rendered / skill.name:
                     mount.unlink()
@@ -81,7 +88,7 @@ def install(home, person, notes=None, wiki_on=True, skills_on=True):
         shutil.copytree(skill, out, ignore=shutil.ignore_patterns("__pycache__"))
         out_skill = out / "SKILL.md"
         out_skill.write_text(render.render(out_skill.read_text(encoding="utf8"), person), encoding="utf8")
-        for folder in SKILL_DIRS:
+        for folder in folders:
             link(home / folder / skill.name, out, notes)
     if wiki_on:
         wiki.setup(home, "", False, person)
