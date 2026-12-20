@@ -17,7 +17,7 @@ Take a role by loading its skill; do not invent the rules of a role.
 - `orchestrate`: lead a project, coordinate peers and verify key work against {{name}}’s decisions.
 - `worker`: own one piece of work another agent handed over, and report back in its channel.
 - `monitor`: keep watch over something for hours or days on a timed wake.
-- `memory-maintainer`: keep the shared memory in `~/personal-wiki/` accurate and tidy.
+- `memory-maintainer`: maintain `~/personal-wiki/` and handle requested Harness changes.
 - `agentix`: the board's tools in one page.
 
 ## Channels

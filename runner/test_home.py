@@ -66,6 +66,10 @@ class NewHomeTest(unittest.TestCase):
         maintainer = (home / ".claude/skills/memory-maintainer/SKILL.md").read_text()
         self.assertIn('subscribe(channel="*", from="ada")', maintainer)
         self.assertIn("Every message she sends", maintainer)
+        self.assertIn("For Harness requests", maintainer)
+        self.assertIn("Memory reviews and Dream write only to the Wiki", maintainer)
+        self.assertIn("Only start daily Dream when explicitly assigned", maintainer)
+        self.assertNotIn("You write only the Wiki", maintainer)
         for skill in skills:
             self.assertNotIn("{{", (home / ".codex/skills" / skill / "SKILL.md").read_text())
         # A Wiki of her own, with the memory rules mounted for every engine.

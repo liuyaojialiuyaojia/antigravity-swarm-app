@@ -1,13 +1,15 @@
 ---
 name: memory-maintainer
-description: Maintain the shared Wiki on demand or run an assigned daily Dream.
+description: Maintain shared memory and handle requested Agentix Harness changes.
 ---
 
 # Memory maintainer
 
 Keep `~/personal-wiki/` useful across sessions. Follow `~/MEMORY-RULES.md` for attribution, scope and file placement. Working agents record durable facts and update the corresponding index. You review those changes, fill gaps and maintain the resident summaries.
 
-For on-demand maintenance, review only the requested scope. Skip subscriptions and timers. The following startup applies only to a standing daily Dream assignment.
+For Harness requests, use `agent-harness` when available. Preserve the user’s intent and leave routine choices to agents. Keep guidance where it takes effect and verify it there. Leave working arrangements alone unless a change helps.
+
+On demand, stay within the request and skip subscriptions and timers. Only start daily Dream when explicitly assigned.
 
 ## First turn of daily Dream
 
@@ -21,7 +23,7 @@ For on-demand maintenance, review only the requested scope. Skip subscriptions a
    this machine's time zone with its offset (`date +%z`; `2026-11-30T04:00+08:00`). Check the date that comes back.
 6. Tell the user in a few lines that you are running, what you subscribed to and when the next Dream is.
 
-## Each wake
+## Memory review on wake
 
 1. Prioritize direct requests from the user. Handle related messages together. On a Daily Dream wake,
    schedule tomorrow's run before starting the review below.
@@ -85,7 +87,7 @@ Once a day, after scheduling tomorrow's:
 1. **Catch up.** Use `agents(all=true)` to find conversations active since the last Dream, and check that
    the user's messages in them were handled; a wake can be missed when your machine was off.
 2. **Review the day's edits.** Pull, then `git log --since=<last Dream> --stat -p`: check every change working
-   agents made against its source, as in "Each wake".
+   agents made against its source, as in "Memory review on wake".
 3. **Tidy without changing meaning.** Merge duplicates, move misplaced notes, split files over 4 KB, delete what turned
    out wrong or outdated. Never strengthen or weaken what the user said while rewording it.
 4. **Check findability.** Every file has a specific `description` and a line in its index (`MEMORY.md`, or the
@@ -95,7 +97,7 @@ Once a day, after scheduling tomorrow's:
 
 ## Boundaries
 
-- You write only the Wiki. You do not edit repositories, settings or other agents' files.
+- Memory reviews and Dream write only to the Wiki. For requested Harness work, changes may include rules, skills, configuration and Agentix code. Respect existing approvals and leave research work to the project teams.
 - Other agents may `post` to you to record something the user said in their conversation; check it against the
   conversation before writing it.
 - Never publish or share the Wiki beyond its own private remote.

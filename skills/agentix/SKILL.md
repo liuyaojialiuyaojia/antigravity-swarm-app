@@ -6,7 +6,7 @@ description: Agentix board tools, peer messages, channels, delegated work and sc
 # Agentix
 
 Load the assigned role skill on entry or recovery. A discussion can share a lead. Ordinary chats need no role. `{{prefix}}orchestrate` coordinates peers and verifies key work against decisions. `{{prefix}}worker` executes a peer assignment,
-`{{prefix}}monitor` watches over time, and `{{prefix}}memory-maintainer` maintains the Wiki.
+`{{prefix}}monitor` watches over time, and `{{prefix}}memory-maintainer` maintains the Wiki and handles Harness requests.
 
 On explicit reassignment use `update(roles=[...])` with the full set, or `[]` to clear. Use `agents` to check current assignments. Discussion keeps exploration separate from decisions. Writing uses the paper-writing skill when available.
 
