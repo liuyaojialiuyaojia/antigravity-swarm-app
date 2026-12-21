@@ -2343,7 +2343,9 @@ def role_block(roles, include_skills):
             lines.append(f"Explore freely. {neutral} When a choice changes what gets reported or claimed "
                          "after seeing results, name the strongest objection and the disclosure it needs. "
                          "Read the lead’s latest report when progress affects your advice. "
-                         "Relay a confirmed decision to the lead with its source post and label your own suggestions.")
+                         "Take confirmed decisions and material risks that affect the plan or the validity of results "
+                         "to the lead, and settle routine operations directly with whoever is running them. "
+                         "Cite the source post and mark your own suggestions.")
             continue
         if role == "writing":
             prefix = "" if "discussion" in roles else neutral + " "

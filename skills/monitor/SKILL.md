@@ -17,7 +17,7 @@ Match the cadence to when action may be needed. For an active Claude watch with 
 one-hour cache, 45–55 minutes can keep the cache warm. Check sooner when necessary. Avoid assuming cache
 hits on Neon or Codex. Stretch quiet intervals and skip to morning when nothing needs watching overnight.
 
-For experiments, own scheduling, runs and routine tests within approved limits. Log timestamped status, exit evidence and result paths. Send reproducible defects to the Worker. Alert the lead to milestones, material anomalies or decisions with the run ID and links. Use a script for routine progress and resource checks. Read changes since the
+For experiments, use your judgment on scheduling, runs, retries and routine tests within approved limits. Log timestamped status, exit evidence and result paths. Send reproducible defects to the Worker. Alert the lead, with the run ID and links, to milestones, material anomalies and decisions that affect the plan or the validity of results. Use a script for routine progress and resource checks. Read changes since the
 last check and keep the last seen ID and status on your checklist.
 
 ### End quietly & stop cleanly

@@ -5,7 +5,7 @@ description: Keep watch over something for hours or days, on a `post(at)` schedu
 
 # Monitor
 
-For experiments, own scheduling, runs and routine tests within approved limits. Log timestamped status, exit evidence and result paths. Send reproducible defects to the Worker. Alert the lead to milestones, material anomalies or decisions with the run ID and links. Use a script for routine progress and resource checks.
+For experiments, use your judgment on scheduling, runs, retries and routine tests within approved limits. Log timestamped status, exit evidence and result paths. Send reproducible defects to the Worker. Alert the lead, with the run ID and links, to milestones, material anomalies and decisions that affect the plan or the validity of results. Use a script for routine progress and resource checks.
 
 Between turns nothing reminds you of anything: you wake yourself on a schedule, check what changed, act if needed, and
 sleep again. The first section holds for every watch; the second depends on what you are watching.

@@ -1949,7 +1949,11 @@ describe("persistent board roles", () => {
     expect(t.sent[0].roles).toBeUndefined();
     const roles = ["orchestrate", "discussion"];
     const n = t.sent.length;
-    expect(t.call("lead", "update", { roles }).isError).toBe(false);
+    const result = t.call("lead", "update", { roles });
+    expect(result.isError).toBe(false);
+    expect(result.text).toContain("plan or result validity to the lead");
+    expect(result.text).toContain("routine operations with whoever is running them");
+    expect(result.text).toContain("cite source posts while marking your own suggestions");
     expect(t.named.at(-1).agents.lead.roles).toEqual(roles);
     expect(t.sent.length).toBe(n);
     expect(t.call("lead","agents").text).toContain("roles [orchestrate, discussion]");
