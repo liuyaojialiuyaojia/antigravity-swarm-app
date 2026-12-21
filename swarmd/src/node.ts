@@ -140,6 +140,8 @@ function sqlOver(db: any) {
 export function hostState(db: any, getHub: () => Pick<Hub, "alarm" | "webSocketMessage" | "webSocketClose">) {
   const sql = sqlOver(db);
   db.exec("CREATE TABLE IF NOT EXISTS host_alarm (id INTEGER PRIMARY KEY CHECK (id = 1), at INTEGER NOT NULL)");
+  // A remote close drops the live entry before Hub handles the event.
+  const socketTags = new WeakMap<PairEnd, string[]>();
   const sockets: { ws: PairEnd; tags: string[]; pong: Date | null }[] = [];
   let auto: { request: string; response: string } | null = null;
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -187,6 +189,7 @@ export function hostState(db: any, getHub: () => Pick<Hub, "alarm" | "webSocketM
     acceptWebSocket(ws: PairEnd, tags: string[] = []) {
       const entry = { ws, tags, pong: null as Date | null };
       sockets.push(entry);
+      socketTags.set(ws, tags);
       ws.onMessage = (data) => {
         if (auto && data === auto.request) {
           entry.pong = new Date();
@@ -210,7 +213,7 @@ export function hostState(db: any, getHub: () => Pick<Hub, "alarm" | "webSocketM
     getWebSockets(tag?: string) {
       return sockets.filter((s) => s.ws.readyState === OPEN && (!tag || s.tags.includes(tag))).map((s) => s.ws);
     },
-    getTags(ws: PairEnd) { return sockets.find((s) => s.ws === ws)?.tags ?? []; },
+    getTags(ws: PairEnd) { return socketTags.get(ws) ?? []; },
     getWebSocketAutoResponseTimestamp(ws: PairEnd) { return sockets.find((s) => s.ws === ws)?.pong ?? null; },
     waitUntil(promise: Promise<unknown>) { promise.catch((e) => console.error("waitUntil failed", e)); },
     /** Host only: stop the alarm timer before the database closes. */

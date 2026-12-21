@@ -276,6 +276,7 @@ class Link:
     def __init__(self, machine):
         self.machine = machine
         self.socket = None
+        self.mcp_failed = None  # latest local snapshot, never replay stale transitions
         self.backlog = []  # messages for swarmd written while it was unreachable
         self.turns = {}  # agent -> Turn
         self.handing_off = False
@@ -419,6 +420,8 @@ class Link:
             board = ask("GET", "/v1/board")
         except Exception:
             return []
+        if "mcp_failed" in board:
+            self.mcp_failed = board["mcp_failed"]
         ours = {turn.session_id for turn in list(self.turns.values())}
         for sid in board.get("working") or []:
             if sid not in ours and sid not in self.own:
@@ -432,7 +435,8 @@ class Link:
             self._adopt_working(loop)
         # A Linux machine is a server that stays on; a Mac is a laptop that sleeps, restarts and moves between networks.
         # swarmd makes a server the main machine when one is connected.
-        return {"type": "hello", "home": "~", "engines": self.offered, "busy": sorted(self.turns), "own": sorted(self.own),
+        return {"type": "hello", "home": "~", "engines": self.offered,
+                **({"mcp_failed": self.mcp_failed} if self.mcp_failed is not None else {}), "busy": sorted(self.turns), "own": sorted(self.own),
                 "always_on": sys.platform.startswith("linux"), "default": INSTANCE == "default",
                 "on_demand": INSTANCE == "on_demand"}
 
@@ -521,7 +525,13 @@ class Link:
     async def _send(self):
         socket = self.socket
         pinged = time.monotonic()
+        reported, refreshed = None, 0.0
         while not self._halted():
+            # The first snapshot can precede registration of a newly created session.
+            if self.mcp_failed is not None and (self.mcp_failed != reported or
+                                                (self.mcp_failed and time.monotonic() - refreshed >= 60)):
+                reported, refreshed = self.mcp_failed, time.monotonic()
+                await socket.send(json.dumps({"type": "mcp_health", "mcp_failed": reported}))
             while self.backlog:
                 if self._halted():
                     return
@@ -796,6 +806,9 @@ class Link:
                 continue
             if self._halted():
                 return
+            if "mcp_failed" in board and board["mcp_failed"] != self.mcp_failed:
+                self.mcp_failed = board["mcp_failed"]
+                loop.call_soon_threadsafe(self.wake.set)
             working = board["working"]
             for sid, title in board.get("titles", {}).items():
                 if titles.get(sid) != title:

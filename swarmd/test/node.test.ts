@@ -43,6 +43,41 @@ describe("swarmd on Node", () => {
     }
   });
 
+  it("retains runner identity on a real WebSocket close and clears the incident on hello", async () => {
+    const data = tmp();
+    const host = start({ port: 0, host: "127.0.0.1", data, token: "tok" });
+    await new Promise(r => host.server.once("listening", r));
+    const db = new DatabaseSync(path.join(data, "hub.db"));
+    const rows = () => db.prepare("SELECT machine, session FROM runner_issues").all();
+    const connect = async () => {
+      const ws = new WebSocket("ws://127.0.0.1:" + (host.server.address() as any).port + "/exec/lab",
+        {headers: {Authorization:"Bearer tok"}});
+      await new Promise((r,j) => {ws.once("open",r); ws.once("error",j);});
+      ws.send(JSON.stringify({ type:"hello", home:"~", busy:[], engines:{}, mcp_failed:[] }));
+      ws.send("ping");
+      await new Promise<void>(r => ws.on("message", data => { if (String(data) === "pong") r(); }));
+      return ws;
+    };
+    try {
+      const runner = await connect();
+      db.prepare("INSERT INTO agents(name,token,channel,machine,cwd,engine,model,session_id,delivered,created,roles) VALUES (?,?,?,?,?,?,?,?,?,?,?)")
+        .run("worker","test","worker","lab","~","antigravity","test","sid",0,1,'["worker"]');
+      runner.terminate();
+      await expect.poll(rows).toEqual([{machine:"lab",session:""}]);
+      const next = await connect();
+      expect(rows()).toEqual([]);
+      next.send(JSON.stringify({type:"mcp_health",mcp_failed:["sid"]}));
+      await expect.poll(rows).toEqual([{machine:"lab",session:"sid"}]);
+      next.send(JSON.stringify({type:"mcp_health",mcp_failed:[]}));
+      await expect.poll(rows).toEqual([]);
+      next.close();
+      await new Promise(r => next.once("close", r));
+    } finally {
+      db.close();
+      await host.close();
+    }
+  });
+
   it("keeps its alarm across a restart of the process", async () => {
     const file = path.join(tmp(), "hub.db");
     const fired: number[] = [];

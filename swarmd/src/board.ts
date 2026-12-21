@@ -65,6 +65,9 @@ const RECENT_ACTIVE_MS = 7 * 86400_000;
 export const READ_POST_CHARS = 3_000;
 export const READ_TOTAL_CHARS = 24_000;
 const SYSTEM = "agentix";
+const TEAM_DELAY = 3 * 60_000;
+const DESK_DELAY = 15 * 60_000;
+const STABLE_FOR = 60_000;
 const NO_REPLY_RE = /^[\s`*_]*NO_REPLY/;
 /** Cap non-user subscription wakes per (agent, channel, sender) within a short window to break ping-pong loops. */
 const SUB_LOOP_MAX = 8;
@@ -111,6 +114,10 @@ CREATE TABLE IF NOT EXISTS later (id INTEGER PRIMARY KEY AUTOINCREMENT, sender T
 -- Conversations an agent left by moving, and the agent they belonged to. The row maps a retired conversation id
 -- back to the agent that wrote it (app-bugs#114) and prevents late calls from re-adopting retired sessions.
 CREATE TABLE IF NOT EXISTS retired (session TEXT PRIMARY KEY, machine TEXT NOT NULL, at INTEGER NOT NULL, agent TEXT);
+CREATE TABLE IF NOT EXISTS runner_issues (
+  machine TEXT NOT NULL, session TEXT NOT NULL, started INTEGER NOT NULL,
+  stage INTEGER NOT NULL DEFAULT 0, notified TEXT NOT NULL DEFAULT '[]', recovered INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (machine, session));
 CREATE TABLE IF NOT EXISTS machines (name TEXT PRIMARY KEY, home TEXT NOT NULL, engines TEXT NOT NULL, seen INTEGER NOT NULL, is_default INTEGER NOT NULL DEFAULT 0);
 `;
 
@@ -191,6 +198,12 @@ export class Board {
 
   constructor(private sql: Sql, private link: Link, private now: () => number = Date.now) {
     sql.exec(SCHEMA);
+    // Targeted health notices must not also wake wildcard subscribers before escalation.
+    try { sql.exec("SELECT direct_only FROM posts LIMIT 0"); }
+    catch (e) {
+      if (!/no such column: direct_only/i.test(String(e))) throw e;
+      sql.exec("ALTER TABLE posts ADD COLUMN direct_only INTEGER NOT NULL DEFAULT 0");
+    }
     // NULL means never assigned. [] explicitly retires any role in the old history.
     try { sql.exec("SELECT roles FROM agents LIMIT 0"); }
     catch (e) {
@@ -717,20 +730,20 @@ export class Board {
 
   /** Appends a post and wakes whoever it is addressed to, and whoever subscribes to it. An @name in the text
    *  calls nobody. Returns its number in the channel, each addressee's state before waking, and any subscribers woken. */
-  post(sender: string, channel: string, title: string, text: string, to: string[], self = false, cited?: { cite: string; citeRef: string }): { seq: number; to?: Record<string, string>; sub?: string[] } {
+  post(sender: string, channel: string, title: string, text: string, to: string[], self = false, cited?: { cite: string; citeRef: string }, directOnly = false): { seq: number; to?: Record<string, string>; sub?: string[] } {
     const n = this.head(channel) + 1;
     const citeText = cited?.cite ?? "";
     const citeRef = cited?.citeRef ?? "";
     const seq: number = this.one(
-      "INSERT INTO posts (channel, n, sender, title, text, cite, cite_ref, ts) VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING seq",
-      channel, n, sender, title, text, citeText, citeRef, this.now(),
+      "INSERT INTO posts (channel, n, sender, title, text, cite, cite_ref, ts, direct_only) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING seq",
+      channel, n, sender, title, text, citeText, citeRef, this.now(), Number(directOnly),
     )!.seq;
     this.sql.exec("UPDATE agents SET last_post = ? WHERE name = ?", seq, sender);
     this.touch(sender, channel);
     const states: Record<string, string> = {};
     const wake: string[] = [];
     const ids = to.map((t) => t.replace(/^@/, "").trim()).filter(Boolean).map((t) => this.find(t)?.name ?? t);
-    if (ablation.has("broadcast")) {
+    if (!directOnly && ablation.has("broadcast")) {
       for (const r of this.all("SELECT agent FROM seen WHERE channel = ? AND agent NOT IN (?, ?) ORDER BY agent", channel, sender, person.id)) ids.push(String(r.agent));
     }
     for (const name of new Set(ids)) {
@@ -741,7 +754,7 @@ export class Board {
       this.sql.exec("INSERT OR IGNORE INTO mentions (name, seq) VALUES (?, ?)", name, seq);
       wake.push(name);
     }
-    const subWake = this.matchingSubscribers(channel, sender, new Set([sender, ...wake]));
+    const subWake = directOnly ? [] : this.matchingSubscribers(channel, sender, new Set([sender, ...wake]));
     for (const name of subWake) wake.push(name);
     for (const name of wake) this.pump(name);
     return { seq: n, to: Object.keys(states).length ? states : undefined, sub: subWake.length ? subWake : undefined };
@@ -799,7 +812,120 @@ export class Board {
       this.pump(r.name, true);
     }
     const at = this.one("SELECT min(at) AS at FROM (SELECT at FROM later UNION ALL SELECT retry_at AS at FROM agents WHERE retry_at > 0)")?.at;
-    return at ?? null;
+    const health = this.healthDue();
+    return health === null ? at ?? null : at == null ? health : Math.min(health, at);
+  }
+
+  // The directory is global, but each runner can only report on its own sessions.
+  // An empty session identifies a transport outage, distinct from a tool failure.
+  private incident(machine: string, session: string, failed: boolean): void {
+    const prev = this.one("SELECT * FROM runner_issues WHERE machine = ? AND session = ?", machine, session);
+    const now = this.now();
+    if (failed) {
+      if (prev) {
+        if (prev.recovered) this.sql.exec("UPDATE runner_issues SET recovered = 0 WHERE machine = ? AND session = ?", machine, session);
+        return;
+      }
+      this.sql.exec("INSERT INTO runner_issues(machine,session,started) VALUES(?,?,?)", machine, session, now);
+      this.link.alarm?.(now + TEAM_DELAY);
+    } else if (prev && !prev.recovered) {
+      if (prev.notified === "[]") this.sql.exec("DELETE FROM runner_issues WHERE machine = ? AND session = ?", machine, session);
+      else {
+        this.sql.exec("UPDATE runner_issues SET recovered = ? WHERE machine = ? AND session = ?", now, machine, session);
+        this.link.alarm?.(now + STABLE_FOR);
+      }
+    }
+  }
+
+  runnerOffline(machine: string): void {
+    if (this.one("SELECT 1 FROM agents WHERE machine = ? AND session_id IS NOT NULL LIMIT 1", machine))
+      this.incident(machine, "", true);
+  }
+
+  private mcpHealth(machine: string, failed: unknown): void {
+    if (!Array.isArray(failed) || !failed.every(id => typeof id === "string" && id.length)) return;
+    const current = new Set(failed);
+    for (const r of this.all("SELECT session FROM runner_issues WHERE machine = ? AND session != ''", machine))
+      if (!current.has(r.session)) this.incident(machine, r.session, false);
+    for (const id of current)
+      if (this.one("SELECT 1 FROM agents WHERE machine = ? AND session_id = ?", machine, id))
+        this.incident(machine, id, true);
+  }
+
+  private healthDue(): number | null {
+    const now = this.now();
+    let next: number | null = null;
+    const schedule = (at: number) => { next = next === null ? at : Math.min(next, at); };
+    const notices = new Map<string, string[]>();
+    const notify = (name: string, text: string) => {
+      if (!notices.has(name)) notices.set(name, []);
+      notices.get(name)!.push(text);
+    };
+    const issues = this.all("SELECT * FROM runner_issues");
+    if (!issues.length) return null;
+    const agents = this.all("SELECT name, machine, session_id, pin, spawned_by, roles, working FROM agents");
+    const has = (a: Row, role: string) => roleFields(a).roles?.includes(role);
+    const unavailable = (a: Row) => issues.some(i => !i.recovered && i.machine === a.machine && (!i.session || i.session === a.session_id));
+    const eligible = (a: Row) => !unavailable(a) && this.link.connected(a.machine);
+    for (const i of issues) {
+      const key = [i.machine, i.session];
+      const affected = agents.filter(a => a.machine === i.machine && a.session_id &&
+        (i.session ? a.session_id === i.session : a.working || a.roles && roleFields(a).roles?.length));
+      const sent: string[] = JSON.parse(i.notified);
+      const who = affected.map(a => "@" + a.name).join(", ") || i.machine;
+      const label = i.session ? "Agentix MCP" : "Runner " + i.machine;
+      if (i.recovered || !affected.length || (!i.session && this.link.connected(i.machine))) {
+        if (i.recovered && now < i.recovered + STABLE_FOR) {
+          schedule(i.recovered + STABLE_FOR);
+          continue;
+        }
+        this.sql.exec("DELETE FROM runner_issues WHERE machine = ? AND session = ?", ...key);
+        if (affected.length) for (const name of sent)
+          notify(name, say(`${label} 已恢复（${who}）。核对进度后交还原负责人，避免重复执行。`,
+                           `${label} recovered (${who}). Check progress and hand back to the original owner without duplicating work.`));
+        continue;
+      }
+      if (i.stage >= 2) continue;
+      const deadline = i.started + (i.stage ? DESK_DELAY : TEAM_DELAY);
+      if (now < deadline) { schedule(deadline); continue; }
+      const recipients = new Set<string>();
+      const desk = now >= i.started + DESK_DELAY;
+      if (desk) {
+        const owner = agents.find(a => has(a, "everything") && eligible(a));
+        if (!owner) { schedule(now + 60_000); continue; }
+        recipients.add(owner.name);
+      } else {
+        for (const a of affected) {
+          // Explicit parentage only. Folder names and similar titles are not proof of ownership.
+          const lead = [a.pin, a.spawned_by].filter(n => n && n !== "none" && n !== "toplevel")
+            .map(n => agents.find(b => b.name === n && has(b, "orchestrate") && eligible(b))).find(Boolean);
+          if (lead) recipients.add(lead.name);
+          else if (has(a, "orchestrate")) {
+            const peer = agents.find(b => (b.pin === a.name || b.spawned_by === a.name) && has(b, "worker") && eligible(b));
+            if (peer) recipients.add(peer.name);
+          }
+        }
+        schedule(i.started + DESK_DELAY);
+      }
+      for (const name of recipients) {
+        const detail = i.session ? say("看板工具加载失败", "board tool preload failed") : say("运行器离线", "runner offline");
+        const action = desk
+          ? say("请协调临时接替未完成工作，恢复后交还原负责人。", "Coordinate temporary cover for unfinished work, then hand back on recovery.")
+          : say("请核实影响，必要时由团队临时接手。", "Check the impact and arrange temporary cover if needed.");
+        notify(name, say(`${who} 的${label}异常已持续 ${Math.floor((now-i.started)/60000)} 分钟，${detail}。${action}`,
+                         `${who}: ${label} unavailable for ${Math.floor((now-i.started)/60000)} min (${detail}). ${action}`));
+      }
+      this.sql.exec("UPDATE runner_issues SET stage = ?, notified = ? WHERE machine = ? AND session = ?",
+        desk ? 2 : 1, JSON.stringify([...new Set([...sent, ...recipients])]), ...key);
+    }
+    for (const [name, lines] of notices) {
+      if (!this.agent(name)) continue;
+      this.post(SYSTEM, name, say("运行器与看板工具状态", "Runner and board tool status"),
+        lines.join("\n") + say("\n先核对最新状态和在途任务。此通知不增加权限，不重复启动或派发。无新情况请 NO_REPLY。",
+          "\nCheck current status and in-flight work first. No new permissions. Do not duplicate jobs or requests. Use NO_REPLY if nothing needs reporting."),
+        [name], false, undefined, true);
+    }
+    return next;
   }
 
   // Names & runner directory ---------------------------------------------------------------------
@@ -919,7 +1045,7 @@ export class Board {
     const mention = this.one("SELECT min(seq) AS seq FROM mentions WHERE name = ? AND seq > ?", name, delivered)?.seq;
     if (mention != null) firsts.push(Number(mention));
     for (const s of this.all("SELECT channel, sender, since FROM subscriptions WHERE agent = ?", name)) {
-      const where = ["seq > ?"];
+      const where = ["seq > ?", "direct_only = 0"];
       const args: any[] = [s.since];
       if (s.channel !== "*") { where.push("channel = ?"); args.push(s.channel); }
       if (s.sender) { where.push("sender = ?"); args.push(s.sender); }
@@ -965,7 +1091,7 @@ export class Board {
          WHERE p.seq > ? AND (
            (p.seq > ? AND p.sender != ? AND EXISTS (SELECT 1 FROM mentions m WHERE m.name = ? AND m.seq = p.seq))
            OR (
-             p.sender != ?
+             p.sender != ? AND p.direct_only = 0
              AND NOT (p.sender = ? AND EXISTS (SELECT 1 FROM mentions m WHERE m.name = ? AND m.seq = p.seq))
              AND EXISTS (
                SELECT 1 FROM subscriptions s
@@ -1001,7 +1127,7 @@ export class Board {
       const now = this.now();
       for (const s of prevSubs) {
         const matched = batch.filter((p) =>
-          (p.channel === s.channel || s.channel === "*")
+          !p.direct_only && (p.channel === s.channel || s.channel === "*")
           && (!s.sender || s.sender === p.sender)
           && p.seq > s.since
           && p.sender !== name
@@ -1344,6 +1470,8 @@ export class Board {
         machine, m.home ?? "~", JSON.stringify(m.engines ?? {}), this.now(), m.on_demand ? 1 : 0,
       );
     }
+    this.incident(machine, "", false);
+    this.mcpHealth(machine, m.mcp_failed);
     const busyOnly = new Set<string>(m.busy ?? []);
     const ownSet = new Set<string>(m.own ?? []);
     const machineAgents = this.all("SELECT * FROM agents WHERE machine = ?", machine);
@@ -1374,6 +1502,7 @@ export class Board {
 
   receive(machine: string, m: Row): void {
     if (m.type === "hello") return this.hello(machine, m);
+    if (m.type === "mcp_health") return this.mcpHealth(machine, m.mcp_failed);
     if (m.type === "engines") {
       this.sql.exec("UPDATE machines SET engines = ? WHERE name = ?", JSON.stringify(m.engines), machine);
       return;

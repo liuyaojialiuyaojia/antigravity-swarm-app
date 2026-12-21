@@ -41,6 +41,7 @@ const SILENT_MS = 70_000;
 interface RunnerState {
   /** False after WebSocket upgrade until `hello` + `follow(ws)` finish; undefined on legacy pre-deploy sockets. */
   ready?: boolean;
+  readyAt?: number;
   always_on?: boolean;
   events?: number;
   /** The machine new conversations start on (the cloud runtime's hello says so; its name is its own config). */
@@ -180,9 +181,7 @@ export class Hub implements DurableObject {
           return false;
         }
       },
-      alarm: (at) => {
-        ctx.storage.getAlarm().then((set) => (set === null || at < set ? ctx.storage.setAlarm(at) : undefined));
-      },
+      alarm: (at) => this.arm(at),
       onPinsChanged: () => {
         this.broadcastEvent({ type: "pins" });
       },
@@ -270,15 +269,40 @@ export class Hub implements DurableObject {
     if (this.recent.length > 2000) this.recent.splice(0, this.recent.length - 1500);
   }
 
+  // The board, server fallback and heartbeat share one alarm. Serialize the
+  // read/modify/write so simultaneous requests cannot postpone an earlier wake.
+  private arming = Promise.resolve();
+  private arm(at: number): Promise<void> {
+    const pending = this.arming.then(async () => {
+      const set = await this.ctx.storage.getAlarm();
+      if (set === null || at < set) await this.ctx.storage.setAlarm(at);
+    });
+    this.ctx.waitUntil(pending);
+    this.arming = pending.catch(() => {});
+    return pending;
+  }
+
   /** Posts written for later whose time has come. */
   async alarm(): Promise<void> {
+    // Detect a half-open link even when no app is polling.
+    let heartbeat: number | null = null;
+    for (const ws of this.runners()) {
+      const last = this.ctx.getWebSocketAutoResponseTimestamp(ws)?.getTime() ?? this.state(ws).readyAt;
+      if (!last) continue;
+      const at = last + SILENT_MS + 1;
+      if (Date.now() >= at) {
+        try { ws.close(1011, "silent"); } catch { /* already closed */ }
+        this.webSocketClose(ws);
+      } else heartbeat = heartbeat === null ? at : Math.min(heartbeat, at);
+    }
     let next = this.board.due();
+    if (heartbeat !== null) next = next === null ? heartbeat : Math.min(heartbeat, next);
     const fallback = this.appState.fallbackAt();
     if (fallback !== undefined) {
       if (Date.now() >= fallback) await this.fallback();
       else next = next === null ? fallback : Math.min(next, fallback);
     }
-    if (next !== null) await this.ctx.storage.setAlarm(next);
+    if (next !== null) await this.arm(next);
   }
 
   /** The default machine has been gone for FALLBACK_MS: the same runtime starts as a Cloudflare Container (the
@@ -398,22 +422,27 @@ export class Hub implements DurableObject {
         this.ctx.waitUntil(this.giveShared(ws));
         // Its changes are followed again from where they stopped, then mark the socket ready for routing.
         this.follow(ws);
-        ws.serializeAttachment({ ...this.state(ws), ready: true } satisfies RunnerState);
+        const readyAt = Date.now();
+        ws.serializeAttachment({ ...this.state(ws), ready: true, readyAt } satisfies RunnerState);
+        this.arm(readyAt + SILENT_MS + 1);
       }
       this.board.receive(machine, message);
     }
   }
 
   webSocketClose(ws: WebSocket): void {
+    const machine = this.ctx.getTags(ws)[0];
     try { ws.close(); } catch { /* already closed */ }
-    if (this.ctx.getTags(ws)[0] === FEED) return this.trace("feed_close", { feeds: this.ctx.getWebSockets(FEED).length });
-    this.trace("runner_close", { machine: this.ctx.getTags(ws)[0] });
+    if (machine === FEED) return this.trace("feed_close", { feeds: this.ctx.getWebSockets(FEED).length });
+    this.trace("runner_close", { machine });
     this.ended(ws);
+    if (!machine || this.state(ws).ready === false || this.taking(machine).some(other => other !== ws)) return;
+    this.board.runnerOffline(machine);
     // The default machine left: if it is still gone in a few minutes, it is started on demand (alarm()).
-    if (this.ctx.getTags(ws)[0] === this.appState.defaultMachine()) {
+    if (machine === this.appState.defaultMachine()) {
       const at = Date.now() + FALLBACK_MS;
       this.appState.setFallbackAt(at);
-      this.ctx.waitUntil(this.ctx.storage.getAlarm().then((set) => (set === null || at < set ? this.ctx.storage.setAlarm(at) : undefined)));
+      this.arm(at);
     }
   }
 

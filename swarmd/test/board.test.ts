@@ -1988,3 +1988,97 @@ describe("persistent board roles", () => {
     expect(t.board.agent(a.name)?.roles).toBe('["discussion"]');
   });
 });
+
+describe("runner and MCP incident routing", () => {
+  function team() {
+    const t = setup();
+    t.online.add("server");
+    t.board.receive("server", { type:"hello", engines:t.engines, busy:[] });
+    for (const [name, role, machine] of [["lead","orchestrate","mac"],["desk","everything","mac"],["watch","monitor","server"]]) {
+      const {name: id} = t.board.adopt(machine, { session_id: name+"-id", roles:[role], pin: name === "watch" ? "lead" : "toplevel" });
+      t.sql.exec("UPDATE agents SET name = ? WHERE name = ?", name, id);
+    }
+    expect(t.call("desk","subscribe",{channel:"*",from:"agentix"}).isError).toBe(false);
+    const snapshot = (ids: string[]) => t.board.receive("server", {type:"mcp_health", mcp_failed:ids});
+    const sends = () => t.sent.filter(m => m.type === "send").map(m => m.agent);
+    return { ...t, snapshot, sends };
+  }
+
+  it("drops short failures and ignores a foreign session and malformed snapshots", () => {
+    const t = team();
+    t.snapshot(["desk-id", "unknown"]);
+    expect(t.board.due()).toBeNull();
+    t.snapshot(["watch-id"]);
+    t.board.receive("server", { type:"mcp_health", mcp_failed:[null] });
+    expect(t.board.due()).toBeGreaterThan(t.now());
+    t.tick(60_000);
+    t.snapshot([]);
+    t.tick(20*60_000);
+    expect(t.board.due()).toBeNull();
+    expect(t.sends()).toEqual([]);
+  });
+
+  it("alerts the host once, defers wildcard Everything, and hands back after stable recovery", () => {
+    const t = team();
+    t.snapshot(["watch-id"]);
+    t.tick(180_000);
+    expect(t.board.due()).toBeGreaterThan(t.now());
+    expect(t.sends()).toEqual(["lead"]);
+    t.end("lead");
+    t.board.pump("desk");
+    t.snapshot(["watch-id"]);
+    t.board.due();
+    expect(t.sends()).toEqual(["lead"]);
+    t.tick(12*60_000);
+    expect(t.board.due()).toBeNull();
+    expect(t.sends()).toEqual(["lead","desk"]);
+    t.end("desk");
+    t.snapshot([]);
+    t.tick(20_000);
+    t.snapshot(["watch-id"]);
+    t.board.due();
+    expect(t.sends()).toEqual(["lead","desk"]);
+    t.snapshot([]);
+    t.tick(60_000);
+    expect(t.board.due()).toBeNull();
+    expect(t.sends()).toEqual(["lead","desk","lead","desk"]);
+    expect(t.sent.at(-1).text).toMatch(/recovered|已恢复/);
+    expect(t.board.agent("watch")?.turn).toBe(0);
+  });
+
+  it("batches a server outage by project and preserves alert state across Hub restarts", () => {
+    const t = team();
+    const helper = t.board.adopt("server", {session_id:"helper-id", roles:["worker"], pin:"lead"});
+    t.online.delete("server");
+    t.board.runnerOffline("server");
+    t.tick(180_000);
+    t.board.due();
+    expect(t.sends()).toEqual(["lead"]);
+    expect(t.sent.at(-1).text).toContain("@watch");
+    expect(t.sent.at(-1).text).toContain("@" + helper.name);
+    const restored = new Board(t.sql, {connected:m => t.online.has(m), send:(_,msg)=>{t.sent.push(msg);return true;}}, t.now);
+    restored.runnerOffline("server");
+    restored.due();
+    expect(t.sends()).toEqual(["lead"]);
+    t.tick(12*60_000);
+    restored.due();
+    expect(t.sends()).toEqual(["lead","desk"]);
+  });
+
+  it("clears on reconnect, honors existing alarms and drops stale assignments", () => {
+    const t = team();
+    t.online.delete("server");
+    t.board.runnerOffline("server");
+    const when = t.board.due()!;
+    expect(when).toBeGreaterThan(t.now());
+    expect(t.alarms).toContain(when);
+    t.online.add("server");
+    t.board.receive("server", {type:"hello", engines:t.engines, busy:[]});
+    expect(t.board.due()).toBeNull();
+    t.snapshot(["watch-id"]);
+    t.sql.exec("UPDATE agents SET session_id='new-id' WHERE name='watch'");
+    t.tick(600_000);
+    expect(t.board.due()).toBeNull();
+    expect(t.sends()).toEqual([]);
+  });
+});

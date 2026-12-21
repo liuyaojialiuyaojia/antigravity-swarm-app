@@ -81,6 +81,7 @@ class Local(BaseHTTPRequestHandler):
     model_posts = []
     message_posts = []
     error_posts = []
+    mcp_failed = None
     model_status = 200  # what POST /model answers
 
     def do_GET(self):
@@ -96,7 +97,7 @@ class Local(BaseHTTPRequestHandler):
         if self.path == "/v1/board":
             self.send_response(200)
             self.end_headers()
-            return self.wfile.write(json.dumps({"working": ["h1"] if Local.own and Local.looks < 3 else []}).encode())
+            return self.wfile.write(json.dumps({"working": ["h1"] if Local.own and Local.looks < 3 else [], **({"mcp_failed": Local.mcp_failed} if Local.mcp_failed is not None else {})}).encode())
         if self.path == "/v1/meta":
             self.send_response(200)
             self.end_headers()
@@ -219,6 +220,14 @@ class LinkTest(unittest.IsolatedAsyncioTestCase):
     def start(self, turn, text, session_id=None, model="default"):
         self.hub.send({"type": "send", "agent": "a", "turn": turn, "engine": "claude-code", "cwd": self.dir.name, "model": model,
                        "session_id": session_id, "text": text})
+
+    async def test_mcp_health_changes_reach_the_hub(self):
+        with mock.patch.object(Local, "mcp_failed", ["h1"]):
+            message, _ = await self.hub.until("mcp_health")
+            self.assertEqual(message["mcp_failed"], ["h1"])
+            Local.mcp_failed = []
+            message, _ = await self.hub.until("mcp_health")
+            self.assertEqual(message["mcp_failed"], [])
 
     async def test_hello_says_what_this_machine_offers(self):
         self.assertEqual(self.hello["engines"], {"claude-code": {"models": ["default", "haiku"], "default": "default"}})
@@ -602,7 +611,7 @@ class LinkTest(unittest.IsolatedAsyncioTestCase):
             if path == "/v1/meta":
                 return {"models": [], "claudeModels": [{"id": "default"}], "claudeModel": "default"}
             if path == "/v1/board":
-                return {"working": ["surviving-1"], "groups": ["g-stale", "g-live"]}
+                return {"working": ["surviving-1"], "groups": ["g-stale", "g-live"], "mcp_failed": ["lost"]}
             return {}
 
         with mock.patch.object(link, "ask", side_effect=fake_ask), \
@@ -612,6 +621,7 @@ class LinkTest(unittest.IsolatedAsyncioTestCase):
                 if started:
                     break
                 await asyncio.sleep(0.01)
+        self.assertEqual(hello["mcp_failed"], ["lost"])
         self.assertEqual(hello["own"], ["surviving-1"])
         self.assertNotIn("groups", hello)
         self.assertEqual(started, ["surviving-1"])

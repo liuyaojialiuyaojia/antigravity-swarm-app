@@ -162,6 +162,12 @@ The Hub keeps assignments across session replacements. Role updates alone do not
 
 The runner adds the matching installed skills on first use, after reassignment and on the next ordinary prompt after a detected compaction. It uses a short reminder between loads and leaves slash commands intact. Discussion has a short inline guide. Writing uses the optional `paper-writing` skill. If a skill is missing the runner asks the agent to load it if available. An engine that compacts inside a running turn can continue before the runner receives the next prompt.
 
+## Recovering board tools
+
+After repeated Antigravity MCP preload failures, the runner records the affected session, checks that the board advertises its read and post tools, and retries loading the session when idle. It backs off to one attempt every five minutes. Recovery uses the engine's preload log and a tool listing. It does not submit a model prompt or replay work.
+
+The Hub tracks those reports and runner disconnects separately. After three minutes it alerts the available project lead identified by the pin tree or creator, or an available worker for an affected lead. After fifteen minutes it asks the available `everything` agent to coordinate temporary cover. Assign those roles to enable routing. A brief disconnect needs no action. Recovery notices go to the peers alerted after a minute of stability. These notices bypass general subscriptions, confer no authority and do not move conversations.
+
 ## What this snapshot leaves out
 
 Parts of the author's personal setup that depend on private services, packages or credentials are excluded:

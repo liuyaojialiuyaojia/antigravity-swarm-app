@@ -90,6 +90,7 @@ import contextlib
 import fcntl
 import glob
 import hashlib
+import http.client
 import json
 import math
 import mimetypes
@@ -3140,18 +3141,25 @@ def _agy_acp_log_size(path):
 def _agy_mcp_preload_failed(path, offset):
     """True when `agy acp` logged a transient MCP preload failure after byte `offset`."""
     if not path:
-        return False
+        return None
     try:
         with open(path, "rb") as f:
-            if offset > 0:
-                f.seek(offset)
-            chunk = f.read(131072).decode("utf-8", errors="replace")
-        return _AGY_MCP_PRELOAD_FAIL in chunk
+            if os.fstat(f.fileno()).st_size < offset:
+                return None
+            f.seek(offset)
+            marker = _AGY_MCP_PRELOAD_FAIL.encode()
+            tail = b""
+            while chunk := f.read(131072):
+                if marker in tail + chunk:
+                    return True
+                tail = chunk[-len(marker):]
+            return False
     except OSError:
-        return False
+        return None
 
 
-def _agy_retry_mcp_preload(call_fn, acp, sid, cwd, mcp, result, log_path, log_off, label="session/load"):
+def _agy_retry_mcp_preload(call_fn, acp, sid, cwd, mcp, result, log_path, log_off, label="session/load",
+                           report=None, repair=False):
     """If `agy acp` silently timed out its ~5s MCP preload (e.g. during a brief NIC/proxy flap),
     close and reload the session with backoff so `agentix` MCP tools are actually mounted."""
     if not mcp:
@@ -3159,8 +3167,12 @@ def _agy_retry_mcp_preload(call_fn, acp, sid, cwd, mcp, result, log_path, log_of
     if log_path is None:
         log_path = _agy_acp_log_path(acp)
         log_off = 0
-    for retry, delay in enumerate(_AGY_MCP_PRELOAD_BACKOFFS, 1):
-        if not _agy_mcp_preload_failed(log_path, log_off):
+    # A background repair gets one attempt per backoff interval.
+    for retry, delay in enumerate(() if repair else _AGY_MCP_PRELOAD_BACKOFFS, 1):
+        failed = _agy_mcp_preload_failed(log_path, log_off)
+        if not failed:
+            if report and failed is False:
+                report(sid, False)
             return result
         log("agy MCP preload failed on %s, retrying" % label, sid, "%d/%d" % (retry, len(_AGY_MCP_PRELOAD_BACKOFFS)))
         try:
@@ -3171,12 +3183,36 @@ def _agy_retry_mcp_preload(call_fn, acp, sid, cwd, mcp, result, log_path, log_of
         if log_path is None:
             log_path = _agy_acp_log_path(acp)
         log_off = _agy_acp_log_size(log_path)
-        reloaded = call_fn("session/load", {"sessionId": sid, "cwd": cwd, "mcpServers": mcp}, timeout=180) or {}
+        try:
+            reloaded = call_fn("session/load", {"sessionId": sid, "cwd": cwd, "mcpServers": mcp}, timeout=180) or {}
+        except (AcpError, OSError):
+            if report:
+                report(sid, True)
+            raise
         if isinstance(reloaded, dict):
             result = {**(result if isinstance(result, dict) else {}), **reloaded}
-    if _agy_mcp_preload_failed(log_path, log_off):
+    failed = _agy_mcp_preload_failed(log_path, log_off)
+    if failed:
         log("agy MCP preload still failed after retries", sid)
+    if report and failed is not None:
+        report(sid, failed)
     return result
+
+
+def _agentix_tools_ready():
+    """Check the configured MCP endpoint without creating a conversation or calling a tool."""
+    servers = agy_mcp_servers()
+    if not servers:
+        return False
+    payload = json.dumps({"jsonrpc": "2.0", "method": "tools/list", "id": 1}).encode()
+    req = urllib.request.Request(servers[0]["url"], payload, {"Content-Type": "application/json",
+                                                            "Accept": "application/json, text/event-stream"})
+    try:
+        with urllib.request.urlopen(req, timeout=6) as r:
+            tools = json.load(r)["result"]["tools"]
+        return {"post", "read"}.issubset({tool["name"] for tool in tools})
+    except (OSError, ValueError, TypeError, KeyError, http.client.HTTPException):
+        return False
 
 
 def with_db(path, fn):
@@ -7392,6 +7428,8 @@ class Store:
         self.board_labels = {}  # board agent name -> the name the app shows for it, the text of those links
         self.board_wakes = {}  # conversation id -> unix seconds of earliest scheduled board wake
         self.board_wake_titles = {}  # conversation id -> title of earliest scheduled board wake
+        self.mcp_failed = set()
+        self.mcp_retry = {}  # session -> (monotonic deadline, next delay)
         self.board_roles = {}  # session id -> versioned assignment, including explicit clears
         self.board_compact_at = {}  # conversation id -> per-agent auto-compact token threshold
         self.board_notify = {}  # conversation id -> bool (pinned & unfolded push eligibility from swarmd)
@@ -7404,6 +7442,7 @@ class Store:
             self.board_labels = saved.get("labels") or {}
             self.board_wakes = saved.get("wakes") or {}
             self.board_wake_titles = saved.get("wake_titles") or {}
+            self.mcp_failed.update(saved.get("mcp_failed") or [])
             self.board_roles = {
                 k: v for k, v in (saved.get("roles") or {}).items()
                 if isinstance(v, dict) and isinstance(v.get("version"), int) and isinstance(v.get("roles"), list)
@@ -8773,6 +8812,7 @@ class Store:
             _atomic_write_json(BOARD_SESSIONS, {"agents": self.board, "names": self.board_names,
                                                 "labels": self.board_labels, "wakes": self.board_wakes,
                                                 "wake_titles": self.board_wake_titles,
+                                                "mcp_failed": sorted(self.mcp_failed),
                                                 "roles": self.board_roles, "compact_at": self.board_compact_at,
                                                 "notify": self.board_notify,
                                                 "pinned": self.board_pinned})
@@ -8850,7 +8890,9 @@ class Store:
                             "activity": live.get("doing") or None,
                             "parent_conversation": s.id,
                         })
+            failed = sorted(self.mcp_failed)
         return {
+            "mcp_failed": failed,
             "working": [sid for sid, s in board if (getattr(s, "busy", False) and not getattr(s, "compacting", False)) or (s is None and sid in adopted_active)],
             "titles": {sid: s.mine.get("title") or s.meta.get("title") for sid, s in board
                        if s and (s.mine.get("title") or s.meta.get("title"))},
@@ -9111,7 +9153,7 @@ class Store:
     def releasable(self, s, t):
         if s.source not in ("cli", "claude", "codex") or getattr(s, "releasing", False) or s.loading:
             return False
-        if self._in_turn(s) or s.working or s.pending or s.question:
+        if self._in_turn(s) or s.working or s.pending or s.question or getattr(s, "_mcp_repairing", False):
             return False
         if t - (s.updated or 0) < self.RELEASE_IDLE or t - (getattr(s, "used", 0) or 0) < self.RELEASE_IDLE:
             return False
@@ -9149,11 +9191,71 @@ class Store:
             TELEMETRY.record("acp_release", conversations=closed)
         return closed
 
+    def _mcp_status(self, sid, failed):
+        with self.lock:
+            if failed == (sid in self.mcp_failed):
+                return
+            if failed:
+                self.mcp_failed.add(sid)
+                self.mcp_retry[sid] = (time.monotonic() + 30, 60)
+            else:
+                self.mcp_failed.discard(sid)
+                self.mcp_retry.pop(sid, None)
+                log("agy MCP preload recovered", sid)
+            self._save_board_sessions()
+
+    def _mcp_idle(self, s):
+        return (s and s.source == "cli" and not (self._in_turn(s) or s.loading or s.busy or s.working
+                or s.pending or s.question or s.background_tasks or s.subagents_live
+                or getattr(s, "releasing", False) or getattr(s, "_mcp_repairing", False)))
+
+    def _repair_mcp(self):
+        """One serial, rate-limited sweep. Never send a model prompt or replay an assignment."""
+        with self.lock:
+            due = [sid for sid in self.mcp_failed if self.mcp_retry.get(sid, (0, 0))[0] <= time.monotonic()
+                   and self._mcp_idle(self.sessions.get(sid))]
+        if not due:
+            return
+        ready = _agentix_tools_ready()
+        for sid in due:
+            with self.lock:
+                s = self.sessions.get(sid)
+                if sid not in self.mcp_failed or not self._mcp_idle(s) or SHUTTING_DOWN.is_set():
+                    continue
+                if self.board_names.get(self.board.get(sid), sid) != sid:
+                    self._mcp_status(sid, False)
+                    continue
+                delay = self.mcp_retry.get(sid, (0, 60))[1]
+                self.mcp_retry[sid] = (time.monotonic() + delay, min(300, delay * 2))
+                if not ready:
+                    continue
+                acp = s._host_acp()
+                if acp and (acp.active_prompt_since(sid) is not None or acp.stopped or not acp.ready.is_set()):
+                    continue
+                s._mcp_repairing = True
+            try:
+                if acp and (s.loaded or sid in acp.adopted):
+                    acp.call("session/close", {"sessionId": sid}, timeout=20)
+                    with acp.lock:
+                        acp.adopted.pop(sid, None)
+                    with self.lock:
+                        s.loaded = False
+                self.ensure_loaded(s, repair=True)
+            except Exception as exc:
+                log("agy MCP repair deferred", sid, type(exc).__name__)
+            finally:
+                with self.lock:
+                    s._mcp_repairing = False
+
     def _release_loop(self):
         while not SHUTTING_DOWN.is_set():
             time.sleep(60)
             if SHUTTING_DOWN.is_set():
                 return
+            try:
+                self._repair_mcp()
+            except Exception as exc:
+                log("MCP repair sweep failed", type(exc).__name__)
             try:
                 self.release_idle()
             except Exception:
@@ -9346,7 +9448,7 @@ class Store:
         with self.lock:
             self._remember_codex_model_locked(s, model)
 
-    def ensure_loaded(self, s):
+    def ensure_loaded(self, s, repair=False):
         """Attach the running engine process to a conversation so it can be prompted."""
         if s.source not in ("cli", "claude", "codex"):
             raise ReadOnly()
@@ -9424,7 +9526,8 @@ class Store:
                     result = self.rpc(s).call(method, params, timeout=180) or {}
                     if s.source == "cli" and mcp:
                         result = _agy_retry_mcp_preload(
-                            self.rpc(s).call, acp, s.id, load_cwd, mcp, result, agy_log, agy_log_off, label="session/load"
+                            self.rpc(s).call, acp, s.id, load_cwd, mcp, result, agy_log, agy_log_off, label="session/load",
+                            report=self._mcp_status, repair=repair
                         )
                     if s.source == "codex" and result.get("skippedMcpServers"):
                         log("codex session/resume skippedMcpServers", s.id, result.get("skippedMcpServers"))
@@ -9944,7 +10047,8 @@ class Store:
             def _new_call(m, p, timeout=180):
                 return ACP.call(m, p, timeout=timeout, account=aid)
             result = _agy_retry_mcp_preload(
-                _new_call, acp, sid, cwd, mcp, result, agy_log, agy_log_off, label="session/new"
+                _new_call, acp, sid, cwd, mcp, result, agy_log, agy_log_off, label="session/new",
+                report=self._mcp_status
             )
         self.record_agy_host(sid, acp)
         self.mark_board(sid, agent)
@@ -10293,7 +10397,7 @@ class Store:
         healed_codex_401 = False
         try:
             while items:
-                while getattr(s, "compacting", False):
+                while getattr(s, "compacting", False) or getattr(s, "_mcp_repairing", False):
                     time.sleep(0.25)
                 if s.source == "claude" and s.loaded and getattr(s, "_compact_at_stale", False) and not s.inflight:
                     self._close_claude_for_compact_at(s)
@@ -10752,7 +10856,7 @@ class Store:
                     return False
                 threshold = cur_threshold
                 now_mono = time.monotonic()
-                if (s.source not in ("cli", "codex") or s.compacting or s.loading
+                if (s.source not in ("cli", "codex") or s.compacting or s.loading or getattr(s, "_mcp_repairing", False)
                         or self._in_turn(s) or s.working or s.busy or s.question
                         or not s.loaded):
                     return False
@@ -10777,7 +10881,7 @@ class Store:
                 if cur_threshold <= 0 or used < effective_threshold:
                     return False
                 now_mono = time.monotonic()
-                if (s.source not in ("cli", "codex") or s.compacting or s.loading
+                if (s.source not in ("cli", "codex") or s.compacting or s.loading or getattr(s, "_mcp_repairing", False)
                         or self._in_turn(s) or s.working or s.busy or s.question
                         or not s.loaded):
                     return False

@@ -1133,3 +1133,20 @@ describe("the person the board works for", () => {
     }
   });
 });
+
+describe("runner health heartbeat", () => {
+  it("expires a silent connection without an app request and preserves earlier alarms", async () => {
+    const {hub, connectRunner, sockets} = makeHub();
+    const ws = connectRunner("box", {always_on:true}, () => ({body:{}}));
+    const ctx = (hub as any).ctx;
+    await ctx.storage.setAlarm(Date.now() + 1_000);
+    const due = await ctx.storage.getAlarm();
+    await hub.alarm();
+    expect(sockets.length).toBe(1);
+    expect(await ctx.storage.getAlarm()).toBe(due);
+    ctx.getWebSocketAutoResponseTimestamp = () => new Date(Date.now() - 75_000);
+    await hub.alarm();
+    expect(ws.readyState).toBe(3);
+    expect(sockets.length).toBe(0);
+  });
+});
