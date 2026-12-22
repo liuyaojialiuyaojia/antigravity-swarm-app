@@ -555,5 +555,80 @@ class SwarmdSubprocessE2ETest(unittest.TestCase):
         c.close()
 
 
+class RemoteMountSkipTest(unittest.TestCase):
+    def test_remote_mount_direct_and_symlink_prefix_skipped_without_stat(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        local_root = os.path.join(tmp.name, "Paper", "RoleChannel")
+        os.makedirs(local_root, exist_ok=True)
+        local_file = os.path.join(local_root, "notes.md")
+        with open(local_file, "w", encoding="utf-8") as fh:
+            fh.write("ok\n")
+        # Symlink pointing to a dead/unmounted remote NFS path (never exists on disk)
+        remote_mp = "/mnt/nas_fast_share"
+        link_dir = os.path.join(local_root, "artifacts")
+        os.symlink(remote_mp + "/lzc/Paper/RoleChannel/artifacts", link_dir)
+
+        mounts = (remote_mp, "/mnt/nas_share")
+        self.assertTrue(runner._path_hits_remote_fs(remote_mp + "/lzc/report.md", mounts=mounts))
+        self.assertTrue(runner._path_hits_remote_fs(os.path.join(link_dir, "report.md"), mounts=mounts))
+        self.assertFalse(runner._path_hits_remote_fs(local_file, mounts=mounts))
+
+    def test_extract_transcript_artifacts_never_stats_remote_paths(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        local_dir = os.path.join(tmp.name, "proj")
+        os.makedirs(local_dir, exist_ok=True)
+        local_md = os.path.join(local_dir, "local.md")
+        with open(local_md, "w", encoding="utf-8") as fh:
+            fh.write("# local\n")
+        remote_mp = "/mnt/nas_fast_share"
+        link_art = os.path.join(local_dir, "artifacts")
+        os.symlink(remote_mp + "/lzc/artifacts", link_art)
+
+        sid = "remote-skip-test"
+        s = runner.Session(sid, "cli")
+        s.cwd = local_dir
+        s.db_stamp = (1, 1)
+        s.db_items = []
+        st = runner.Store()
+        st.sessions[sid] = s
+        st._transcript_artifact_candidates = lambda sess, bdir: ({}, [
+            (remote_mp + "/lzc/report.md", 10.0),
+            (os.path.join(link_art, "linked.md"), 20.0),
+            (local_md, 30.0),
+        ])
+
+        orig_remote = runner._remote_fs_mounts
+        orig_isfile = os.path.isfile
+        orig_realpath = os.path.realpath
+        probed = []
+
+        def guard_isfile(p):
+            probed.append(("isfile", p))
+            if str(p).startswith(remote_mp) or str(p).startswith(link_art):
+                raise AssertionError(f"must not stat remote path: {p}")
+            return orig_isfile(p)
+
+        def guard_realpath(p):
+            probed.append(("realpath", p))
+            if str(p).startswith(remote_mp) or str(p).startswith(link_art):
+                raise AssertionError(f"must not realpath remote path: {p}")
+            return orig_realpath(p)
+
+        try:
+            runner._remote_fs_mounts = lambda now_mono=None: (remote_mp,)
+            os.path.isfile = guard_isfile
+            os.path.realpath = guard_realpath
+            found = st._extract_transcript_artifacts(sid, source="cli")
+        finally:
+            runner._remote_fs_mounts = orig_remote
+            os.path.isfile = orig_isfile
+            os.path.realpath = orig_realpath
+
+        paths = [p for p, _ in found]
+        self.assertEqual(paths, [orig_realpath(local_md)])
+
+
 if __name__ == "__main__":
     unittest.main()

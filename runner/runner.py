@@ -2276,6 +2276,80 @@ def clean_filename(name, default="file"):
     return base
 
 
+_REMOTE_FS_TYPES = frozenset({
+    "nfs", "nfs4", "cifs", "smb3", "smbfs", "fuse.sshfs", "fuse.rclone", "fuse.gcsfuse", "autofs",
+})
+_REMOTE_MOUNTS_CACHE = (0.0, ())
+
+
+def _remote_fs_mounts(now_mono=None):
+    """Cached tuple of remote/network mount points from Linux /proc/self/mounts (never blocks on dead NFS)."""
+    global _REMOTE_MOUNTS_CACHE
+    if not sys.platform.startswith("linux"):
+        return ()
+    t = time.monotonic() if now_mono is None else now_mono
+    ts, cached = _REMOTE_MOUNTS_CACHE
+    if t - ts < 30.0 and ts > 0.0:
+        return cached
+    mounts = []
+    try:
+        with open("/proc/self/mounts", "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                parts = line.split()
+                if len(parts) < 3:
+                    continue
+                mp = parts[1].replace("\\040", " ").rstrip("/")
+                fstype = parts[2].lower()
+                if mp and (fstype in _REMOTE_FS_TYPES or fstype.startswith("nfs")):
+                    mounts.append(mp)
+    except OSError:
+        return cached
+    out = tuple(sorted(set(mounts), key=len, reverse=True))
+    _REMOTE_MOUNTS_CACHE = (t, out)
+    return out
+
+
+def _under_remote_mount(norm_path, mounts):
+    for mp in mounts:
+        if norm_path == mp or norm_path.startswith(mp + "/"):
+            return True
+    return False
+
+
+def _path_hits_remote_fs(path, mounts=None, _depth=0):
+    """Return True if path or any local symlink prefix resolves into a remote mount, without stat-ing remote mounts."""
+    if not path or _depth > 8:
+        return False
+    m = _remote_fs_mounts() if mounts is None else tuple(mp.rstrip("/") for mp in mounts if mp and mp != "/")
+    if not m:
+        return False
+    norm = os.path.normpath(path)
+    if _under_remote_mount(norm, m):
+        return True
+    if not os.path.isabs(norm):
+        return False
+    segs = [seg for seg in norm.split("/") if seg]
+    cur = ""
+    for i, seg in enumerate(segs):
+        cur = cur + "/" + seg
+        if _under_remote_mount(cur, m):
+            return True
+        try:
+            is_link = os.path.islink(cur)
+        except OSError:
+            return False
+        if is_link:
+            try:
+                target = os.readlink(cur)
+            except OSError:
+                return False
+            base = target if os.path.isabs(target) else os.path.join(os.path.dirname(cur), target)
+            rest = segs[i + 1:]
+            nxt = os.path.normpath(os.path.join(base, *rest)) if rest else os.path.normpath(base)
+            return _path_hits_remote_fs(nxt, mounts=m, _depth=_depth + 1)
+    return False
+
+
 def within_dir(root, path):
     try:
         root_real = os.path.realpath(root)
@@ -11796,9 +11870,12 @@ class Store:
                 if (name.startswith(".") or name.endswith(".metadata.json")
                         or os.path.splitext(name)[1].lower() not in BRAIN_ALLOWED_EXT):
                     continue
-                safe = within_dir(root, os.path.join(dirpath, name))
+                cand = os.path.join(dirpath, name)
+                if _path_hits_remote_fs(cand):
+                    continue
+                safe = within_dir(root, cand)
                 if safe and os.path.isfile(safe):
-                    out[os.path.relpath(os.path.join(dirpath, name), root).replace(os.sep, "/")] = safe
+                    out[os.path.relpath(cand, root).replace(os.sep, "/")] = safe
                 if len(out) >= ARTIFACTS_MAX_FILES:
                     return out
         return out
@@ -11849,9 +11926,11 @@ class Store:
             p = _expand_home(p)
             if not os.path.isabs(p):
                 p = os.path.join(_expand_home(base_cwd), p)
+            if _path_hits_remote_fs(p):
+                return
             if not os.path.isfile(p):
                 mapped = _legacy_durable_to_artifacts(p)
-                if mapped and os.path.isfile(mapped):
+                if mapped and not _path_hits_remote_fs(mapped) and os.path.isfile(mapped):
                     p = mapped
                 else:
                     return
