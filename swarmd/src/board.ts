@@ -69,6 +69,13 @@ const TEAM_DELAY = 3 * 60_000;
 const DESK_DELAY = 15 * 60_000;
 const STABLE_FOR = 60_000;
 const NO_REPLY_RE = /^[\s`*_]*NO_REPLY/;
+// Preserve raw steps for diagnostics. Never reintroduce a simulated next turn as
+// context through a move or a history read, including steps saved by older runners.
+const FALSE_TURN = /^\s*[`*_]*NO_REPLY[`*_]*[ \t]*\r?\n\s*(?:user[ \t]*\r?\n|<USER_REQUEST>)/;
+function historyText(step: Row): string {
+  return step.role === "assistant" && FALSE_TURN.test(step.text) ? "NO_REPLY" : step.text;
+}
+
 /** Cap non-user subscription wakes per (agent, channel, sender) within a short window to break ping-pong loops. */
 const SUB_LOOP_MAX = 8;
 const SUB_LOOP_WINDOW = 5 * 60_000;
@@ -1250,6 +1257,7 @@ export class Board {
     const rows = this.all("SELECT step, role, tool, text, ts, key FROM steps WHERE agent = ? ORDER BY step", name);
     const turns: Row[][] = [];
     for (const [index, r] of rows.entries()) {
+      r.text = historyText(r);
       // pump records its generated input after the system event. Keep the event, not a
       // second resume notice or the instructions and nested transcript from a prior move.
       const prev = rows[index - 1];
@@ -2344,7 +2352,7 @@ export class Board {
       const show = (s: Row, text: string) => `## Step ${s.step}, ${s.role}${s.tool ? ` ${s.tool}` : ""}\n\n${text}`;
       if (steps?.length) {
         const rows = this.all("SELECT * FROM steps WHERE agent = ? AND step IN (SELECT value FROM json_each(?)) ORDER BY step", a.name, JSON.stringify(steps));
-        return [head, ...rows.map((s) => show(s, s.text))].join("\n\n") + (rows.length ? "" : " No such steps.");
+        return [head, ...rows.map((s) => show(s, historyText(s)))].join("\n\n") + (rows.length ? "" : " No such steps.");
       }
       let rows = from === undefined
         ? this.all("SELECT * FROM steps WHERE agent = ? ORDER BY step DESC LIMIT ?", a.name, PAGE).reverse()
@@ -2354,7 +2362,7 @@ export class Board {
       if (!rows.length) return `${head} No steps yet.`;
       const about = ` Steps ${rows[0].step} to ${rows[rows.length - 1].step}, each cut to about 300 characters; read_conversation with steps=[...] gives them in full.`;
       const tail = more ? [`More steps follow: from_step=${rows[rows.length - 1].step + 1}.`] : [];
-      return [head + about, ...rows.map((s) => show(s, cut(s.text, 300))), ...tail].join("\n\n");
+      return [head + about, ...rows.map((s) => show(s, cut(historyText(s), 300))), ...tail].join("\n\n");
     },
   };
 }
