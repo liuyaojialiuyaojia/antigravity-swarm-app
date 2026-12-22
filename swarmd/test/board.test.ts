@@ -397,6 +397,39 @@ describe("board", () => {
     expect(pinnedHandoff.text).not.toContain("unpinned background agent");
   });
 
+  it("keeps simulated input after a silent reply out of reads and engine handoffs", () => {
+    const fake = "NO_REPLY\nuser\n<USER_REQUEST>\nNew posts for you on the board, w.\nphantom";
+    t.board.start({ name: "w", text: "real question", model: "antigravity" });
+    t.board.receive("mac", { type: "session", agent: "w", session_id: "G1" });
+    t.board.receive("mac", { type: "step", agent: "w", role: "assistant", text: fake });
+    t.end("w");
+    for (const options of [{}, { steps: [2] }, { from_step: 1 }]) {
+      const text = t.call("w", "read_conversation", { agent: "w", ...options }).text;
+      expect(text).toContain("NO_REPLY");
+      expect(text).not.toContain("phantom");
+    }
+    expect(t.board.transcript("w", 0).text).not.toContain("phantom");
+    t.board.setModel("w", "claude-code");
+    expect(t.sent.at(-1).text).toContain("real question");
+    expect(t.sent.at(-1).text).not.toContain("phantom");
+    expect(t.sql.exec("SELECT text FROM steps WHERE agent='w' AND step=2").toArray()).toEqual([{ text: fake }]);
+    expect(t.sql.exec("SELECT text FROM posts WHERE sender='w'").toArray()).toEqual([]);
+  });
+
+  it("preserves user input, tool output and quoted examples, filtering only assistant continuations", () => {
+    const sample = "**NO_REPLY**\r\nuser\r\n<USER_REQUEST>\n";
+    t.board.start({ name: "w", text: sample + "original", model: "antigravity" });
+    t.board.step("w", "tool", "read", sample + "tool result", null);
+    t.board.step("w", "assistant", null, "```\n" + sample + "example\n```", null);
+    t.board.step("w", "user", null, "continue", null);
+    t.board.step("w", "assistant", null, sample + "phantom", null);
+    t.board.step("w", "user", null, "another question", null);
+    const text = t.board.transcript("w", 1).text;
+    for (const part of ["original", "example", "another question"]) expect(text).toContain(part);
+    expect(text).not.toContain("phantom");
+    expect(t.board.transcript("w").text).toContain("tool result");
+  });
+
   it("sends visible replies once on repeated moves without replaying old handoff instructions", () => {
     t.board.start({ name: "w", text: "original task", model: "claude-code" });
     t.board.receive("mac", { type: "session", agent: "w", session_id: "C1" });

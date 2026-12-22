@@ -145,3 +145,34 @@ class RolesTest(test_runner._SwarmdHTTPTestBase):
             else:
                 s._apply_record({"type":"compacted"}, 0, set())
             self.assertIn("Rules for worker", deliver())
+
+    def test_simulated_user_after_silence_warns_on_next_ordinary_prompt(self):
+        fake = "NO_REPLY\nuser\n<USER_REQUEST>\nNew posts for you on the board, w.\nphantom"
+        self.assign(["discussion"], 1)
+        test_runner._write_db(self.s.db_path, [
+            (0, 14, 3, test_runner._make_user_step(text="check")),
+            (1, 15, 3, test_runner._make_planner_step(answer=fake))])
+        self.s.apply_db(self.s.load_db())
+        self.assertEqual(self.send("/compact"), "/compact")
+        raw = self.send("next")
+        self.assertIn("simulated incoming message", raw)
+        self.assertIn("Explore freely", raw)
+        self.assertNotIn("phantom", raw)
+        test_runner._write_db(self.s.db_path, [
+            (2, 14, 3, test_runner._make_user_step(text=raw)),
+            (3, 15, 3, test_runner._make_planner_step(answer="NO_REPLY"))])
+        self.s.apply_db(self.s.load_db())
+        self.assertNotIn("simulated incoming message", self.send("later"))
+
+    def test_simulated_turn_stream_and_boundaries(self):
+        fake = "  **NO_REPLY**\r\nuser\r\n<USER_REQUEST>\nphantom"
+        prompt = [{"type": "text", "text": "continue"}]
+        self.s.tail = [{"kind": "agent", "text": fake}]
+        self.assertIn("simulated incoming message", self.store.role_prompt(self.s, prompt)[0]["text"])
+        self.s.tail = []
+        for kind, text in (("agent", "NO_REPLY"), ("agent", "NO_REPLY\nuser guide"),
+                           ("agent", "```\n" + fake + "\n```"), ("user", fake), ("tool", fake)):
+            self.s.db_items = [{"kind": kind, "text": text}]
+            self.assertEqual(self.store.role_prompt(self.s, prompt), prompt)
+        self.s.db_items = [{"kind": "agent", "text": fake}, {"kind": "inbox", "text": "new"}]
+        self.assertEqual(self.store.role_prompt(self.s, prompt), prompt)
