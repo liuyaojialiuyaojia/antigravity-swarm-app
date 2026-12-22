@@ -629,6 +629,15 @@ class RemoteMountSkipTest(unittest.TestCase):
         paths = [p for p, _ in found]
         self.assertEqual(paths, [orig_realpath(local_md)])
 
+    def test_parse_proc_net_listen_ports(self):
+        sample = (
+            "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
+            "   0: 0100007F:9F10 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1001        0 12345 1 0\n"
+            "   1: 0100007F:1F90 0100007F:C350 01 00000000:00000000 00:00000000 00000000  1001        0 12345 1 0\n"
+            "   2: 0100007F:A000 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1001        0 99999 1 0\n"
+        )
+        self.assertEqual(runner._parse_proc_net_listen_ports(sample, {"12345"}), [0x9F10])
+
 
 if __name__ == "__main__":
     unittest.main()

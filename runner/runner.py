@@ -13843,6 +13843,51 @@ def agy_discovery(pid):
     return {}
 
 
+def _parse_proc_net_listen_ports(proc_net_text, socket_inodes):
+    """Parse listening TCP ports for the given socket inode set from Linux /proc/net/tcp{,6}."""
+    ports = []
+    for line in proc_net_text.splitlines()[1:]:
+        parts = line.split()
+        if len(parts) < 10 or parts[3] != "0A" or parts[9] not in socket_inodes:
+            continue
+        _, _, port_hex = parts[1].rpartition(":")
+        try:
+            ports.append(int(port_hex, 16))
+        except ValueError:
+            pass
+    return ports
+
+
+def _listening_tcp_ports(pid):
+    """Return TCP listening ports owned by pid without invoking lsof on Linux (lsof blocks on dead NFS)."""
+    if sys.platform.startswith("linux"):
+        inodes = set()
+        fd_dir = "/proc/%d/fd" % int(pid)
+        try:
+            for name in os.listdir(fd_dir):
+                try:
+                    target = os.readlink(os.path.join(fd_dir, name))
+                except OSError:
+                    continue
+                if target.startswith("socket:[") and target.endswith("]"):
+                    inodes.add(target[8:-1])
+        except OSError:
+            return []
+        if not inodes:
+            return []
+        ports = []
+        for tbl in ("/proc/net/tcp", "/proc/net/tcp6"):
+            try:
+                with open(tbl, "r", encoding="utf-8", errors="replace") as fh:
+                    ports.extend(_parse_proc_net_listen_ports(fh.read(), inodes))
+            except OSError:
+                continue
+        return sorted(set(ports))
+    out = subprocess.run(["lsof", "-nP", "-a", "-p", str(pid), "-iTCP", "-sTCP:LISTEN"], env=ENV,
+                         capture_output=True, text=True, timeout=10).stdout
+    return [int(p) for p in re.findall(r":(\d+) \(LISTEN\)", out)]
+
+
 def language_server(method, body, timeout=20, sid=None, account=None):
     """One call to the language server inside an agy process (Connect JSON over a local port): the
     one serving conversation `sid`, else the home folder's process of `account`. Each account's
@@ -13859,9 +13904,7 @@ def language_server(method, body, timeout=20, sid=None, account=None):
     if not ports and disc.get("httpPort"):
         ports = [int(disc["httpPort"])]
     if not ports:
-        out = subprocess.run(["lsof", "-nP", "-a", "-p", str(pid), "-iTCP", "-sTCP:LISTEN"], env=ENV,
-                             capture_output=True, text=True, timeout=10).stdout
-        ports = [int(p) for p in re.findall(r":(\d+) \(LISTEN\)", out)]
+        ports = _listening_tcp_ports(pid)
     for port in ports:
         req = urllib.request.Request(
             "http://127.0.0.1:%d/exa.language_server_pb.LanguageServerService/%s" % (port, method),
