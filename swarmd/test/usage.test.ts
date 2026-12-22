@@ -153,6 +153,41 @@ describe("Claude quota access denied", () => {
       expect(payload.accounts).toContainEqual({ ...ok, stale: true });
     }
   });
+
+  it("collapses anonymous 403s on the same default slot across machines even after snapshots expire", () => {
+    const { payload } = mergeUsage(
+      [["mac", { accounts: [failed] }], ["server", { accounts: [denied] }]],
+      undefined,
+      1000,
+    );
+    expect(payload.accounts).toHaveLength(1);
+    expect(payload.accounts[0]).toMatchObject({ error: expect.stringContaining("403"), plan: null, limits: [] });
+  });
+
+  it("resolves a machine's anonymous Antigravity timeout via its prior slot snapshot without adding a red tile", () => {
+    const macAgy = {
+      name: "Antigravity", kind: "antigravity", slot: "antigravity", account_id: "agy:default",
+      email: "user@example.com", plan: "Google AI Ultra",
+      limits: [{ id: "gemini-weekly", title: "Gemini, Week", remaining: 0.64, key: true }],
+      note: "user@example.com",
+    };
+    const srvAgy = { ...macAgy, account_id: "agy:antigravity", plan: null };
+    const seeded = mergeUsage([["mac", { accounts: [macAgy] }], ["server", { accounts: [srvAgy] }]], undefined, 0);
+    const srvTimeout = {
+      name: "Antigravity", kind: "antigravity", slot: "antigravity", account_id: "agy:antigravity",
+      email: "", plan: null, limits: [], note: "", error: "agy usage timed out",
+    };
+    // Both answer: Mac's healthy tile wins cleanly (no duplicate red tile).
+    const both = mergeUsage([["server", { accounts: [srvTimeout] }], ["mac", { accounts: [macAgy] }]], seeded.stored, 1000);
+    expect(both.payload.accounts).toHaveLength(1);
+    expect(both.payload.accounts[0].email).toBe("user@example.com");
+    expect(both.payload.accounts[0].error).toBeUndefined();
+    // Only server answers with timeout: falls back to stale snapshot instead of red error tile.
+    const onlySrv = mergeUsage([["server", { accounts: [srvTimeout] }]], seeded.stored, 2000);
+    expect(onlySrv.payload.accounts).toHaveLength(1);
+    expect(onlySrv.payload.accounts[0]).toMatchObject({ email: "user@example.com", stale: true });
+    expect(onlySrv.payload.accounts[0].error).toBeUndefined();
+  });
 });
 
 describe("mergeUsage with two Antigravity accounts", () => {

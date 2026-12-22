@@ -120,7 +120,7 @@ function isUnsignedPlaceholder(a: UsageAccount): boolean {
 
 function isTransientError(error: string | null | undefined): boolean {
   if (!error) return false;
-  return /\b(429|5\d\d)\b|unreachable|unavailable/i.test(error);
+  return /\b(429|5\d\d)\b|unreachable|unavailable|timed?\s*out|did not answer/i.test(error);
 }
 
 function isDefaultAgy(a: UsageAccount): boolean {
@@ -206,13 +206,25 @@ export function mergeUsage(
     if (!existing || entry.savedAt > existing.savedAt) prevByKey[key] = entry;
   }
 
-  // A 403 can omit the email, and account IDs can differ across machines.
-  // Only resolve an anonymous denial through a unique prior login on that machine and slot.
+  // An error or 403 can omit the email, and local account IDs can differ across machines.
+  // Resolve an anonymous failure through a unique prior login on that machine, engine family and slot;
+  // when no prior snapshot exists (e.g. a long-standing 403), collapse identical anonymous denials on
+  // the same slot and name so two machines do not render duplicate red 403 cards.
+  const familyOf = (a: UsageAccount) => (isAntigravity(a) ? "antigravity" : isCodex(a) ? "codex" : "claude");
   function reportKey(machine: string, a: UsageAccount): string {
-    if (claudeDenied(a) && a.slot && !a.email?.trim() && !a.note?.includes("@")) {
+    const anonymous = !a.email?.trim() && !a.note?.includes("@");
+    if (!hasLimits(a) && a.slot && anonymous) {
+      const fam = familyOf(a);
       const matches = Object.entries(prevByKey).filter(([, entry]) =>
-        entry.account.kind === "claude" && entry.account.slot === a.slot && entry.machines?.includes(machine));
+        familyOf(entry.account) === fam && entry.account.slot === a.slot && entry.machines?.includes(machine));
       if (matches.length === 1) return matches[0][0];
+      if (claudeDenied(a)) {
+        const name = a.name.trim().toLowerCase();
+        const same = [...seen.entries()].find(([, cur]) =>
+          claudeDenied(cur) && !cur.email?.trim() && !cur.note?.includes("@") &&
+          cur.slot === a.slot && cur.name.trim().toLowerCase() === name);
+        if (same) return same[0];
+      }
     }
     return accountKey(a);
   }
