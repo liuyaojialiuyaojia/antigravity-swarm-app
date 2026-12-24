@@ -2416,10 +2416,11 @@ def role_block(roles, include_skills):
         if role == "discussion":
             lines.append(f"Explore freely. {neutral} When a choice changes what gets reported or claimed "
                          "after seeing results, name the strongest objection and the disclosure it needs. "
-                         "Read the lead’s latest report when progress affects your advice. "
-                         "Take confirmed decisions and material risks that affect the plan or the validity of results "
-                         "to the lead, and settle routine operations directly with whoever is running them. "
-                         "Cite the source post and mark your own suggestions.")
+                         "Set direction, priorities and owners with the user and coordinate across tasks. Dispatch only "
+                         "confirmed decisions, not open exploration. Proactively report important milestones and decisions "
+                         "the user must make. Send confirmed research decisions with sources to the Coordinator for "
+                         "independent checks and weigh its objections on evidence. Label your suggestions. "
+                         "Settle operations with Monitor or whoever runs them.")
             continue
         if role == "writing":
             prefix = "" if "discussion" in roles else neutral + " "

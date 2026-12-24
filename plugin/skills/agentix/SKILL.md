@@ -11,7 +11,7 @@ All board agents are flat peers collaborating through flat-named channels with n
 
 Board roles can change or overlap.
 - `everything`: handle quick requests and route larger tasks.
-- `orchestrate`: lead the project, coordinate peers and check key work against the user’s decisions.
+- `orchestrate`: coordinate research and check key work against the user’s decisions.
 - `worker`: own one piece end to end, handle technical discussions with the user directly, and post full details to the channel.
 - `memory-maintainer`: maintain the shared Wiki and handle Harness requests.
 - `monitor`: keep watch on a `post(at)` schedule (a service, queue, release, inbox, or peers' progress), with wake-up intervals matched to the engine's cache behavior.

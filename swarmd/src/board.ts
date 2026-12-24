@@ -897,28 +897,30 @@ export class Board {
       if (now < deadline) { schedule(deadline); continue; }
       const recipients = new Set<string>();
       const desk = now >= i.started + DESK_DELAY;
+      const owner = agents.find(a => has(a, "everything") && eligible(a));
       if (desk) {
-        const owner = agents.find(a => has(a, "everything") && eligible(a));
         if (!owner) { schedule(now + 60_000); continue; }
         recipients.add(owner.name);
       } else {
         for (const a of affected) {
-          // Explicit parentage only. Folder names and similar titles are not proof of ownership.
-          const lead = [a.pin, a.spawned_by].filter(n => n && n !== "none" && n !== "toplevel")
-            .map(n => agents.find(b => b.name === n && has(b, "orchestrate") && eligible(b))).find(Boolean);
-          if (lead) recipients.add(lead.name);
-          else if (has(a, "orchestrate")) {
-            const peer = agents.find(b => (b.pin === a.name || b.spawned_by === a.name) && has(b, "worker") && eligible(b));
-            if (peer) recipients.add(peer.name);
-          }
+          // A shared workspace or a common Everything parent does not identify a project.
+          const parents = [a.pin, a.spawned_by].filter(n => n && n !== "none" && n !== "toplevel")
+            .map(n => agents.find(b => b.name === n)).filter((b): b is Row => !!b);
+          const project = [a, ...parents].find(b => has(b, "orchestrate") || has(b, "discussion"));
+          const monitors = agents.filter(b => has(b, "monitor") && eligible(b) &&
+            (parents.includes(b) || (project && (b.pin === project.name || b.spawned_by === project.name))));
+          const operator = monitors.length === 1 ? monitors[0] : parents.find(b => has(b, "discussion") && eligible(b));
+          const target = operator ?? owner;
+          if (target) recipients.add(target.name);
         }
+        if (!recipients.size) { schedule(now + 60_000); continue; }
         schedule(i.started + DESK_DELAY);
       }
       for (const name of recipients) {
         const detail = i.session ? say("看板工具加载失败", "board tool preload failed") : say("运行器离线", "runner offline");
         const action = desk
           ? say("请协调临时接替未完成工作，恢复后交还原负责人。", "Coordinate temporary cover for unfinished work, then hand back on recovery.")
-          : say("请核实影响，必要时由团队临时接手。", "Check the impact and arrange temporary cover if needed.");
+          : say("请核实影响并跟进到恢复。", "Check the impact and follow through until recovery.");
         notify(name, say(`${who} 的${label}异常已持续 ${Math.floor((now-i.started)/60000)} 分钟，${detail}。${action}`,
                          `${who}: ${label} unavailable for ${Math.floor((now-i.started)/60000)} min (${detail}). ${action}`));
       }
@@ -2276,7 +2278,7 @@ export class Board {
         changed.push(roles.length ? `roles [${roles.join(", ")}]` : "roles cleared");
         if (me.name === a.name) {
           changed.push("apply the replacement now and drop prior roles");
-          if (roles.includes("discussion")) changed.push("explore freely, take decisions or risks that affect the plan or result validity to the lead, settle routine operations with whoever is running them, and cite source posts while marking your own suggestions");
+          if (roles.includes("discussion")) changed.push("set direction, priorities and owners with the user, dispatch only confirmed decisions, proactively report milestones and open decisions, send confirmed research decisions with sources to the Coordinator, weigh its objections on evidence and settle operations with Monitor or whoever runs them");
           const skills = roles.filter(r => r !== "discussion").map(r => r === "writing" ? "paper-writing" : r);
           if (skills.length) changed.push(`load ${skills.join(", ")}`);
         }

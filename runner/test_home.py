@@ -41,7 +41,7 @@ class NewHomeTest(unittest.TestCase):
         self.assertFalse((self.home / ".claude").exists())
         self.assertTrue((self.home / ".codex/skills/worker/SKILL.md").is_file())
 
-    def test_project_lead_can_verify_work_across_engines(self):
+    def test_research_coordinator_can_verify_work_across_engines(self):
         self.run_home()
         for folder in (".claude/skills", ".codex/skills", ".gemini/config/skills"):
             root = self.home / folder
@@ -54,9 +54,18 @@ class NewHomeTest(unittest.TestCase):
             self.assertNotIn("reload this skill", lead)
             self.assertIn("Leave Monitor channels unsubscribed", lead)
             self.assertIn("Send reproducible defects to the Worker", monitor)
-            self.assertIn("retries and routine tests within approved limits", monitor)
-            self.assertIn("Alert the lead, with the run ID and links, to milestones", monitor)
-            self.assertIn("decisions that affect the plan or the validity of results", monitor)
+            self.assertIn("retries, recovery and routine tests within approved limits", monitor)
+            self.assertIn("Alert the Coordinator, with the run ID and links, to milestones", monitor)
+            self.assertIn("anything that may affect the validity of results", monitor)
+            self.assertIn("A reported outage stays yours", monitor)
+            self.assertIn("keep an owner and a next check", monitor)
+            self.assertNotIn("or waits on Ada after asking", monitor)
+            self.assertIn("Your authority ends at research quality", lead)
+            self.assertIn("plan, implementation, data, conclusions or paper", lead)
+            self.assertIn("Discussion’s included", lead)
+            self.assertIn("Bring unresolved research disagreements to Ada with evidence", lead)
+            self.assertIn("Operations belong to Monitor", lead)
+            self.assertIn("A passing test can still exercise a different method", lead)
             self.assertNotIn("Load the assigned role skill", guide)
             self.assertNotIn("board-only orchestrator", lead)
             self.assertNotIn("for coordination only", guide)

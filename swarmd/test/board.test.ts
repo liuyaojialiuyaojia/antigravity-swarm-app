@@ -1984,9 +1984,12 @@ describe("persistent board roles", () => {
     const n = t.sent.length;
     const result = t.call("lead", "update", { roles });
     expect(result.isError).toBe(false);
-    expect(result.text).toContain("plan or result validity to the lead");
-    expect(result.text).toContain("routine operations with whoever is running them");
-    expect(result.text).toContain("cite source posts while marking your own suggestions");
+    expect(result.text).toContain("set direction, priorities and owners with the user");
+    expect(result.text).toContain("dispatch only confirmed decisions");
+    expect(result.text).toContain("proactively report milestones and open decisions");
+    expect(result.text).toContain("research decisions with sources to the Coordinator");
+    expect(result.text).toContain("weigh its objections on evidence");
+    expect(result.text).toContain("settle operations with Monitor or whoever runs them");
     expect(t.named.at(-1).agents.lead.roles).toEqual(roles);
     expect(t.sent.length).toBe(n);
     expect(t.call("lead","agents").text).toContain("roles [orchestrate, discussion]");
@@ -2027,12 +2030,12 @@ describe("persistent board roles", () => {
 });
 
 describe("runner and MCP incident routing", () => {
-  function team() {
+  function team(parentRoles = ["orchestrate", "discussion"]) {
     const t = setup();
     t.online.add("server");
     t.board.receive("server", { type:"hello", engines:t.engines, busy:[] });
     for (const [name, role, machine] of [["lead","orchestrate","mac"],["desk","everything","mac"],["watch","monitor","server"]]) {
-      const {name: id} = t.board.adopt(machine, { session_id: name+"-id", roles:[role], pin: name === "watch" ? "lead" : "toplevel" });
+      const {name: id} = t.board.adopt(machine, { session_id: name+"-id", roles:name === "lead" ? parentRoles : [role], pin: name === "watch" ? "lead" : "toplevel" });
       t.sql.exec("UPDATE agents SET name = ? WHERE name = ?", name, id);
     }
     expect(t.call("desk","subscribe",{channel:"*",from:"agentix"}).isError).toBe(false);
@@ -2055,7 +2058,76 @@ describe("runner and MCP incident routing", () => {
     expect(t.sends()).toEqual([]);
   });
 
-  it("alerts the host once, defers wildcard Everything, and hands back after stable recovery", () => {
+  it("sends a worker outage to the project monitor first and escalates only if still down", () => {
+    const t = team();
+    t.board.adopt("server", {session_id:"unrelated", roles:["monitor"], pin:"desk"});
+    const worker = t.board.adopt("mac", {session_id:"worker", roles:["worker"], pin:"lead"});
+    t.board.receive("mac", {type:"mcp_health", mcp_failed:["worker"]});
+    t.tick(180_000);
+    t.board.due();
+    expect(t.sends()).toEqual(["watch"]);
+    expect(t.sent.at(-1).text).toContain("@" + worker.name);
+    t.end("watch");
+    t.tick(12*60_000);
+    t.board.due();
+    expect(t.sends()).toEqual(["watch","desk"]);
+  });
+
+  it("retries an undelivered incident without treating a coordinator as the operator", () => {
+    const t = team(["orchestrate"]);
+    t.online.delete("mac");
+    t.snapshot(["watch-id"]);
+    t.tick(180_000);
+    expect(t.board.due()).toBeGreaterThan(t.now());
+    expect(t.sends()).toEqual([]);
+    t.online.add("mac");
+    t.tick(60_000);
+    t.board.due();
+    expect(t.sends()).toEqual(["desk"]);
+  });
+
+  it("follows the explicit Discussion link even when the sidebar is folded under a coordinator", () => {
+    const t = team(["orchestrate"]);
+    const d = t.board.adopt("mac", {session_id:"decision", roles:["discussion"], pin:"toplevel"});
+    t.sql.exec("UPDATE agents SET spawned_by=? WHERE name='watch'", d.name);
+    t.snapshot(["watch-id"]);
+    t.tick(180_000);
+    t.board.due();
+    expect(t.sends()).toEqual([d.name]);
+    expect(t.sent.at(-1).text).toContain("@watch");
+  });
+
+  it("does not send recovery work back to an impaired Discussion", () => {
+    const t = team(["discussion"]);
+    t.board.receive("mac", {type:"mcp_health",mcp_failed:["lead-id"]});
+    t.snapshot(["watch-id"]);
+    t.tick(180_000);
+    t.board.due();
+    expect(t.sends()).toEqual(["desk"]);
+    expect(t.sent.at(-1).text).toContain("@watch");
+    expect(t.sent.at(-1).text).toContain("@lead");
+  });
+
+  it("routes an operations incident to Everything when Discussion has no explicit link", () => {
+    const t = team(["orchestrate"]);
+    t.board.adopt("mac", {session_id:"other", roles:["discussion"], pin:"toplevel"});
+    t.snapshot(["watch-id"]);
+    t.tick(180_000);
+    t.board.due();
+    expect(t.sends()).toEqual(["desk"]);
+    t.end("desk");
+    t.tick(12*60_000);
+    t.board.due();
+    expect(t.sends()).toEqual(["desk","desk"]);
+    t.end("desk");
+    t.snapshot([]);
+    t.tick(60_000);
+    t.board.due();
+    expect(t.sends()).toEqual(["desk","desk","desk"]);
+    expect(t.sent.at(-1).text).toMatch(/recovered|已恢复/);
+  });
+
+  it("alerts the linked Discussion once, defers wildcard Everything, and hands back after stable recovery", () => {
     const t = team();
     t.snapshot(["watch-id"]);
     t.tick(180_000);

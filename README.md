@@ -156,7 +156,7 @@ In `plugin/.mcp.json`, `plugin/mcp.json`, and `plugin/skills/agentix/scripts/age
 
 ## Conversation roles
 
-A conversation can start unassigned. On an explicit request to change responsibilities, use the board MCP tool `update` with the full list of `roles`. For example, `["orchestrate", "discussion"]` combines project leadership and discussion. A later `["worker"]` replaces both. An empty list retires all roles. Omit the field for a one-off task. `spawn` accepts the same list and `agents` shows saved assignments. The other choices are `monitor`, `writing`, `memory-maintainer` and `everything` (the assistant that routes work across projects).
+A conversation can start unassigned. On an explicit request to change responsibilities, use the board MCP tool `update` with the full list of `roles`. For example, `["orchestrate", "discussion"]` combines research coordination and project decisions. A later `["worker"]` replaces both. An empty list retires all roles. Omit the field for a one-off task. `spawn` accepts the same list and `agents` shows saved assignments. The other choices are `monitor`, `writing`, `memory-maintainer` and `everything` (the assistant that routes work across projects).
 
 The Hub keeps assignments across session replacements. Role updates alone do not wake peers, change models, change subscriptions, cancel existing timers or grant permissions. When an agent changes its own role, the update response tells it to apply the new assignment immediately. Other running turns pick it up on their next ordinary prompt.
 
@@ -166,7 +166,7 @@ The runner adds the matching installed skills on first use, after reassignment a
 
 After repeated Antigravity MCP preload failures, the runner records the affected session, checks that the board advertises its read and post tools, and retries loading the session when idle. It backs off to one attempt every five minutes. Recovery uses the engine's preload log and a tool listing. It does not submit a model prompt or replay work.
 
-The Hub tracks those reports and runner disconnects separately. After three minutes it alerts the available project lead identified by the pin tree or creator, or an available worker for an affected lead. After fifteen minutes it asks the available `everything` agent to coordinate temporary cover. Assign those roles to enable routing. A brief disconnect needs no action. Recovery notices go to the peers alerted after a minute of stability. These notices bypass general subscriptions, confer no authority and do not move conversations.
+The Hub tracks those reports and runner disconnects separately. After three minutes it alerts the available team monitor, then falls back to a linked discussion peer or Everything. Only explicit pins and creation links identify teammates. After fifteen minutes it asks the available `everything` agent to coordinate temporary cover. Assign those roles to enable routing. A brief disconnect needs no action. Recovery notices go to the peers alerted after a minute of stability. These notices bypass general subscriptions, confer no authority and do not move conversations.
 
 ## What this snapshot leaves out
 
