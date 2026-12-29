@@ -2366,4 +2366,54 @@ describe("review isolation and idle handoff", () => {
     expect(board.agent(target)?.pin).toBe("toplevel");
     end(target);
   });
+
+  it("blocks forced recycle after a late Stop, refuses arming while retries are pending, and ignores stale session bindings", () => {
+    const { board, call, sent } = setup();
+    const lead = board.adopt("mac", { session_id: "S-LEAD", engine: "claude-code", model: "opus" }).name;
+    const target = board.adopt("mac", { session_id: "S-OLD", engine: "claude-code", model: "opus" }).name;
+    board.post(target, target, "init", "open", []);
+    board.step(target, "user", null, "original", null);
+
+    // 1. Arm manual recycle, issue force hint, then user presses Stop before Runner claims recycle
+    expect(call(lead, "update", { agent: target, recycle: true }).isError).toBe(false);
+    const hint = board.idleHint(board.agent(target)!).idle_hint;
+    expect(hint).toMatchObject({ agent: target, board: false, force: true });
+    board.markStopped("S-OLD");
+    expect(Number(board.agent(target)?.stopped_at)).toBeGreaterThan(0);
+    expect(Number(board.agent(target)?.recycle_pending)).toBe(0);
+    const blocked = board.recycle("mac", { ...hint, from: "S-OLD", to: "S-NEW" });
+    expect(blocked.ok).toBe(false);
+    expect(board.agent(target)?.session_id).toBe("S-OLD");
+    expect(Number(board.agent(target)?.stopped_at)).toBeGreaterThan(0);
+
+    // 2. Undelivered turn waiting for retry (retries > 0) refuses update(recycle=true)
+    board.clearStopped("S-OLD");
+    expect(call(lead, "post", { channel: target, title: "wake", text: "go", to: [target] }).isError).toBe(false);
+    const turn = board.agent(target)!.turn;
+    board.receive("mac", { type: "turn_end", agent: target, turn, stop: "error", error: "busy", undelivered: true });
+    expect(Number(board.agent(target)?.retries)).toBe(1);
+    const armWhileRetry = call(lead, "update", { agent: target, recycle: true });
+    expect(armWhileRetry.isError).toBe(true);
+    expect(armWhileRetry.text).toContain("retry");
+
+    // 3. Stale session binding from an earlier cancelled turn does not clobber a newer turn
+    expect(call(lead, "spawn", { id: "fresh-peer", name: "Fresh", brief_title: "t1", channel: "fresh-ch", brief: "first", repo: "none" }).isError).toBe(false);
+    const t1 = board.agent("fresh-peer")!.turn;
+    expect(call(lead, "update", { agent: "fresh-peer", archived: true }).isError).toBe(false);
+    expect(call(lead, "update", { agent: "fresh-peer", archived: false }).isError).toBe(false);
+    board.say("fresh-peer", "turn 2");
+    const t2 = board.agent("fresh-peer")!.turn;
+    expect(t2).toBeGreaterThan(t1);
+    board.receive("mac", { type: "session", agent: "fresh-peer", turn: t1, session_id: "S-STALE-1" });
+    expect(board.agent("fresh-peer")?.session_id).toBeNull();
+    board.receive("mac", { type: "session", agent: "fresh-peer", turn: t2, session_id: "S-LIVE-2" });
+    expect(board.agent("fresh-peer")?.session_id).toBe("S-LIVE-2");
+
+    // 4. Self-archiving documents that the current turn finishes cleanly without self-cancelling
+    const beforeSelf = sent.length;
+    const selfRes = call("fresh-peer", "update", { archived: true });
+    expect(selfRes.isError).toBe(false);
+    expect(selfRes.text).toContain("current turn finishes cleanly");
+    expect(sent.slice(beforeSelf).some((m) => m.type === "cancel" && m.agent === "fresh-peer")).toBe(false);
+  });
 });

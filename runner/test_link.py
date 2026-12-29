@@ -868,5 +868,72 @@ class ProxyTest(unittest.TestCase):
             log_mock.assert_not_called()
 
 
+class TurnCancelRaceTest(unittest.TestCase):
+    def test_cancel_during_get_skips_message_send_and_follow(self):
+        ln = link.Link("box")
+        turn = link.Turn("s-existing")
+        ln.turns["a"] = turn
+        out_msgs = []
+        calls = []
+
+        def fake_ask(method, path, body=None, timeout=None):
+            calls.append((method, path))
+            if method == "GET" and path.startswith("/v1/sessions/s-existing"):
+                # Archive/cancel arrives while GET is in flight
+                turn.cancelled = True
+                return {"session": {"id": "s-existing", "items": [], "model": "opus", "account": "claude-code"}}
+            raise AssertionError(f"unexpected call after cancel: {method} {path}")
+
+        class _Loop:
+            def call_soon_threadsafe(self, fn, *args):
+                fn(*args)
+
+        with mock.patch.object(link, "ask", side_effect=fake_ask), \
+             mock.patch.object(ln, "follow", side_effect=AssertionError("follow must not run")), \
+             mock.patch.object(ln, "out", side_effect=out_msgs.append), \
+             mock.patch.object(link.state, "save"):
+            ln.turn({"agent": "a", "turn": 3, "engine": "claude-code", "cwd": "/tmp", "model": "opus",
+                     "session_id": "s-existing", "text": "hello"}, turn, _Loop())
+
+        self.assertEqual(calls, [("GET", "/v1/sessions/s-existing?limit=40&follow=1")])
+        end = next(m for m in out_msgs if m.get("type") == "turn_end")
+        self.assertEqual(end["stop"], "cancelled")
+
+    def test_cancel_during_delayed_session_create_cancels_created_sid_and_skips_binding(self):
+        ln = link.Link("box")
+        turn = link.Turn(None)
+        ln.turns["a"] = turn
+        out_msgs = []
+        cancels = []
+
+        def fake_ask(method, path, body=None, timeout=None):
+            if method == "POST" and path == "/v1/sessions":
+                # Archive/cancel arrives while POST /v1/sessions is still creating the session
+                turn.cancelled = True
+                return {"session": {"id": "s-delayed-1"}}
+            raise AssertionError(f"unexpected ask: {method} {path}")
+
+        def fake_fire(method, path, body=None):
+            cancels.append((method, path))
+
+        class _Loop:
+            def call_soon_threadsafe(self, fn, *args):
+                fn(*args)
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.object(link, "ask", side_effect=fake_ask), \
+             mock.patch.object(link, "_fire_ask", side_effect=fake_fire), \
+             mock.patch.object(ln, "follow", side_effect=AssertionError("follow must not run")), \
+             mock.patch.object(ln, "out", side_effect=out_msgs.append), \
+             mock.patch.object(link.state, "save"):
+            ln.turn({"agent": "a", "turn": 1, "engine": "claude-code", "cwd": tmp, "model": "opus",
+                     "session_id": None, "text": "first turn"}, turn, _Loop())
+
+        self.assertEqual(cancels, [("POST", "/v1/sessions/s-delayed-1/cancel")])
+        self.assertFalse(any(m.get("type") == "session" for m in out_msgs))
+        end = next(m for m in out_msgs if m.get("type") == "turn_end")
+        self.assertEqual(end["stop"], "cancelled")
+
+
 if __name__ == "__main__":
     unittest.main()

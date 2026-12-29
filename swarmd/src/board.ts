@@ -1241,7 +1241,7 @@ export class Board {
    *  creating an empty session, then claims it against this exact board turn. */
   idleHint(a: Row, turn?: number): Row {
     const force = Boolean(a.recycle_pending);
-    if (a.working || (!force && a.stopped_at) || !a.session_id || a.retries || Number(a.archived_at) > 0) return {};
+    if (a.working || a.stopped_at || !a.session_id || a.retries || Number(a.archived_at) > 0) return {};
     const last = this.one("SELECT step, ts FROM steps WHERE agent = ? ORDER BY step DESC LIMIT 1", a.name);
     if (!force) {
       if (!last || this.now() - last.ts < 3_600_000) return {};
@@ -1262,7 +1262,7 @@ export class Board {
     const force = Boolean(input.force);
     const a = this.agent(agent);
     if (!a || a.machine !== machine || !from || typeof to !== 'string' || !to || from === to || a.turn !== turn
-        || Number(a.archived_at) > 0 || (!force && a.stopped_at)) return { ok: false };
+        || Number(a.archived_at) > 0 || a.stopped_at) return { ok: false };
     const key = "idle:" + from;
     const retry = a.session_id === to && this.isRetired(from) &&
       this.one("SELECT 1 FROM steps WHERE agent = ? AND key = ?", agent, key);
@@ -1644,6 +1644,7 @@ export class Board {
       if (m.type !== "step") return;
     }
     if (m.type === "session") {
+      if (m.turn !== undefined && m.turn !== a.turn) return;
       this.sql.exec("UPDATE agents SET session_id = ? WHERE name = ?", m.session_id, a.name);
       if (a.session_id !== m.session_id) this.dress(a, machine, m.session_id);
       if (a.display_name) this.retitle(a.name);
@@ -1834,7 +1835,7 @@ export class Board {
   /** Pure turn interruption: cancels the active turn only; keeps subscriptions, scheduled wakes, pin and history. */
   stop(a: Row): void {
     if (a.working) {
-      this.sql.exec("UPDATE agents SET stopped_at = ? WHERE name = ?", this.now(), a.name);
+      this.sql.exec("UPDATE agents SET stopped_at = ?, recycle_pending = 0 WHERE name = ?", this.now(), a.name);
       this.link.send(a.machine, { type: "cancel", agent: a.name, session_id: a.session_id });
     }
   }
@@ -1904,10 +1905,10 @@ export class Board {
     return true;
   }
 
-  /** The user pressed Stop on a conversation in the app: mark it stopped so a concurrent restart never auto-resumes it. */
+  /** The user pressed Stop on a conversation in the app: mark it stopped so a concurrent restart or in-flight recycle never auto-resumes it. */
   markStopped(session: string): void {
     const a = this.bySession(session);
-    if (a) this.sql.exec("UPDATE agents SET stopped_at = ? WHERE name = ?", this.now(), a.name);
+    if (a) this.sql.exec("UPDATE agents SET stopped_at = ?, recycle_pending = 0 WHERE name = ?", this.now(), a.name);
   }
 
   /** The user sent a message to a conversation from the app: clear manual stop and archive flags. */
@@ -1916,7 +1917,31 @@ export class Board {
     if (a && (a.stopped_at || Number(a.archived_at) > 0)) {
       const wasArchived = Number(a.archived_at) > 0;
       this.sql.exec("UPDATE agents SET stopped_at = 0, archived_at = 0 WHERE name = ?", a.name);
-      if (wasArchived) this.names();
+      if (wasArchived) {
+        this.step(a.name, "system", null, "Agent unarchived.", null);
+        this.names();
+      }
+    }
+  }
+
+  /** Clears stop/archive flags after a direct App message is accepted by the runner, without clobbering a newer concurrent Stop or archive. */
+  clearStoppedIfUnchanged(session: string, expectedStoppedAt: number, expectedArchivedAt: number): void {
+    const a = this.bySession(session);
+    if (!a) return;
+    const curStopped = Number(a.stopped_at) || 0;
+    const curArchived = Number(a.archived_at) || 0;
+    const clearStop = expectedStoppedAt > 0 && curStopped === expectedStoppedAt;
+    const clearArchive = expectedArchivedAt > 0 && curArchived === expectedArchivedAt;
+    if (!clearStop && !clearArchive) return;
+    this.sql.exec(
+      "UPDATE agents SET stopped_at = ?, archived_at = ? WHERE name = ?",
+      clearStop ? 0 : curStopped,
+      clearArchive ? 0 : curArchived,
+      a.name,
+    );
+    if (clearArchive) {
+      this.step(a.name, "system", null, "Agent unarchived.", null);
+      this.names();
     }
   }
 
@@ -2432,6 +2457,7 @@ export class Board {
           if (!a.session_id) refuse(`${a.name} has no conversation yet to recycle`);
           if (a.name === me.name) refuse(`cannot recycle yourself (${a.name}) mid-turn; ask another agent once you are idle`);
           if (a.working) refuse(`${a.name} is in a turn; wait for it to finish or stop it before recycling`);
+          if (Number(a.retries) > 0) refuse(`${a.name} has an undelivered turn waiting to retry; wait for retry or stop/kill it before recycling`);
         }
       }
 
@@ -2490,9 +2516,11 @@ export class Board {
           changed.push("review existing wakes and subscriptions for work that still needs coverage");
       }
       if (archivedArg === true) {
-        const res = this.archive(a, a.name === me.name);
+        const selfArchive = a.name === me.name;
+        const res = this.archive(a, selfArchive);
         const promo = res.promoted.length ? `; promoted ${res.promoted.map((p) => `@${p}`).join(", ")} to top level` : "";
-        changed.push(`archived (unpinned; cleared ${res.cleared.subs} sub(s), ${res.cleared.later} scheduled wake(s), ${res.cleared.inbox} queued inbox item(s)${promo})`);
+        const selfNote = selfArchive ? "; current turn finishes cleanly" : "";
+        changed.push(`archived (unpinned; cleared ${res.cleared.subs} sub(s), ${res.cleared.later} scheduled wake(s), ${res.cleared.inbox} queued inbox item(s)${promo}${selfNote})`);
       } else if (archivedArg === false) {
         changed.push(this.reopen(a) ? "unarchived" : "already active (not archived)");
       } else if (killed) {
@@ -2505,9 +2533,9 @@ export class Board {
 
       if (recycleArg === true) {
         this.sql.exec("UPDATE agents SET recycle_pending = 1, stopped_at = 0 WHERE name = ?", a.name);
-        this.step(a.name, "system", null, "Manual recycle armed; next message or wake starts in a fresh session.", null);
+        this.step(a.name, "system", null, "Manual recycle armed; next eligible message or wake starts in a fresh session.", null);
         this.names();
-        changed.push("recycle armed (next message or wake starts in a fresh lean session, bypassing the 1 h / 180k wait)");
+        changed.push("recycle armed (next eligible plain-text message or board wake starts in a fresh lean session, bypassing the 1 h / 180k wait; slash commands, attachments, or busy/unavailable handoffs stay on the current session until eligible)");
       } else if (recycleArg === false) {
         const wasPending = Number(a.recycle_pending) > 0;
         if (wasPending) {

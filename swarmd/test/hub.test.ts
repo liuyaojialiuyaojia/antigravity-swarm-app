@@ -1236,4 +1236,51 @@ describe("idle handoff protocol", () => {
     expect(JSON.parse(requests.at(-1)!.body).idle_hint).toBeUndefined();
     expect(Number(board.agent(agent).archived_at)).toBe(0);
   });
+
+  it("blocks forced recycle when Stop arrives before claim and keeps archive intact on failed POST /messages or concurrent re-archive", async () => {
+    const { hub, connectRunner, requests } = makeHub();
+    const board = (hub as any).board;
+    let runnerMode: "ok" | "bad" | "rearchive" = "ok";
+    const lead = board.adopt("mac", { session_id: "S-LEAD", engine: "codex", model: "test" }).name;
+    const agent = board.adopt("mac", { session_id: "OLD-STOP", engine: "codex", model: "test" }).name;
+    board.step(agent, "user", null, "prompt", null);
+    connectRunner("mac", { always_on: true, default: true }, () => {
+      if (runnerMode === "bad") return { status: 400, body: { error: "text is empty" } };
+      if (runnerMode === "rearchive") {
+        // Simulate a newer archive landing while POST /messages is in flight
+        board.call(board.agent(lead)!, "update", { agent, archived: true });
+      }
+      return { status: 202, body: { ok: true } };
+    });
+    const post = (path: string, body: object) => hub.fetch(new Request("https://hub.test" + path, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+    }));
+
+    // 1. Stop arriving between POST /messages (with force hint) and /sync/recycle rejects the swap
+    expect(board.call(board.agent(lead)!, "update", { agent, recycle: true }).isError).toBe(false);
+    await post("/v1/sessions/OLD-STOP/messages", { text: "run fresh", idle_recycle: true });
+    const hint = JSON.parse(requests.at(-1)!.body).idle_hint;
+    expect(hint).toMatchObject({ agent, force: true });
+    await post("/v1/sessions/OLD-STOP/cancel", {});
+    const swap = await (await post("/sync/recycle?machine=mac", { ...hint, from: "OLD-STOP", to: "NEW-STOP" })).json();
+    expect(swap).toMatchObject({ ok: false });
+    expect(board.bySession("OLD-STOP")?.name).toBe(agent);
+
+    // 2. Empty/rejected POST /messages (HTTP 400) does NOT clear archived_at or stopped_at
+    expect(board.call(board.agent(lead)!, "update", { agent, archived: true }).isError).toBe(false);
+    const archivedBefore = Number(board.agent(agent).archived_at);
+    expect(archivedBefore).toBeGreaterThan(0);
+    runnerMode = "bad";
+    const badRes = await post("/v1/sessions/OLD-STOP/messages", { text: "   " });
+    expect(badRes.status).toBe(400);
+    expect(Number(board.agent(agent).archived_at)).toBe(archivedBefore);
+    expect(Number(board.agent(agent).stopped_at)).toBeGreaterThan(0);
+
+    // 3. A newer archive landing while an active POST /messages is in flight is NOT overwritten on 202 return
+    expect(board.call(board.agent(lead)!, "update", { agent, archived: false }).isError).toBe(false);
+    runnerMode = "rearchive";
+    const okRes = await post("/v1/sessions/OLD-STOP/messages", { text: "hi" });
+    expect(okRes.status).toBe(202);
+    expect(Number(board.agent(agent).archived_at)).toBeGreaterThan(0);
+  });
 });

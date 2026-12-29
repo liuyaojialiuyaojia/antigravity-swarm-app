@@ -1494,10 +1494,12 @@ export class Hub implements DurableObject {
         }
       }
     }
+    let msgBefore: { stoppedAt: number; archivedAt: number } | null = null;
     if (request.method === "POST" && isSession && parts.length === 4 && parts[3] === "messages") {
       if (this.board.isRetired(id)) return json({ error: "This conversation moved. Open the current conversation." }, 409);
       const current = this.board.bySession(id);
       if (current) {
+        msgBefore = { stoppedAt: Number(current.stopped_at) || 0, archivedAt: Number(current.archived_at) || 0 };
         try {
           const body = JSON.parse(new TextDecoder().decode(sent));
           delete body.idle_hint;
@@ -1505,7 +1507,6 @@ export class Hub implements DurableObject {
           forwardSent = new TextEncoder().encode(JSON.stringify(body));
         } catch { /* runner validates malformed input */ }
       }
-      this.board.clearStopped(id);
     }
     if (request.method === "POST" && isSession && parts.length === 4 && parts[3] === "cancel") {
       this.board.markStopped(id);
@@ -1547,6 +1548,9 @@ export class Hub implements DurableObject {
       if (response.status !== 404) {
         const machine = this.ctx.getTags(socket)[0];
         this.found.set(id, machine);
+        if (msgBefore && response.ok) {
+          this.board.clearStoppedIfUnchanged(id, msgBefore.stoppedAt, msgBefore.archivedAt);
+        }
         // A conversation's detail is a snapshot at the runner's number: the app keeps the changes the stream brought
         // while it loaded that are numbered after it, in this object's numbering.
         if (request.method === "GET" && response.ok && /^\/v1\/sessions\/[^/]+$/.test(url.pathname)) {

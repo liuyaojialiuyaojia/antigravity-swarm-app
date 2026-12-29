@@ -939,64 +939,84 @@ class Link:
                 is_agy = eng == "antigravity" or eng.startswith("antigravity-")
                 default = "claude-code" if is_claude else ("codex" if is_codex else "antigravity")
                 acct_changed = (is_claude or is_codex or is_agy) and (page.get("account") or default) != eng
-                if (m.get("model") and page.get("model") != m["model"]) or acct_changed:
-                    body = {"model": m["model"]}
-                    if is_claude or is_codex or is_agy:
-                        body["engine"] = eng
-                    ask("POST", "/v1/sessions/%s/model" % sid, body)
-                given = True
-                msg_payload = {"text": m["text"], "agent": m["agent"], "by": m.get("by")}
-                if "roles" in m:
-                    msg_payload.update(roles=m["roles"], role_version=m.get("role_version", 0))
-                if "compact_at" in m:
-                    msg_payload["compact_at"] = m["compact_at"]
-                if m.get("idle_hint"):
-                    msg_payload["idle_hint"] = m["idle_hint"]
-                receipt = ask("POST", "/v1/sessions/%s/messages" % sid, msg_payload)
-                handed = True
-                if (receipt or {}).get("recycled_to"):
-                    sid = turn.session_id = receipt["recycled_to"]
-                    seen = {}
-            else:
-                raw_path = str(m["cwd"] or "")
-                raw_cwd = (HOME if raw_path == "~" else os.path.join(HOME, raw_path[2:]) if raw_path.startswith("~/") else os.path.expanduser(raw_path))
-                # Never recreate removed legacy ~/Projects/... folders on cloud containers; converge onto ~/workspace.
-                # Worktree targets (~/worktrees/<agent>/<repo> or explicit `repo`) pass through without mkdir so
-                # runner's new_session creates the real git worktree.
-                legacy_projects = os.path.join(HOME, "Projects")
-                worktrees_prefix = os.path.join(HOME, "worktrees") + os.sep
-                is_worktree_target = bool(m.get("repo")) or raw_cwd.startswith(worktrees_prefix)
-                if is_worktree_target:
-                    cwd = raw_cwd
-                elif INSTANCE and (raw_cwd == legacy_projects or raw_cwd.startswith(legacy_projects + os.sep) or not os.path.isdir(raw_cwd)):
-                    cwd = os.path.join(HOME, "workspace")
-                    os.makedirs(cwd, exist_ok=True)
+                if turn.cancelled:
+                    stop, error = "cancelled", None
                 else:
-                    cwd = os.path.realpath(raw_cwd)
-                    os.makedirs(cwd, exist_ok=True)
-                given = True
-                eng = m.get("engine") or ""
-                # Non-default engines (Claude Code, Codex) and secondary accounts must be named explicitly,
-                # or runner.new_session creates an Antigravity session on account 1 (app-bugs#378).
-                post_eng = "claude" if eng == "claude-code" else (
-                    eng if (eng in ("claude", "codex") or eng.startswith(("claude-", "codex-", "antigravity-"))) else None)
-                payload = {"text": m["text"], "cwd": cwd, "model": m["model"], "agent": m["agent"],
-                           "engine": post_eng, "by": m.get("by")}
-                if "roles" in m:
-                    payload.update(roles=m["roles"], role_version=m.get("role_version", 0))
-                for k in ("title", "repo", "compact_at"):
-                    if m.get(k):
-                        payload[k] = m[k]
-                made = ask("POST", "/v1/sessions", payload)
-                handed = True
-                sid = turn.session_id = made["session"]["id"]
-                out({"type": "session", "session_id": sid})
-            # Board/brief/runner prompts render as kind="inbox"; direct prompts (by=None) were already written as a user
-            # step by swarmd's pump(). Keep `users=True` so mid-turn app steers from the user are still recorded as steps.
-            skip_user = None if m.get("by") else (m.get("text") or "").strip()
-            stop, error = self.follow(sid, seen, out, users=True, skip_user=skip_user)
-            if turn.cancelled:
-                stop, error = "cancelled", None
+                    if (m.get("model") and page.get("model") != m["model"]) or acct_changed:
+                        body = {"model": m["model"]}
+                        if is_claude or is_codex or is_agy:
+                            body["engine"] = eng
+                        ask("POST", "/v1/sessions/%s/model" % sid, body)
+                    if turn.cancelled:
+                        stop, error = "cancelled", None
+                    else:
+                        given = True
+                        msg_payload = {"text": m["text"], "agent": m["agent"], "by": m.get("by")}
+                        if "roles" in m:
+                            msg_payload.update(roles=m["roles"], role_version=m.get("role_version", 0))
+                        if "compact_at" in m:
+                            msg_payload["compact_at"] = m["compact_at"]
+                        if m.get("idle_hint"):
+                            msg_payload["idle_hint"] = m["idle_hint"]
+                        receipt = ask("POST", "/v1/sessions/%s/messages" % sid, msg_payload)
+                        handed = True
+                        if (receipt or {}).get("recycled_to"):
+                            sid = turn.session_id = receipt["recycled_to"]
+                            seen = {}
+                        if turn.cancelled:
+                            _fire_ask("POST", "/v1/sessions/%s/cancel" % sid, {})
+                            stop, error = "cancelled", None
+            else:
+                if turn.cancelled:
+                    stop, error = "cancelled", None
+                else:
+                    raw_path = str(m["cwd"] or "")
+                    raw_cwd = (HOME if raw_path == "~" else os.path.join(HOME, raw_path[2:]) if raw_path.startswith("~/") else os.path.expanduser(raw_path))
+                    # Never recreate removed legacy ~/Projects/... folders on cloud containers; converge onto ~/workspace.
+                    # Worktree targets (~/worktrees/<agent>/<repo> or explicit `repo`) pass through without mkdir so
+                    # runner's new_session creates the real git worktree.
+                    legacy_projects = os.path.join(HOME, "Projects")
+                    worktrees_prefix = os.path.join(HOME, "worktrees") + os.sep
+                    is_worktree_target = bool(m.get("repo")) or raw_cwd.startswith(worktrees_prefix)
+                    if is_worktree_target:
+                        cwd = raw_cwd
+                    elif INSTANCE and (raw_cwd == legacy_projects or raw_cwd.startswith(legacy_projects + os.sep) or not os.path.isdir(raw_cwd)):
+                        cwd = os.path.join(HOME, "workspace")
+                        os.makedirs(cwd, exist_ok=True)
+                    else:
+                        cwd = os.path.realpath(raw_cwd)
+                        os.makedirs(cwd, exist_ok=True)
+                    if turn.cancelled:
+                        stop, error = "cancelled", None
+                    else:
+                        given = True
+                        eng = m.get("engine") or ""
+                        # Non-default engines (Claude Code, Codex) and secondary accounts must be named explicitly,
+                        # or runner.new_session creates an Antigravity session on account 1 (app-bugs#378).
+                        post_eng = "claude" if eng == "claude-code" else (
+                            eng if (eng in ("claude", "codex") or eng.startswith(("claude-", "codex-", "antigravity-"))) else None)
+                        payload = {"text": m["text"], "cwd": cwd, "model": m["model"], "agent": m["agent"],
+                                   "engine": post_eng, "by": m.get("by")}
+                        if "roles" in m:
+                            payload.update(roles=m["roles"], role_version=m.get("role_version", 0))
+                        for k in ("title", "repo", "compact_at"):
+                            if m.get(k):
+                                payload[k] = m[k]
+                        made = ask("POST", "/v1/sessions", payload)
+                        handed = True
+                        sid = turn.session_id = made["session"]["id"]
+                        if turn.cancelled:
+                            _fire_ask("POST", "/v1/sessions/%s/cancel" % sid, {})
+                            stop, error = "cancelled", None
+                        else:
+                            out({"type": "session", "turn": m["turn"], "session_id": sid})
+            if not turn.cancelled:
+                # Board/brief/runner prompts render as kind="inbox"; direct prompts (by=None) were already written as a user
+                # step by swarmd's pump(). Keep `users=True` so mid-turn app steers from the user are still recorded as steps.
+                skip_user = None if m.get("by") else (m.get("text") or "").strip()
+                stop, error = self.follow(sid, seen, out, users=True, skip_user=skip_user)
+                if turn.cancelled:
+                    stop, error = "cancelled", None
         except _Halted:
             return
         except Exception as e:
