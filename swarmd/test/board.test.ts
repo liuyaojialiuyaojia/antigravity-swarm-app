@@ -2457,14 +2457,19 @@ describe("review isolation and idle handoff", () => {
     expect(Number(board.agent(target)?.retries)).toBe(0);
     expect(board.agent(target)?.working).toBe(0);
 
-    // Case B: App POST /cancel (markStopped, which does not set Runner's turn.cancelled) during armed board recycle -> undelivered -> due() must NOT resend
+    // Case B: App POST /cancel (markStopped, which does not set Runner's turn.cancelled) during armed board recycle ->
+    // even if clearStoppedIfUnchanged is called before turn_end, stopped_at/taken stay protected and due() must NOT resend
     expect(call(lead, "update", { agent: target, recycle: true }).isError).toBe(false);
     const beforeB = sent.length;
     board.say(target, "do work B");
     const wakeB = sent.slice(beforeB).find((m) => m.type === "send" && m.agent === target);
     expect(wakeB?.idle_hint).toMatchObject({ agent: target, board: true, force: true });
     board.markStopped("S-OLD");
+    const stoppedB = Number(board.agent(target)?.stopped_at);
+    expect(stoppedB).toBeGreaterThan(0);
     expect(board.recycle("mac", { ...wakeB.idle_hint, from: "S-OLD", to: "S-NEW-B" }).ok).toBe(false);
+    board.clearStoppedIfUnchanged("S-OLD", stoppedB, 0);
+    expect(Number(board.agent(target)?.stopped_at)).toBe(stoppedB); // still working, so active stop is preserved
     board.receive("mac", { type: "turn_end", agent: target, turn: wakeB.turn, stop: "error", error: "refused 503", undelivered: true });
     tick(60_000);
     board.due();

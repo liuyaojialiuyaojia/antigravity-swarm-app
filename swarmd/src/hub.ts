@@ -1498,6 +1498,9 @@ export class Hub implements DurableObject {
     if (request.method === "POST" && isSession && parts.length === 4 && parts[3] === "messages") {
       if (this.board.isRetired(id)) return json({ error: "This conversation moved. Open the current conversation." }, 409);
       const current = this.board.bySession(id);
+      if (current && current.working && Number(current.stopped_at) > 0) {
+        return json({ error: "Conversation is finishing a stop or archive. Retry in a moment." }, 409);
+      }
       if (current) {
         msgBefore = { stoppedAt: Number(current.stopped_at) || 0, archivedAt: Number(current.archived_at) || 0 };
         try {

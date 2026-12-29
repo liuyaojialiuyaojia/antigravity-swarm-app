@@ -1282,5 +1282,20 @@ describe("idle handoff protocol", () => {
     const okRes = await post("/v1/sessions/OLD-STOP/messages", { text: "hi" });
     expect(okRes.status).toBe(202);
     expect(Number(board.agent(agent).archived_at)).toBeGreaterThan(0);
+
+    // 4. App POST /messages returns 409 while an active turn is still finishing a Stop or archive cancel
+    expect(board.call(board.agent(lead)!, "update", { agent, archived: false }).isError).toBe(false);
+    runnerMode = "ok";
+    board.say(agent, "board turn");
+    expect(board.agent(agent).working).toBe(1);
+    await post("/v1/sessions/OLD-STOP/cancel", {});
+    const reqsBefore409 = requests.length;
+    const conflictRes = await post("/v1/sessions/OLD-STOP/messages", { text: "too early" });
+    expect(conflictRes.status).toBe(409);
+    expect(requests.length).toBe(reqsBefore409); // never forwarded to runner while stop is settling
+    board.receive("mac", { type: "turn_end", agent, turn: board.agent(agent).turn, stop: "error", error: "refused 503", undelivered: true });
+    expect(board.agent(agent).working).toBe(0);
+    const afterSettle = await post("/v1/sessions/OLD-STOP/messages", { text: "now ok" });
+    expect(afterSettle.status).toBe(202);
   });
 });

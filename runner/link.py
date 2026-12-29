@@ -270,6 +270,21 @@ class Turn:
     def __init__(self, session_id):
         self.session_id = session_id
         self.cancelled = False
+        self.cancel_threads = []
+
+    def wait_cancels(self, timeout=5.0):
+        seen = set()
+        deadline = time.monotonic() + timeout
+        while True:
+            pending = [t for t in list(self.cancel_threads) if t not in seen]
+            if not pending:
+                break
+            for t in pending:
+                seen.add(t)
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    return
+                t.join(timeout=rem)
 
 
 class Link:
@@ -599,7 +614,9 @@ class Link:
                 turn = self.turns.get(m["agent"]) or self.own[m["session_id"]]
                 turn.cancelled = True
                 if turn.session_id:
-                    threading.Thread(target=_fire_ask, args=("POST", "/v1/sessions/%s/cancel" % turn.session_id, {}), daemon=True).start()
+                    t = threading.Thread(target=_fire_ask, args=("POST", "/v1/sessions/%s/cancel" % turn.session_id, {}), daemon=True)
+                    turn.cancel_threads.append(t)
+                    t.start()
             request = self.requests.get(m.get("id")) if m["type"] in ("http", "http_data") else None
             if request and request["left"] <= 0:
                 del self.requests[m["id"]]
@@ -910,6 +927,8 @@ class Link:
             return
 
         state.save(sid)
+        if turn is not None:
+            turn.wait_cancels()
 
         def end():
             if self._halted():
@@ -1037,6 +1056,7 @@ class Link:
             return
         log("turn", m["turn"], "of", m["agent"], stop, error or "", "" if given or stop != "error" else "(not given)")
         state.save(turn.session_id)
+        turn.wait_cancels()
 
         def end():
             if self._halted():

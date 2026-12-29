@@ -1851,7 +1851,7 @@ export class Board {
   /** Pure turn interruption: cancels the active turn only; keeps subscriptions, scheduled wakes, pin and history. */
   stop(a: Row): void {
     if (a.working) {
-      this.sql.exec("UPDATE agents SET stopped_at = ?, recycle_pending = 0 WHERE name = ?", this.now(), a.name);
+      this.sql.exec("UPDATE agents SET stopped_at = ?, recycle_pending = 0, taken = NULL WHERE name = ?", this.now(), a.name);
       this.link.send(a.machine, { type: "cancel", agent: a.name, session_id: a.session_id });
     }
   }
@@ -1928,32 +1928,39 @@ export class Board {
     return true;
   }
 
-  /** The user pressed Stop on a conversation in the app: mark it stopped so a concurrent restart or in-flight recycle never auto-resumes it. */
+  /** The user pressed Stop on a conversation in the app: mark it stopped so a concurrent restart, in-flight recycle, or undelivered retry never auto-resumes it. */
   markStopped(session: string): void {
     const a = this.bySession(session);
-    if (a) this.sql.exec("UPDATE agents SET stopped_at = ?, recycle_pending = 0 WHERE name = ?", this.now(), a.name);
+    if (a) this.sql.exec("UPDATE agents SET stopped_at = ?, recycle_pending = 0, taken = NULL WHERE name = ?", this.now(), a.name);
   }
 
-  /** The user sent a message to a conversation from the app: clear manual stop and archive flags. */
+  /** The user sent a message to a conversation from the app: clear manual stop (when idle) and archive flags. */
   clearStopped(session: string): void {
     const a = this.bySession(session);
-    if (a && (a.stopped_at || Number(a.archived_at) > 0)) {
-      const wasArchived = Number(a.archived_at) > 0;
-      this.sql.exec("UPDATE agents SET stopped_at = 0, archived_at = 0 WHERE name = ?", a.name);
-      if (wasArchived) {
+    if (!a) return;
+    const clearStop = !a.working && Number(a.stopped_at) > 0;
+    const clearArchive = Number(a.archived_at) > 0;
+    if (clearStop || clearArchive) {
+      this.sql.exec(
+        "UPDATE agents SET stopped_at = ?, archived_at = ? WHERE name = ?",
+        clearStop ? 0 : a.stopped_at,
+        clearArchive ? 0 : a.archived_at,
+        a.name,
+      );
+      if (clearArchive) {
         this.step(a.name, "system", null, "Agent unarchived.", null);
         this.names();
       }
     }
   }
 
-  /** Clears stop/archive flags after a direct App message is accepted by the runner, without clobbering a newer concurrent Stop or archive. */
+  /** Clears stop (when idle) and archive flags after a direct App message is accepted by the runner, without clobbering an active stop or a newer concurrent Stop/archive. */
   clearStoppedIfUnchanged(session: string, expectedStoppedAt: number, expectedArchivedAt: number): void {
     const a = this.bySession(session);
     if (!a) return;
     const curStopped = Number(a.stopped_at) || 0;
     const curArchived = Number(a.archived_at) || 0;
-    const clearStop = expectedStoppedAt > 0 && curStopped === expectedStoppedAt;
+    const clearStop = !a.working && expectedStoppedAt > 0 && curStopped === expectedStoppedAt;
     const clearArchive = expectedArchivedAt > 0 && curArchived === expectedArchivedAt;
     if (!clearStop && !clearArchive) return;
     this.sql.exec(
