@@ -2309,6 +2309,7 @@ describe("review isolation and idle handoff", () => {
     expect(call(lead, "post", { channel: old, title: "reopen", text: "back", to: [old] }).isError).toBe(false);
     expect(Number(board.agent(old)?.archived_at)).toBe(0);
     expect(sent.slice(beforePost).some((m) => m.type === "send" && m.agent === old)).toBe(true);
+    board.receive("mac", { type: "turn_end", agent: old, turn: board.agent(old)!.turn, stop: "end_turn" });
 
     // App direct message (clearStopped) and re-pinning also auto-reopen
     expect(call(lead, "update", { agent: old, archived: true }).isError).toBe(false);
@@ -2396,24 +2397,79 @@ describe("review isolation and idle handoff", () => {
     expect(armWhileRetry.isError).toBe(true);
     expect(armWhileRetry.text).toContain("retry");
 
-    // 3. Stale session binding from an earlier cancelled turn does not clobber a newer turn
+    // 3. Stale session binding from an earlier cancelled turn does not clobber a newer turn,
+    //    and archiving a working turn queues immediate reopen inputs until turn_end confirms the old turn stopped.
     expect(call(lead, "spawn", { id: "fresh-peer", name: "Fresh", brief_title: "t1", channel: "fresh-ch", brief: "first", repo: "none" }).isError).toBe(false);
     const t1 = board.agent("fresh-peer")!.turn;
+    expect(board.agent("fresh-peer")?.working).toBe(1);
     expect(call(lead, "update", { agent: "fresh-peer", archived: true }).isError).toBe(false);
+    expect(board.agent("fresh-peer")?.working).toBe(1); // still cancelling old turn
     expect(call(lead, "update", { agent: "fresh-peer", archived: false }).isError).toBe(false);
+    const sendsBeforeReopen = sent.filter((m) => m.type === "send" && m.agent === "fresh-peer").length;
     board.say("fresh-peer", "turn 2");
+    // Turn 2 must queue while turn 1 is still cancelling (no cross-turn overlap or cancel collision)
+    expect(sent.filter((m) => m.type === "send" && m.agent === "fresh-peer")).toHaveLength(sendsBeforeReopen);
+    expect(board.agent("fresh-peer")?.turn).toBe(t1);
+    // Once turn 1 confirms turn_end, turn 2 starts cleanly
+    board.receive("mac", { type: "turn_end", agent: "fresh-peer", turn: t1, stop: "cancelled" });
     const t2 = board.agent("fresh-peer")!.turn;
     expect(t2).toBeGreaterThan(t1);
+    expect(sent.filter((m) => m.type === "send" && m.agent === "fresh-peer")).toHaveLength(sendsBeforeReopen + 1);
     board.receive("mac", { type: "session", agent: "fresh-peer", turn: t1, session_id: "S-STALE-1" });
     expect(board.agent("fresh-peer")?.session_id).toBeNull();
     board.receive("mac", { type: "session", agent: "fresh-peer", turn: t2, session_id: "S-LIVE-2" });
     expect(board.agent("fresh-peer")?.session_id).toBe("S-LIVE-2");
 
-    // 4. Self-archiving documents that the current turn finishes cleanly without self-cancelling
+    // 4. Self-archiving keeps working=1 until turn_end so an immediate reopen queues until after the final reply
     const beforeSelf = sent.length;
     const selfRes = call("fresh-peer", "update", { archived: true });
     expect(selfRes.isError).toBe(false);
     expect(selfRes.text).toContain("current turn finishes cleanly");
     expect(sent.slice(beforeSelf).some((m) => m.type === "cancel" && m.agent === "fresh-peer")).toBe(false);
+    expect(board.agent("fresh-peer")?.working).toBe(1);
+    const sendsBeforeSelfReopen = sent.filter((m) => m.type === "send" && m.agent === "fresh-peer").length;
+    board.say("fresh-peer", "after self archive");
+    expect(sent.filter((m) => m.type === "send" && m.agent === "fresh-peer")).toHaveLength(sendsBeforeSelfReopen);
+    // Old turn finishes its step + turn_end, THEN queued turn 3 starts cleanly
+    board.receive("mac", { type: "step", agent: "fresh-peer", role: "assistant", text: "my final reply", key: "k-final" });
+    board.receive("mac", { type: "turn_end", agent: "fresh-peer", turn: t2, stop: "end_turn" });
+    expect(sent.filter((m) => m.type === "send" && m.agent === "fresh-peer")).toHaveLength(sendsBeforeSelfReopen + 1);
+  });
+
+  it("never redelivers a stopped board recycle turn after Busy/undelivered (via update(stop) or App markStopped)", () => {
+    const { board, call, sent, tick } = setup();
+    const lead = board.adopt("mac", { session_id: "S-LEAD", engine: "claude-code", model: "opus" }).name;
+    const target = board.adopt("mac", { session_id: "S-OLD", engine: "claude-code", model: "opus" }).name;
+    board.step(target, "user", null, "seed", null);
+
+    // Case A: update(stop=true) during armed board recycle -> recycle claim fails -> Runner sends error/undelivered -> due() must NOT resend
+    expect(call(lead, "update", { agent: target, recycle: true }).isError).toBe(false);
+    const beforeA = sent.length;
+    board.say(target, "do work A");
+    const wakeA = sent.slice(beforeA).find((m) => m.type === "send" && m.agent === target);
+    expect(wakeA?.idle_hint).toMatchObject({ agent: target, board: true, force: true });
+    expect(call(lead, "update", { agent: target, stop: true }).isError).toBe(false);
+    expect(board.recycle("mac", { ...wakeA.idle_hint, from: "S-OLD", to: "S-NEW-A" }).ok).toBe(false);
+    board.receive("mac", { type: "turn_end", agent: target, turn: wakeA.turn, stop: "error", error: "refused 503", undelivered: true });
+    tick(60_000);
+    board.due();
+    expect(sent.slice(beforeA).filter((m) => m.type === "send" && m.agent === target)).toHaveLength(1);
+    expect(Number(board.agent(target)?.retries)).toBe(0);
+    expect(board.agent(target)?.working).toBe(0);
+
+    // Case B: App POST /cancel (markStopped, which does not set Runner's turn.cancelled) during armed board recycle -> undelivered -> due() must NOT resend
+    expect(call(lead, "update", { agent: target, recycle: true }).isError).toBe(false);
+    const beforeB = sent.length;
+    board.say(target, "do work B");
+    const wakeB = sent.slice(beforeB).find((m) => m.type === "send" && m.agent === target);
+    expect(wakeB?.idle_hint).toMatchObject({ agent: target, board: true, force: true });
+    board.markStopped("S-OLD");
+    expect(board.recycle("mac", { ...wakeB.idle_hint, from: "S-OLD", to: "S-NEW-B" }).ok).toBe(false);
+    board.receive("mac", { type: "turn_end", agent: target, turn: wakeB.turn, stop: "error", error: "refused 503", undelivered: true });
+    tick(60_000);
+    board.due();
+    expect(sent.slice(beforeB).filter((m) => m.type === "send" && m.agent === target)).toHaveLength(1);
+    expect(Number(board.agent(target)?.retries)).toBe(0);
+    expect(board.agent(target)?.working).toBe(0);
   });
 });

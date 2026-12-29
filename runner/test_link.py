@@ -934,6 +934,35 @@ class TurnCancelRaceTest(unittest.TestCase):
         end = next(m for m in out_msgs if m.get("type") == "turn_end")
         self.assertEqual(end["stop"], "cancelled")
 
+    def test_busy_exception_after_cancel_reports_cancelled_not_undelivered(self):
+        ln = link.Link("box")
+        turn = link.Turn("s-old")
+        ln.turns["a"] = turn
+        out_msgs = []
+
+        def fake_ask(method, path, body=None, timeout=None):
+            if method == "GET":
+                return {"session": {"id": "s-old", "items": [], "model": "opus", "account": "claude-code"}}
+            if method == "POST" and path.endswith("/messages"):
+                # Stop/cancel arrives while recycle_on_wake fails with 503 Busy
+                turn.cancelled = True
+                raise link.Busy("Conversation changed during idle handoff.")
+            raise AssertionError(f"unexpected ask: {method} {path}")
+
+        class _Loop:
+            def call_soon_threadsafe(self, fn, *args):
+                fn(*args)
+
+        with mock.patch.object(link, "ask", side_effect=fake_ask), \
+             mock.patch.object(ln, "out", side_effect=out_msgs.append), \
+             mock.patch.object(link.state, "save"):
+            ln.turn({"agent": "a", "turn": 1, "engine": "claude-code", "cwd": "/tmp", "model": "opus",
+                     "session_id": "s-old", "text": "do work", "idle_hint": {"agent": "a", "force": True}}, turn, _Loop())
+
+        end = next(m for m in out_msgs if m.get("type") == "turn_end")
+        self.assertEqual(end["stop"], "cancelled")
+        self.assertFalse(end["undelivered"])
+
 
 if __name__ == "__main__":
     unittest.main()

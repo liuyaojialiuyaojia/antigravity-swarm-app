@@ -1628,6 +1628,14 @@ export class Board {
       if (m.type === "own_end") {
         if (a.working !== 2) return;
         let retrying = false;
+        if (Number(a.stopped_at) > 0) {
+          this.sql.exec(
+            "UPDATE agents SET working = 0, retries = 0, retry_at = 0, taken = NULL, stopped_at = ?, turn_targets = '[]' WHERE name = ?",
+            Number(a.archived_at) > 0 ? a.stopped_at : 0, a.name,
+          );
+          this.pump(a.name, false);
+          return;
+        }
         if (m.stop === "error" && Board.isRestartError(m.error)) {
           retrying = this.handleInterruptedTurn(a, "agy_restart");
         } else {
@@ -1658,6 +1666,14 @@ export class Board {
     } else if (m.type === "turn_end") {
       if (m.turn !== a.turn) return;
       let retrying = false;
+      if (Number(a.stopped_at) > 0) {
+        this.sql.exec(
+          "UPDATE agents SET working = 0, retries = 0, retry_at = 0, taken = NULL, stopped_at = ?, turn_targets = '[]' WHERE name = ?",
+          Number(a.archived_at) > 0 ? a.stopped_at : 0, a.name,
+        );
+        this.pump(a.name, false);
+        return;
+      }
       if (m.stop === "error" && m.undelivered && a.taken) {
         this.sql.exec("UPDATE agents SET working = 0, stopped_at = 0 WHERE name = ?", a.name);
         this.restoreTaken(a.name, a.taken);
@@ -1885,9 +1901,12 @@ export class Board {
       }
     }
     const now = this.now();
+    const stopAt = self ? (Number(current.stopped_at) || 0) : now;
+    // Keep `working` intact while an active turn is still finishing (self-archive) or cancelling (external archive)
+    // so an immediate reopen queues cleanly until `turn_end`/`own_end` confirms the old turn is done.
     this.sql.exec(
-      "UPDATE agents SET working = 0, retries = 0, retry_at = 0, taken = NULL, turn_targets = '[]', recycle_pending = 0, stopped_at = ?, delivered = ?, archived_at = ? WHERE name = ?",
-      now, this.top(), now, current.name,
+      "UPDATE agents SET retries = 0, retry_at = 0, taken = NULL, turn_targets = '[]', recycle_pending = 0, stopped_at = ?, delivered = ?, archived_at = ? WHERE name = ?",
+      stopAt, this.top(), now, current.name,
     );
     const { promoted } = this.setPin(String(current.name), "none");
     this.step(current.name, "system", null, "Agent archived.", null);
@@ -1899,7 +1918,11 @@ export class Board {
   reopen(a: Row): boolean {
     const current = this.existing(a.name);
     if (!Number(current.archived_at)) return false;
-    this.sql.exec("UPDATE agents SET archived_at = 0, stopped_at = 0 WHERE name = ?", current.name);
+    if (current.working) {
+      this.sql.exec("UPDATE agents SET archived_at = 0 WHERE name = ?", current.name);
+    } else {
+      this.sql.exec("UPDATE agents SET archived_at = 0, stopped_at = 0 WHERE name = ?", current.name);
+    }
     this.step(current.name, "system", null, "Agent unarchived.", null);
     this.names();
     return true;
@@ -2457,7 +2480,7 @@ export class Board {
           if (!a.session_id) refuse(`${a.name} has no conversation yet to recycle`);
           if (a.name === me.name) refuse(`cannot recycle yourself (${a.name}) mid-turn; ask another agent once you are idle`);
           if (a.working) refuse(`${a.name} is in a turn; wait for it to finish or stop it before recycling`);
-          if (Number(a.retries) > 0) refuse(`${a.name} has an undelivered turn waiting to retry; wait for retry or stop/kill it before recycling`);
+          if (Number(a.retries) > 0) refuse(`${a.name} has an undelivered turn waiting to retry; wait for retry or kill it before recycling`);
         }
       }
 

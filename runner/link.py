@@ -1022,13 +1022,17 @@ class Link:
         except Exception as e:
             if self._halted():
                 return
-            stop, error = "error", str(e) or type(e).__name__
-            # Only a call that never connected, or one the runner refused for now, left nothing behind: swarmd gives the
-            # input again after a backoff. Anything else (an unknown conversation, an unconfigured account) would fail the
-            # same way every time, so the turn fails once and whoever started the agent hears of it.
-            undelivered = isinstance(e, (Unreached, Busy)) and not handed
-            given = given and not undelivered
-            log("turn failed", m["agent"], traceback.format_exc())
+            if turn.cancelled:
+                stop, error, undelivered = "cancelled", None, False
+                given = False
+            else:
+                stop, error = "error", str(e) or type(e).__name__
+                # Only a call that never connected, or one the runner refused for now, left nothing behind: swarmd gives the
+                # input again after a backoff. Anything else (an unknown conversation, an unconfigured account) would fail the
+                # same way every time, so the turn fails once and whoever started the agent hears of it.
+                undelivered = isinstance(e, (Unreached, Busy)) and not handed
+                given = given and not undelivered
+                log("turn failed", m["agent"], traceback.format_exc())
         if self._halted():
             return
         log("turn", m["turn"], "of", m["agent"], stop, error or "", "" if given or stop != "error" else "(not given)")
