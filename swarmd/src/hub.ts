@@ -1494,7 +1494,7 @@ export class Hub implements DurableObject {
         }
       }
     }
-    let msgBefore: { stoppedAt: number; archivedAt: number } | null = null;
+    let msgBefore: { stoppedAt: number; archivedAt: number; wasIdle: boolean } | null = null;
     if (request.method === "POST" && isSession && parts.length === 4 && parts[3] === "messages") {
       if (this.board.isRetired(id)) return json({ error: "This conversation moved. Open the current conversation." }, 409);
       const current = this.board.bySession(id);
@@ -1502,7 +1502,11 @@ export class Hub implements DurableObject {
         return json({ error: "Conversation is finishing a stop or archive. Retry in a moment." }, 409);
       }
       if (current) {
-        msgBefore = { stoppedAt: Number(current.stopped_at) || 0, archivedAt: Number(current.archived_at) || 0 };
+        msgBefore = {
+          stoppedAt: Number(current.stopped_at) || 0,
+          archivedAt: Number(current.archived_at) || 0,
+          wasIdle: !current.working,
+        };
         try {
           const body = JSON.parse(new TextDecoder().decode(sent));
           delete body.idle_hint;
@@ -1552,7 +1556,7 @@ export class Hub implements DurableObject {
         const machine = this.ctx.getTags(socket)[0];
         this.found.set(id, machine);
         if (msgBefore && response.ok) {
-          this.board.clearStoppedIfUnchanged(id, msgBefore.stoppedAt, msgBefore.archivedAt);
+          this.board.clearStoppedIfUnchanged(id, msgBefore.stoppedAt, msgBefore.archivedAt, msgBefore.wasIdle);
         }
         // A conversation's detail is a snapshot at the runner's number: the app keeps the changes the stream brought
         // while it loaded that are numbered after it, in this object's numbering.

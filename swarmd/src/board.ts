@@ -1851,7 +1851,8 @@ export class Board {
   /** Pure turn interruption: cancels the active turn only; keeps subscriptions, scheduled wakes, pin and history. */
   stop(a: Row): void {
     if (a.working) {
-      this.sql.exec("UPDATE agents SET stopped_at = ?, recycle_pending = 0, taken = NULL WHERE name = ?", this.now(), a.name);
+      const stopAt = Math.max(this.now(), (Number(a.stopped_at) || 0) + 1);
+      this.sql.exec("UPDATE agents SET stopped_at = ?, recycle_pending = 0, taken = NULL WHERE name = ?", stopAt, a.name);
       this.link.send(a.machine, { type: "cancel", agent: a.name, session_id: a.session_id });
     }
   }
@@ -1901,12 +1902,13 @@ export class Board {
       }
     }
     const now = this.now();
-    const stopAt = self ? (Number(current.stopped_at) || 0) : now;
+    const archivedAt = Math.max(now, (Number(current.archived_at) || 0) + 1);
+    const stopAt = self ? (Number(current.stopped_at) || 0) : Math.max(now, (Number(current.stopped_at) || 0) + 1);
     // Keep `working` intact while an active turn is still finishing (self-archive) or cancelling (external archive)
     // so an immediate reopen queues cleanly until `turn_end`/`own_end` confirms the old turn is done.
     this.sql.exec(
       "UPDATE agents SET retries = 0, retry_at = 0, taken = NULL, turn_targets = '[]', recycle_pending = 0, stopped_at = ?, delivered = ?, archived_at = ? WHERE name = ?",
-      stopAt, this.top(), now, current.name,
+      stopAt, this.top(), archivedAt, current.name,
     );
     const { promoted } = this.setPin(String(current.name), "none");
     this.step(current.name, "system", null, "Agent archived.", null);
@@ -1931,7 +1933,10 @@ export class Board {
   /** The user pressed Stop on a conversation in the app: mark it stopped so a concurrent restart, in-flight recycle, or undelivered retry never auto-resumes it. */
   markStopped(session: string): void {
     const a = this.bySession(session);
-    if (a) this.sql.exec("UPDATE agents SET stopped_at = ?, recycle_pending = 0, taken = NULL WHERE name = ?", this.now(), a.name);
+    if (a) {
+      const stopAt = Math.max(this.now(), (Number(a.stopped_at) || 0) + 1);
+      this.sql.exec("UPDATE agents SET stopped_at = ?, recycle_pending = 0, taken = NULL WHERE name = ?", stopAt, a.name);
+    }
   }
 
   /** The user sent a message to a conversation from the app: clear manual stop (when idle) and archive flags. */
@@ -1954,13 +1959,16 @@ export class Board {
     }
   }
 
-  /** Clears stop (when idle) and archive flags after a direct App message is accepted by the runner, without clobbering an active stop or a newer concurrent Stop/archive. */
-  clearStoppedIfUnchanged(session: string, expectedStoppedAt: number, expectedArchivedAt: number): void {
+  /** Clears historical idle stop and archive flags after a direct App message is accepted by the runner, without clobbering an active stop or a newer concurrent Stop/archive. */
+  clearStoppedIfUnchanged(session: string, expectedStoppedAt: number, expectedArchivedAt: number, wasIdle = false): void {
     const a = this.bySession(session);
     if (!a) return;
     const curStopped = Number(a.stopped_at) || 0;
     const curArchived = Number(a.archived_at) || 0;
-    const clearStop = !a.working && expectedStoppedAt > 0 && curStopped === expectedStoppedAt;
+    // If the agent was idle when this App request started, an unchanged stopped_at even under working=2
+    // (own_turn racing ahead of HTTP 202) is strictly the old pre-request idle stop, not a newer Stop (which increments stopped_at).
+    const canClearStop = !a.working || (wasIdle && a.working === 2);
+    const clearStop = canClearStop && expectedStoppedAt > 0 && curStopped === expectedStoppedAt;
     const clearArchive = expectedArchivedAt > 0 && curArchived === expectedArchivedAt;
     if (!clearStop && !clearArchive) return;
     this.sql.exec(

@@ -2468,7 +2468,7 @@ describe("review isolation and idle handoff", () => {
     const stoppedB = Number(board.agent(target)?.stopped_at);
     expect(stoppedB).toBeGreaterThan(0);
     expect(board.recycle("mac", { ...wakeB.idle_hint, from: "S-OLD", to: "S-NEW-B" }).ok).toBe(false);
-    board.clearStoppedIfUnchanged("S-OLD", stoppedB, 0);
+    board.clearStoppedIfUnchanged("S-OLD", stoppedB, 0, false);
     expect(Number(board.agent(target)?.stopped_at)).toBe(stoppedB); // still working, so active stop is preserved
     board.receive("mac", { type: "turn_end", agent: target, turn: wakeB.turn, stop: "error", error: "refused 503", undelivered: true });
     tick(60_000);
@@ -2476,5 +2476,59 @@ describe("review isolation and idle handoff", () => {
     expect(sent.slice(beforeB).filter((m) => m.type === "send" && m.agent === target)).toHaveLength(1);
     expect(Number(board.agent(target)?.retries)).toBe(0);
     expect(board.agent(target)?.working).toBe(0);
+  });
+
+  it("records the final reply when an idle archived agent is reopened via App message regardless of own_turn vs HTTP 202 order", () => {
+    const { board, call, sql } = setup();
+    const lead = board.adopt("mac", { session_id: "S-LEAD", engine: "claude-code", model: "opus" }).name;
+    const target = board.adopt("mac", { session_id: "S-APP", engine: "claude-code", model: "opus" }).name;
+    board.post(target, target, "init", "open channel", []);
+
+    // Order A: own_turn arrives BEFORE HTTP 202 clearStoppedIfUnchanged (still within 30s STOP_GRACE)
+    expect(call(lead, "update", { agent: target, archived: true }).isError).toBe(false);
+    const snapA = {
+      stoppedAt: Number(board.agent(target)?.stopped_at) || 0,
+      archivedAt: Number(board.agent(target)?.archived_at) || 0,
+    };
+    board.receive("mac", { type: "own_turn", session_id: "S-APP" });
+    expect(board.agent(target)?.working).toBe(2);
+    expect(Number(board.agent(target)?.stopped_at)).toBe(snapA.stoppedAt);
+    board.clearStoppedIfUnchanged("S-APP", snapA.stoppedAt, snapA.archivedAt, true);
+    expect(Number(board.agent(target)?.archived_at)).toBe(0);
+    expect(Number(board.agent(target)?.stopped_at)).toBe(0);
+    board.receive("mac", { type: "step", session_id: "S-APP", role: "user", text: "question A", key: "qa1" });
+    board.receive("mac", { type: "step", session_id: "S-APP", role: "assistant", text: "answer A", key: "aa1" });
+    board.receive("mac", { type: "own_end", session_id: "S-APP", stop: "end_turn" });
+    const postsA = sql.exec("SELECT text FROM posts WHERE channel = ? ORDER BY seq", target).toArray().map((r) => String(r.text));
+    expect(postsA).toContain("question A");
+    expect(postsA).toContain("answer A");
+
+    // Order B: HTTP 202 clearStoppedIfUnchanged arrives BEFORE own_turn
+    expect(call(lead, "update", { agent: target, archived: true }).isError).toBe(false);
+    const snapB = {
+      stoppedAt: Number(board.agent(target)?.stopped_at) || 0,
+      archivedAt: Number(board.agent(target)?.archived_at) || 0,
+    };
+    board.clearStoppedIfUnchanged("S-APP", snapB.stoppedAt, snapB.archivedAt, true);
+    board.receive("mac", { type: "own_turn", session_id: "S-APP" });
+    board.receive("mac", { type: "step", session_id: "S-APP", role: "user", text: "question B", key: "qb1" });
+    board.receive("mac", { type: "step", session_id: "S-APP", role: "assistant", text: "answer B", key: "ab1" });
+    board.receive("mac", { type: "own_end", session_id: "S-APP", stop: "end_turn" });
+    const postsB = sql.exec("SELECT text FROM posts WHERE channel = ? ORDER BY seq", target).toArray().map((r) => String(r.text));
+    expect(postsB).toContain("question B");
+    expect(postsB).toContain("answer B");
+
+    // Order C: own_turn arrives AND a NEW Stop lands (even in the same ms) before HTTP 202 -> new Stop MUST survive!
+    expect(call(lead, "update", { agent: target, archived: true }).isError).toBe(false);
+    const snapC = {
+      stoppedAt: Number(board.agent(target)?.stopped_at) || 0,
+      archivedAt: Number(board.agent(target)?.archived_at) || 0,
+    };
+    board.receive("mac", { type: "own_turn", session_id: "S-APP" });
+    board.markStopped("S-APP");
+    const newStopC = Number(board.agent(target)?.stopped_at) || 0;
+    expect(newStopC).toBeGreaterThan(snapC.stoppedAt);
+    board.clearStoppedIfUnchanged("S-APP", snapC.stoppedAt, snapC.archivedAt, true);
+    expect(Number(board.agent(target)?.stopped_at)).toBe(newStopC);
   });
 });

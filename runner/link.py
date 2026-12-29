@@ -270,21 +270,9 @@ class Turn:
     def __init__(self, session_id):
         self.session_id = session_id
         self.cancelled = False
-        self.cancel_threads = []
-
-    def wait_cancels(self, timeout=5.0):
-        seen = set()
-        deadline = time.monotonic() + timeout
-        while True:
-            pending = [t for t in list(self.cancel_threads) if t not in seen]
-            if not pending:
-                break
-            for t in pending:
-                seen.add(t)
-                rem = deadline - time.monotonic()
-                if rem <= 0:
-                    return
-                t.join(timeout=rem)
+        self.pending_cancels = 0
+        self.finish_cb = None
+        self.finished = False
 
 
 class Link:
@@ -612,11 +600,7 @@ class Link:
                 threading.Thread(target=self.turn, args=(m, turn, asyncio.get_running_loop()), daemon=True).start()
             elif m["type"] == "cancel" and (m["agent"] in self.turns or m.get("session_id") in self.own):
                 turn = self.turns.get(m["agent"]) or self.own[m["session_id"]]
-                turn.cancelled = True
-                if turn.session_id:
-                    t = threading.Thread(target=_fire_ask, args=("POST", "/v1/sessions/%s/cancel" % turn.session_id, {}), daemon=True)
-                    turn.cancel_threads.append(t)
-                    t.start()
+                self._cancel_turn(turn, asyncio.get_running_loop())
             request = self.requests.get(m.get("id")) if m["type"] in ("http", "http_data") else None
             if request and request["left"] <= 0:
                 del self.requests[m["id"]]
@@ -927,8 +911,6 @@ class Link:
             return
 
         state.save(sid)
-        if turn is not None:
-            turn.wait_cancels()
 
         def end():
             if self._halted():
@@ -936,7 +918,44 @@ class Link:
             if self.own.get(sid) is turn or turn is None:
                 self.own.pop(sid, None)
             self.out({"type": "own_end", "session_id": sid, "stop": stop, "error": error})
-        loop.call_soon_threadsafe(end)
+        loop.call_soon_threadsafe(self._finish_turn, turn, end)
+
+    def _cancel_turn(self, turn, loop):
+        """Event-loop serialized cancel tracking so turn_end/own_end never fires before in-flight cancels finish."""
+        turn.cancelled = True
+        if turn.session_id and not turn.finished:
+            turn.pending_cancels += 1
+            sid = turn.session_id
+
+            def _run_cancel():
+                try:
+                    _fire_ask("POST", "/v1/sessions/%s/cancel" % sid, {})
+                finally:
+                    if not self._halted():
+                        with contextlib.suppress(RuntimeError):
+                            loop.call_soon_threadsafe(self._cancel_done, turn)
+
+            threading.Thread(target=_run_cancel, daemon=True).start()
+
+    def _cancel_done(self, turn):
+        if self._halted():
+            return
+        turn.pending_cancels = max(0, turn.pending_cancels - 1)
+        if turn.pending_cancels == 0 and turn.finish_cb is not None and not turn.finished:
+            cb = turn.finish_cb
+            turn.finish_cb = None
+            turn.finished = True
+            cb()
+
+    def _finish_turn(self, turn, cb):
+        if self._halted():
+            return
+        if turn is None or turn.pending_cancels == 0:
+            if turn is not None:
+                turn.finished = True
+            cb()
+        else:
+            turn.finish_cb = cb
 
     def turn(self, m, turn, loop):
         """One turn of an agent: hand its conversation the input, then report what the transcript gains until it rests."""
@@ -1056,7 +1075,6 @@ class Link:
             return
         log("turn", m["turn"], "of", m["agent"], stop, error or "", "" if given or stop != "error" else "(not given)")
         state.save(turn.session_id)
-        turn.wait_cancels()
 
         def end():
             if self._halted():
@@ -1065,7 +1083,7 @@ class Link:
                 del self.turns[m["agent"]]
             self.out({"type": "turn_end", "agent": m["agent"], "turn": m["turn"], "stop": stop, "error": error,
                       "undelivered": stop == "error" and undelivered})
-        loop.call_soon_threadsafe(end)
+        loop.call_soon_threadsafe(self._finish_turn, turn, end)
 
 
 def start():

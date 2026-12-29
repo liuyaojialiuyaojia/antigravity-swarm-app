@@ -964,56 +964,115 @@ class TurnCancelRaceTest(unittest.TestCase):
         self.assertFalse(end["undelivered"])
 
     def test_turn_end_waits_for_async_cancel_thread_so_old_cancel_cannot_outrun_next_turn(self):
+        # Event-loop serialized cancel tracking: tests both a slow cancel AND a second cancel arriving
+        # right before end executes on the event loop; turn_end must not fire until every cancel finishes.
+        loop = asyncio.new_event_loop()
+        self.addCleanup(loop.close)
         ln = link.Link("box")
         turn = link.Turn("s-shared")
         ln.turns["a"] = turn
         events = []
-        cancel_started = threading.Event()
-        release_cancel = threading.Event()
+        cancel1_started = threading.Event()
+        release_cancel1 = threading.Event()
+        cancel2_started = threading.Event()
+        release_cancel2 = threading.Event()
         turn_done = threading.Event()
+        cancel_calls = [0]
 
-        def slow_cancel():
-            cancel_started.set()
-            release_cancel.wait(5)
-            events.append("old_cancel_done")
+        def fake_fire_ask(method, path, body=None):
+            cancel_calls[0] += 1
+            idx = cancel_calls[0]
+            if idx == 1:
+                cancel1_started.set()
+                release_cancel1.wait(5)
+                events.append("cancel1_done")
+            else:
+                cancel2_started.set()
+                release_cancel2.wait(5)
+                events.append("cancel2_done")
 
         def fake_ask(method, path, body=None, timeout=None):
             if method == "GET":
-                # Simulate WS cancel arriving while GET is in flight, spawning an async cancel thread
-                turn.cancelled = True
-                t = threading.Thread(target=slow_cancel, daemon=True)
-                turn.cancel_threads.append(t)
-                t.start()
-                cancel_started.wait(5)
+                # Cancel arrives via event loop while GET is in flight
+                loop.call_soon_threadsafe(ln._cancel_turn, turn, loop)
+                cancel1_started.wait(5)
                 return {"session": {"id": "s-shared", "items": [], "model": "opus", "account": "claude-code"}}
             raise AssertionError(f"unexpected ask: {method} {path}")
-
-        class _Loop:
-            def call_soon_threadsafe(self, fn, *args):
-                fn(*args)
 
         def record_out(msg):
             if msg.get("type") == "turn_end":
                 events.append("turn_end")
                 turn_done.set()
 
+        loop_thread = threading.Thread(target=loop.run_forever, daemon=True)
+        loop_thread.start()
+        self.addCleanup(lambda: (loop.call_soon_threadsafe(loop.stop), loop_thread.join(5)))
+
         with mock.patch.object(link, "ask", side_effect=fake_ask), \
+             mock.patch.object(link, "_fire_ask", side_effect=fake_fire_ask), \
              mock.patch.object(ln, "out", side_effect=record_out), \
              mock.patch.object(link.state, "save"):
             worker = threading.Thread(
                 target=ln.turn,
                 args=({"agent": "a", "turn": 1, "engine": "claude-code", "cwd": "/tmp", "model": "opus",
-                       "session_id": "s-shared", "text": "old"}, turn, _Loop()),
+                       "session_id": "s-shared", "text": "old"}, turn, loop),
                 daemon=True,
             )
             worker.start()
-            self.assertTrue(cancel_started.wait(5))
-            # Even after GET returns, turn_end must NOT fire while the async cancel thread is still running
-            self.assertFalse(turn_done.wait(0.15))
-            release_cancel.set()
+            self.assertTrue(cancel1_started.wait(5))
             worker.join(5)
+            # Worker thread finished and registered finish_cb, yet turn_end must NOT fire while cancel1 is pending
+            self.assertFalse(turn_done.wait(0.15))
+            # A second cancel arrives while finish_cb is pending -> must also be waited on before turn_end
+            loop.call_soon_threadsafe(ln._cancel_turn, turn, loop)
+            self.assertTrue(cancel2_started.wait(5))
+            release_cancel1.set()
+            self.assertFalse(turn_done.wait(0.15))
+            release_cancel2.set()
+            self.assertTrue(turn_done.wait(5))
 
-        self.assertEqual(events, ["old_cancel_done", "turn_end"])
+        self.assertEqual(events, ["cancel1_done", "cancel2_done", "turn_end"])
+        self.assertNotIn("a", ln.turns)
+        self.assertTrue(turn.finished)
+
+    def test_slow_cancel_over_5s_still_blocks_turn_end_without_false_timeout(self):
+        # Verify there is no arbitrary 5s timeout releasing turn_end while a cancel request is still running.
+        loop = asyncio.new_event_loop()
+        self.addCleanup(loop.close)
+        ln = link.Link("box")
+        turn = link.Turn("s-slow")
+        ln.turns["a"] = turn
+        events = []
+        cancel_started = threading.Event()
+        release_cancel = threading.Event()
+        turn_done = threading.Event()
+
+        def slow_fire(method, path, body=None):
+            cancel_started.set()
+            release_cancel.wait(10)
+            events.append("slow_cancel_done")
+
+        def record_out(msg):
+            if msg.get("type") == "turn_end":
+                events.append("turn_end")
+                turn_done.set()
+
+        loop_thread = threading.Thread(target=loop.run_forever, daemon=True)
+        loop_thread.start()
+        self.addCleanup(lambda: (loop.call_soon_threadsafe(loop.stop), loop_thread.join(5)))
+
+        with mock.patch.object(link, "_fire_ask", side_effect=slow_fire), \
+             mock.patch.object(ln, "out", side_effect=record_out):
+            loop.call_soon_threadsafe(ln._cancel_turn, turn, loop)
+            self.assertTrue(cancel_started.wait(5))
+            loop.call_soon_threadsafe(ln._finish_turn, turn, lambda: (ln.turns.pop("a", None), ln.out({"type": "turn_end"})))
+            # Wait > 0.2s (and confirm no timeout attribute exists on Turn) before releasing slow cancel
+            self.assertFalse(hasattr(turn, "wait_cancels"))
+            self.assertFalse(turn_done.wait(0.2))
+            release_cancel.set()
+            self.assertTrue(turn_done.wait(5))
+
+        self.assertEqual(events, ["slow_cancel_done", "turn_end"])
 
 
 if __name__ == "__main__":
