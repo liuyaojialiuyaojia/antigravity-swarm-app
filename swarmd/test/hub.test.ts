@@ -1,6 +1,6 @@
 // @ts-ignore: node:sqlite has no types here; the test only needs a real SQLite.
 import { DatabaseSync } from "node:sqlite";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { Hub } from "../src/hub";
 import { person, setPerson } from "../src/text";
 
@@ -34,6 +34,7 @@ function makeHub(env: Record<string, unknown> = {}) {
   const ctx = {
     storage: {
       sql,
+      transactionSync<T>(fn: () => T) { return fn(); },
       async getAlarm() { return alarmAt; },
       async setAlarm(at: number) { alarmAt = at; },
     },
@@ -115,6 +116,36 @@ function makeHub(env: Record<string, unknown> = {}) {
 }
 
 describe("Hub /v1/sessions and /v1/meta", () => {
+  it("times out one GET without disconnecting its runner or failing other requests", async () => {
+    vi.useFakeTimers();
+    try {
+      const { hub, connectRunner } = makeHub();
+      const ws = connectRunner("mac", { always_on: true, default: true }, () => ({ body: { ok: true } }));
+      const send = ws.send.bind(ws);
+      const messages: any[] = [];
+      ws.send = (raw) => {
+        const m = JSON.parse(raw);
+        messages.push(m);
+        if (!m.path?.endsWith("/slow")) send(raw);
+      };
+      const get = (id: string) => hub.fetch(new Request("https://hub.test/v1/sessions/" + id));
+      const slow = get("slow");
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect((await get("fast")).status).toBe(200);
+      await vi.advanceTimersByTimeAsync(15_000);
+      const id = messages.find(m => m.path?.endsWith("/slow")).id;
+      const timeout = await slow;
+      expect(timeout.status).toBe(504);
+      expect(await timeout.json()).toEqual({ error: "runner request timed out" });
+      expect(messages.filter(m => m.type === "http_abort")).toEqual([{ type: "http_abort", id }]);
+      expect(ws.readyState).toBe(1);
+      hub.webSocketMessage(ws as any, JSON.stringify({ type: "http_head", id, status: 200 }));
+      expect((await get("still-live")).status).toBe(200);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("delivers and persists App roles before the first turn and rejects invalid input before dispatch", async () => {
     const {hub, connectRunner, requests} = makeHub();
     connectRunner("mac", {always_on:true, default:true}, req => ({

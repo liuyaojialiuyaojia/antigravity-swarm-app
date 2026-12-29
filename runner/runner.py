@@ -181,6 +181,7 @@ ENV = dict(accounts.scrub_engine_env(os.environ),
            PATH="/opt/homebrew/bin:%s/.local/bin:%s/.gemini/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin" % (HOME, HOME))
 EVENT_KEEP = 4000
 LIVE_FLUSH_INTERVAL = 0.2
+LIVE_PREVIEW_CHARS = 4096
 LIVE_STREAM_ORD = 2000000000
 BODY_READ_TIMEOUT = 30.0
 # How long packing a conversation waits for a turn that is still winding down before it refuses (swarmd's carry).
@@ -2502,6 +2503,12 @@ def board_posts(text, limit=BOARD_POST_MAX):
 def slim_item(item):
     """Strip large StepDetail-only fields for fast transcript list loading."""
     kind = item.get("kind")
+    # SSE upserts replace the whole item on every tick. Bound only the in-flight
+    # preview; the persisted answer replaces it in full, including after a reconnect.
+    if item.get("live") and kind in ("commentary", "agent", "thought"):
+        text = item.get("text") or ""
+        if len(text) > LIVE_PREVIEW_CHARS:
+            return dict(item, text=text[:512] + "\n\n… (live preview) …\n\n" + text[-(LIVE_PREVIEW_CHARS - 512):])
     if kind == "tool":
         out = dict(item)
         tool = item.get("tool")
@@ -3552,6 +3559,8 @@ def strip_no_reply_lines(text, live=False):
     return re.sub(r"\n{3,}", "\n\n", "\n".join(out)).strip()
 
 
+PAGE_VISIBLE = 40
+PAGE_BYTES = 128 * 1024
 PAGE_RAW_MIN = 800
 PAGE_RAW_MAX = 1600
 
@@ -5190,7 +5199,7 @@ class Session:
             it["id"] in folded or it.get("live")
         ) else it for it in items]
 
-    def page(self, limit=None, before=None):
+    def page(self, limit=None, before=None, *, follow=False):
         """Return (detail_dict, has_older, oldest_id) with slimmed items and tail pagination."""
         out = self.state()
         all_items = sorted(self.chat_items(), key=lambda x: x["ord"])
@@ -5206,9 +5215,23 @@ class Session:
                     window = []
         else:
             window = all_items
-        selected, has_older = select_page_items(window, limit)
-        oldest_id = selected[0]["id"] if selected else None
-        out["items"] = [slim_item(it) for it in selected]
+        # The local board follower needs its entire polling window, and uplink
+        # explicitly requests all history. Only app pages have a byte budget.
+        paged = limit is not None and not follow
+        selected, has_older = select_page_items(window, min(limit, PAGE_VISIBLE) if paged else limit)
+        page = []
+        size = 0
+        for it in reversed(selected):
+            slim = slim_item(it)
+            if paged:
+                size += len(json.dumps(slim, ensure_ascii=False).encode()) + 2
+                if page and size > PAGE_BYTES:  # always advance past one oversized item
+                    has_older = True
+                    break
+            page.append(slim)
+        page.reverse()
+        oldest_id = page[0]["id"] if page else None
+        out["items"] = page
         out["artifacts"] = STORE.session_artifacts(self.id, refresh=True)
         out["progress"] = checklist_progress(all_items)
         out["live_summary"] = STORE.notice_snapshot(self.id)
@@ -15557,14 +15580,10 @@ class Handler(BaseHTTPRequestHandler):
                         # its page and sequence. A second GET must not consume its deltas.
                         s._flush_items(quiet=True)
                         s.dirty = True  # the pump still owes a state
-                    detail, has_older, oldest_id = s.page(limit=limit, before=before)
-                    return self._json(200, {
-                        "boot": EVENTS.boot,
-                        "seq": EVENTS.seq,
-                        "has_older": has_older,
-                        "oldest_id": oldest_id,
-                        "session": detail,
-                    })
+                    detail, has_older, oldest_id = s.page(limit=limit, before=before, follow=q.get("follow") == ["1"])
+                    snapshot = {"boot": EVENTS.boot, "seq": EVENTS.seq, "has_older": has_older,
+                                "oldest_id": oldest_id, "session": detail}
+                return self._json(200, snapshot)
             if parts == ["v1", "hub"]:
                 return self._json(200, hub_choice())
             if parts == ["v1", "plugins", "overview"]:

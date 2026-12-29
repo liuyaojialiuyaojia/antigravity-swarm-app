@@ -14,6 +14,7 @@ const FIRST = 1e12;
 const KEEP = 20_000;
 /** Maximum missed events replayed on SSE resume; larger gaps or an intervening reset send one reset at head. */
 export const MAX_REPLAY = 300;
+const MAX_REPLAY_BYTES = 2 * 1024 * 1024;
 
 function isResetBody(body: string): boolean {
   if (!body.includes('"type":"reset"')) return false;
@@ -131,6 +132,10 @@ export class EventLog {
     const head = this.head();
     if (boot !== this.boot() || since < this.oldest() - 1 || since > head) return null;
     if (head - since > MAX_REPLAY) return null;
+    // A handful of old streaming snapshots can outweigh a fresh set of chat pages.
+    // Check in SQLite before materializing them in the Hub's event loop.
+    const size = this.sql.exec("SELECT sum(length(CAST(body AS BLOB))) AS bytes FROM hub_events WHERE g > ?", since).toArray()[0];
+    if (Number(size?.bytes) > MAX_REPLAY_BYTES) return null;
     const rows = this.sql.exec("SELECT body FROM hub_events WHERE g > ? ORDER BY g LIMIT ?", since, MAX_REPLAY + 1).toArray();
     if (rows.length > MAX_REPLAY) return null;
     const out: string[] = [];

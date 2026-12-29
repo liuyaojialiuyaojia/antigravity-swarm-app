@@ -309,3 +309,41 @@ describe("Mirror.page visible-turn pagination (app-bugs#335)", () => {
     expect(hits[0].snippet).toContain("蓝泡泡统一渲染");
   });
 });
+
+describe("Mirror transfer budgets", () => {
+  it("pages by bytes without losing tied ords or splitting oversized items", () => {
+    const mirror = makeMirror();
+    const items = Array.from({ length: 94 }, (_, i) => ({
+      id: String(i + 100), ord: i < 90 ? i : 90, kind: "user",
+      text: i < 90 ? "ok" : "字".repeat(i === 92 ? 50000 : 25000),
+    }));
+    mirror.push({ machine: "m", id: "s", summary: {}, detail: {}, stamp: "1", first: true, items });
+    let before = null;
+    const collected: any[] = [];
+    for (let i = 0; i < 10; i++) {
+      const page: any = mirror.page("s", 80, before);
+      const rows = page.session.items;
+      expect(rows.length).toBeGreaterThan(0);
+      expect(rows.length).toBeLessThanOrEqual(40);
+      if (rows.length > 1) expect(new TextEncoder().encode(JSON.stringify(rows)).length).toBeLessThanOrEqual(128 * 1024);
+      collected.unshift(...rows);
+      if (!page.has_older) break;
+      before = page.oldest_id;
+    }
+    expect(collected).toEqual(items);
+    expect(mirror.page("s", null, null)!.session.items).toEqual(items);
+  });
+
+  it("removes only obsolete ids in this session, including on a retried empty delta", () => {
+    const mirror = makeMirror();
+    const base = { machine: "m", id: "s", summary: {}, detail: {}, stamp: "1", first: true,
+      items: [{id:"old", ord:0}, {id:"keep", ord:1}] };
+    mirror.push(base);
+    mirror.push({ ...base, id: "other" });
+    const delta = { ...base, first:false, stamp:"2", remove:["old"], items:[] };
+    expect(mirror.push(delta)).toEqual({items:1});
+    expect(mirror.push(delta)).toEqual({items:1});
+    expect(mirror.page("s", null, null)!.session.items).toEqual([base.items[1]]);
+    expect(mirror.page("other", null, null)!.session.items).toEqual(base.items);
+  });
+});

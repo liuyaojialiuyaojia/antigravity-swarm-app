@@ -754,7 +754,7 @@ class Link:
         while rested < 3:
             if self.halted.wait(1) or HALTED.is_set():
                 raise _Halted()
-            page = ask("GET", "/v1/sessions/%s?limit=40" % sid)["session"]
+            page = ask("GET", "/v1/sessions/%s?limit=40&follow=1" % sid)["session"]
             if self._halted():
                 raise _Halted()
             for item in page["items"]:
@@ -890,7 +890,7 @@ class Link:
         stop, error = "end_turn", None
         try:
             out({"type": "own_turn"})
-            items = ask("GET", "/v1/sessions/%s?limit=40" % sid)["session"]["items"]
+            items = ask("GET", "/v1/sessions/%s?limit=40&follow=1" % sid)["session"]["items"]
             # The turn began with his last message, unless the agent has answered since: then the runner already shows
             # the conversation as working while his message is not in the transcript yet, and it comes in follow.
             # Ignore in-flight streaming replies (`live`) from the current turn so they do not hide his prompt.
@@ -930,7 +930,7 @@ class Link:
         try:
             sid, seen = m.get("session_id"), {}
             if sid:
-                page = ask("GET", "/v1/sessions/%s?limit=40" % sid)["session"]
+                page = ask("GET", "/v1/sessions/%s?limit=40&follow=1" % sid)["session"]
                 seen = {i["id"]: step_text(i) for i in page["items"]}
                 eng = m.get("engine") or ""
                 # Both engines have accounts: the turn has to run on the one swarmd says the agent is on.

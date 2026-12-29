@@ -2323,6 +2323,56 @@ class SwarmdMediaTest(_SwarmdHTTPTestBase):
         self.assertEqual(self.request("GET", f"/v1/swarms/{coord}")[0], 404)
         self.assertEqual(self.request("GET", f"/v1/sessions/{wid}?limit=0")[0], 400)
 
+    def test_live_preview_is_bounded_and_replaced_by_full_answer(self):
+        sid = "live-preview"
+        sess = self._create_cli_session(sid, [(0, 14, 3, _make_user_step(text="placeholder"))])
+        text = "start" + "字" * 150000 + "end"
+        live = {"id": "live1", "ord": 2, "kind": "agent", "text": text, "live": True}
+        sess.items = lambda: [live]
+        sess._flush_items(quiet=False)
+        events = [e for _, e in runner.EVENTS.items if e.get("session") == sid and e["type"] == "items"]
+        preview = events[-1]["upsert"][0]
+        self.assertEqual(preview["kind"], "commentary")
+        self.assertLess(len(preview["text"]), 4200)
+        self.assertTrue(preview["text"].startswith("start") and preview["text"].endswith("end"))
+        self.assertEqual(sess.page(limit=80)[0]["items"][0], preview)
+        self.assertEqual(live["text"], text)
+        saved = {"id": "s2a", "ord": 2, "kind": "agent", "text": text}
+        sess.items = lambda: [saved]
+        sess._flush_items(quiet=False)
+        event = [e for _, e in runner.EVENTS.items if e.get("session") == sid and e["type"] == "items"][-1]
+        self.assertEqual(event["remove"], ["live1"])
+        self.assertEqual(event["upsert"][0]["text"], text)
+        self.assertEqual(sess.page(limit=80)[0]["items"][0]["text"], text)
+        self.assertEqual(runner.slim_item(dict(live, kind="user"))["text"], text)
+
+    def test_app_pages_bound_utf8_and_keep_oversized_rows_and_follow_history(self):
+        sid = "bytes-page"
+        sess = self._create_cli_session(sid, [(0, 14, 3, _make_user_step(text="placeholder"))])
+        items = [{"id": str(i), "ord": i, "kind": "user", "text": "ok"} for i in range(90)]
+        sess.items = lambda: list(items)
+        self.assertEqual(len(sess.page(limit=80)[0]["items"]), 40)
+        items.extend({"id": str(i), "ord": i, "kind": "user", "text": "字" * n}
+                     for i, n in enumerate([50000, 25000, 25000], 90))
+        before, collected = "", []
+        for _ in range(10):
+            code, _, body = self.request("GET", f"/v1/sessions/{sid}?limit=80&before={before}")
+            self.assertEqual(code, 200)
+            result = json.loads(body)
+            page = result["session"]["items"]
+            self.assertTrue(page)
+            if len(page) > 1:
+                self.assertLessEqual(len(json.dumps(page, ensure_ascii=False).encode()), runner.PAGE_BYTES)
+            self.assertEqual(result["oldest_id"], page[0]["id"])
+            collected = page + collected
+            if not result["has_older"]:
+                break
+            before = result["oldest_id"]
+        self.assertEqual(collected, items)
+        self.assertEqual(sess.detail()["items"], items)
+        _, _, raw = self.request("GET", f"/v1/sessions/{sid}?limit=40&follow=1")
+        self.assertEqual(json.loads(raw)["session"]["items"], items[-40:])
+
     def test_visible_turn_pagination_heavy_tools_and_safety_cap(self):
         # 1) Replica of app-bugs#335 (57c4d1e3): 1 brief + 438 folded tool/thought/note + 2 NO_REPLY turns
         heavy = [{"id": "s0", "ord": 0, "kind": "inbox", "brief": True, "sender": "lead", "text": "Fix bug"}]

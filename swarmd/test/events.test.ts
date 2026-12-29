@@ -123,6 +123,14 @@ describe("EventLog", () => {
     expect(parse(replayed!)[0].type).toBe("items");
   });
 
+  it("resets on a short but oversized UTF-8 backlog without losing recent replay", () => {
+    const log = makeLog();
+    const start = log.head();
+    for (let i = 0; i < 3; i++) log.emit({ type: "items", text: "字".repeat(250000) });
+    expect(log.since(start, log.boot())).toBeNull();
+    expect(log.since(start + 2, log.boot())).toHaveLength(1);
+  });
+
   it("caps SSE replay at MAX_REPLAY while keeping older rows for number()", () => {
     const log = makeLog();
     log.take("mac", sse({ type: "reset", boot: "b1", seq: 0 }));

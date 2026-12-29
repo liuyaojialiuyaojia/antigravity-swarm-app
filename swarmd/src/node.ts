@@ -175,6 +175,17 @@ export function hostState(db: any, getHub: () => Pick<Hub, "alarm" | "webSocketM
   const state = {
     storage: {
       sql,
+      transactionSync<T>(fn: () => T): T {
+        db.exec("BEGIN IMMEDIATE");
+        try {
+          const value = fn();
+          db.exec("COMMIT");
+          return value;
+        } catch (error) {
+          db.exec("ROLLBACK");
+          throw error;
+        }
+      },
       async getAlarm() { return alarmAt(); },
       async setAlarm(at: number | Date) {
         db.prepare("INSERT INTO host_alarm (id, at) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET at = excluded.at").run(Number(at));

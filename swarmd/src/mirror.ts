@@ -14,7 +14,7 @@ CREATE INDEX IF NOT EXISTS items_ord ON items (session, ord);
 /** One request of the uplink: a conversation's record and a run of its items. `first` starts the conversation over. */
 export interface Push {
   machine: string; id: string; summary: Row; detail: Row; archived?: boolean; worker?: boolean; stamp: string;
-  first: boolean; items: Row[];
+  first: boolean; items: Row[]; remove?: string[];
 }
 
 export interface SearchHit {
@@ -24,6 +24,9 @@ export interface SearchHit {
   ts: number;
 }
 
+// Keep the app window in step with runner.py, including when the machine is offline.
+const PAGE_VISIBLE = 40;
+const PAGE_BYTES = 128 * 1024;
 const PAGE_RAW_MIN = 800;
 const PAGE_RAW_MAX = 1600;
 
@@ -149,6 +152,9 @@ export class Mirror {
 
   push(p: Push): { items: number } {
     if (p.first) this.sql.exec("DELETE FROM items WHERE session = ?", p.id);
+    else if (p.remove?.length) {
+      this.sql.exec("DELETE FROM items WHERE session = ? AND id IN (SELECT value FROM json_each(?))", p.id, JSON.stringify(p.remove));
+    }
     for (const item of p.items) {
       this.sql.exec("INSERT OR REPLACE INTO items (session, id, ord, body) VALUES (?, ?, ?, ?)", p.id, String(item.id), Number(item.ord) || 0, JSON.stringify(item));
     }
@@ -192,28 +198,31 @@ export class Mirror {
   page(id: string, limit: number | null, before: string | null): Row | null {
     const session = this.all("SELECT detail FROM sessions WHERE id = ?", id)[0];
     if (!session) return null;
-    let cutoff = Infinity;
-    if (before) {
-      const at = this.all("SELECT ord FROM items WHERE session = ? AND id = ?", id, before)[0];
-      cutoff = at ? at.ord : Number.isFinite(Number(before)) ? Number(before) : -Infinity;
-    }
-    const bound = Number.isFinite(cutoff) ? cutoff : cutoff > 0 ? 1e300 : -1e300;
+    // Use the id as a tie-breaker so even a byte cut between equal ords is lossless.
+    const at = before ? this.all("SELECT ord FROM items WHERE session = ? AND id = ?", id, before)[0] : null;
+    const cutoff = before ? (Number.isFinite(Number(before)) ? Number(before) : -1e300) : 1e300;
+    const args = at ? [id, at.ord, before] : [id, cutoff];
+    const query = "SELECT body FROM items WHERE session = ? AND " +
+      (at ? "(ord, id) < (?, ?)" : "ord < ?") + " ORDER BY ord DESC, id DESC";
     let items: Row[] = [];
     let hasOlder = false;
     if (limit === null) {
-      const rows = this.all("SELECT body FROM items WHERE session = ? AND ord < ? ORDER BY ord DESC", id, bound);
-      items = rows.reverse().map((r) => JSON.parse(r.body));
+      items = this.all(query, ...args).reverse().map(r => JSON.parse(r.body));
     } else if (limit > 0) {
+      limit = Math.min(limit, PAGE_VISIBLE);
       const fetchCap = limit === 1 ? 1 : pageRawCap(limit);
-      const rows = this.all(
-        "SELECT body FROM items WHERE session = ? AND ord < ? ORDER BY ord DESC LIMIT ?",
-        id, bound, fetchCap + 1,
-      );
-      const moreBeyondCap = rows.length > fetchCap;
-      const window = rows.slice(0, fetchCap).reverse().map((r) => JSON.parse(r.body));
-      const paged = selectPageItems(window, limit);
+      const rows = this.all(query + " LIMIT ?", ...args, fetchCap + 1);
+      const window: Row[] = [];
+      const encoder = new TextEncoder();
+      let bytes = 0;
+      for (const row of rows) {
+        bytes += encoder.encode(row.body).length + 2;
+        if (window.length >= fetchCap || (window.length && bytes > PAGE_BYTES)) break;
+        window.push(JSON.parse(row.body));
+      }
+      const paged = selectPageItems(window.reverse(), limit);
       items = paged.items;
-      hasOlder = moreBeyondCap || paged.hasOlder;
+      hasOlder = rows.length > window.length || paged.hasOlder;
     }
     return {
       boot: "hub", seq: 0, has_older: hasOlder, oldest_id: items[0]?.id ?? null,

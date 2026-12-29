@@ -97,3 +97,32 @@ describe("swarmd on Node", () => {
     second.close();
   });
 });
+
+it("syncs sparse mirror updates over HTTP and rolls back failed batches", async () => {
+  const data = tmp();
+  const host = start({ port: 0, host: "127.0.0.1", data, token: "tok" });
+  await new Promise(r => host.server.once("listening", r));
+  const base = "http://127.0.0.1:" + (host.server.address() as any).port;
+  const headers = { Authorization: "Bearer tok", "Content-Type": "application/json" };
+  const sync = (body: object) => fetch(base + "/sync/session?machine=m", {
+    method: "POST", headers, body: JSON.stringify({ machine:"m", id:"s", summary:{}, detail:{}, ...body }),
+  });
+  const db = new DatabaseSync(path.join(data, "hub.db"));
+  try {
+    const manifest = async () => (await fetch(base + "/sync/manifest?machine=m", {headers})).json();
+    expect(await manifest()).toMatchObject({removeItems:true});
+    expect(await (await sync({stamp:"a", first:true, items:[{id:"keep"}, {id:"gone"}]})).json()).toEqual({items:2});
+    expect(await (await sync({stamp:"b", first:false, items:[{id:"new"}], remove:["gone"]})).json()).toEqual({items:2});
+    expect(await manifest()).toMatchObject({stamps:{s:"b"}, counts:{s:2}});
+    const state = hostState(db, () => ({} as any));
+    expect(() => state.storage.transactionSync(() => {
+      db.exec("DELETE FROM items");
+      throw new Error("interrupted");
+    })).toThrow("interrupted");
+    state.stop();
+    expect(db.prepare("SELECT id FROM items ORDER BY id").all()).toEqual([{id:"keep"}, {id:"new"}]);
+  } finally {
+    db.close();
+    await host.close();
+  }
+});

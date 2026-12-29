@@ -1,7 +1,7 @@
 // The Hub Durable Object: one SQLite database, the runners' WebSockets, the MCP endpoint and the app's API.
 
 import { Board, Refusal, defaultCompactAt, parseCompactAt, parseRoles, type PeerAgent, type Row } from "./board";
-import { Mirror } from "./mirror";
+import { Mirror, type Push } from "./mirror";
 import { Shared } from "./shared";
 import { AppState } from "./appstate";
 import { Pusher } from "./push";
@@ -1584,20 +1584,22 @@ export class Hub implements DurableObject {
           try { socket.send(JSON.stringify({ type: "http_abort", id })); } catch { /* the runner is gone too */ }
         },
       });
-      // A connection that died without closing swallows the request. A read that gets no answer gives up on it
-      // and lets the runner dial again; anything else may rightly take minutes (starting an engine).
+      // Only the heartbeat can declare the machine silent. A slow GET must not tear down
+      // concurrent requests, the event stream or work in progress on the same socket.
       const silent = method !== "GET" ? undefined : setTimeout(() => {
+        if (this.tunnels.get(id) !== tunnel || tunnel.answered) return;
         this.trace("no_answer", { machine, method, path: path.slice(0, 160) });
         this.tunnels.delete(id);
-        resolve(copied());
-        try { socket.close(1011, "no answer"); } catch { /* gone */ }
-        this.webSocketClose(socket);
+        try { socket.send(JSON.stringify({ type: "http_abort", id })); } catch { /* already gone */ }
+        this.fail(tunnel, "runner request timed out", 504);
       }, 45_000);
       tunnel.head = (response, z) => {
         if (tunnel.answered) return;
         tunnel.answered = true;
         clearTimeout(silent);
         if (traced) this.trace("v1", { machine, method, path: path.slice(0, 160), status: response.status, ms: Date.now() - started });
+        // Locally generated failures already have a JSON body. Runner heads have none.
+        if (response.body) return resolve(response);
         // A runner that was asked to (`z` on the request) sends the answer deflated: it is inflated here.
         const body = z ? stream.pipeThrough(new DecompressionStream("deflate-raw")) : stream;
         resolve(new Response(response.status === 204 || response.status === 304 ? null : body, response));
@@ -1675,9 +1677,13 @@ export class Hub implements DurableObject {
 
   private async sync(request: Request, parts: string[], url: URL): Promise<Response> {
     const machine = url.searchParams.get("machine") ?? "";
-    if (request.method === "GET" && parts[0] === "manifest") return json({ stamps: this.mirror.manifest(machine), counts: this.mirror.counts(machine) });
+    if (request.method === "GET" && parts[0] === "manifest") return json({ stamps: this.mirror.manifest(machine), counts: this.mirror.counts(machine), removeItems: true });
     if (request.method === "GET" && parts[0] === "census") return json(this.mirror.census());
-    if (request.method === "POST" && parts[0] === "session") return json(this.mirror.push(await request.json()));
+    if (request.method === "POST" && parts[0] === "session") {
+      const batch = await request.json<Push>();
+      // Commit a chunk with its stamp, without a disk sync per item on Node.
+      return json(this.ctx.storage.transactionSync(() => this.mirror.push(batch)));
+    }
     if (request.method === "POST" && parts[0] === "agent") return json(this.board.adopt(machine, (await request.json()) as any));
     if (request.method === "GET" && parts[0] === "shared") return json({ files: this.shared.manifest() });
     if (request.method === "POST" && parts[0] === "shared") {
