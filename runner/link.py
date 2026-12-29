@@ -950,8 +950,13 @@ class Link:
                     msg_payload.update(roles=m["roles"], role_version=m.get("role_version", 0))
                 if "compact_at" in m:
                     msg_payload["compact_at"] = m["compact_at"]
-                ask("POST", "/v1/sessions/%s/messages" % sid, msg_payload)
+                if m.get("idle_hint"):
+                    msg_payload["idle_hint"] = m["idle_hint"]
+                receipt = ask("POST", "/v1/sessions/%s/messages" % sid, msg_payload)
                 handed = True
+                if (receipt or {}).get("recycled_to"):
+                    sid = turn.session_id = receipt["recycled_to"]
+                    seen = {}
             else:
                 raw_path = str(m["cwd"] or "")
                 raw_cwd = (HOME if raw_path == "~" else os.path.join(HOME, raw_path[2:]) if raw_path.startswith("~/") else os.path.expanduser(raw_path))

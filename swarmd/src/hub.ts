@@ -1495,6 +1495,16 @@ export class Hub implements DurableObject {
       }
     }
     if (request.method === "POST" && isSession && parts.length === 4 && parts[3] === "messages") {
+      if (this.board.isRetired(id)) return json({ error: "This conversation moved. Open the current conversation." }, 409);
+      const current = this.board.bySession(id);
+      if (current) {
+        try {
+          const body = JSON.parse(new TextDecoder().decode(sent));
+          delete body.idle_hint;
+          if (body.idle_recycle === true) Object.assign(body, this.board.idleHint(current));
+          forwardSent = new TextEncoder().encode(JSON.stringify(body));
+        } catch { /* runner validates malformed input */ }
+      }
       this.board.clearStopped(id);
     }
     if (request.method === "POST" && isSession && parts.length === 4 && parts[3] === "cancel") {
@@ -1683,6 +1693,10 @@ export class Hub implements DurableObject {
       const batch = await request.json<Push>();
       // Commit a chunk with its stamp, without a disk sync per item on Node.
       return json(this.ctx.storage.transactionSync(() => this.mirror.push(batch)));
+    }
+    if (request.method === "POST" && parts[0] === "recycle") {
+      const input = await request.json<Row>();
+      return json(this.ctx.storage.transactionSync(() => this.board.recycle(machine, input)));
     }
     if (request.method === "POST" && parts[0] === "agent") return json(this.board.adopt(machine, (await request.json()) as any));
     if (request.method === "GET" && parts[0] === "shared") return json({ files: this.shared.manifest() });

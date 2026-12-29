@@ -1782,7 +1782,16 @@ final class AppModel {
         let started = Date()
         if !expectQueued { awaitingReply[id] = started }
         do {
-            let sent = try await api.send(id, text: text, attachments: attachments, invert: invert)
+            let receipt = try await api.send(id, text: text, attachments: attachments, invert: invert)
+            if let next = receipt.recycledTo, next != id {
+                details[id]?.apply(upsert: [], remove: [key])
+                awaitingReply[id] = nil
+                ChatMediaCache.shared.removeDrafts(draftKeys)
+                createdNew[id] = next
+                try? await refreshList()
+                return
+            }
+            let sent = receipt.item
             if sent?.queued == true { awaitingReply[id] = nil }
             Telemetry.log("send", session: id, ms: Date().timeIntervalSince(started) * 1000,
                           ["queued": sent?.queued ?? false, "invert": invert, "attachments": attachments.count])

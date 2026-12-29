@@ -15,7 +15,7 @@ For consequential changes, give the owner the intended outcome and what must sta
 
 ## Coordinate through channels
 
-Reuse existing peers. Delegate implementation and routine checks to their owners. For an agreed independent research track, use `spawn` with a repo from `agents` or `"none"`, the appropriate `roles`, scope and reporting destination. Respect project model choices and user-managed pins. For independent review, give the target, baseline and question without suggesting a verdict.
+Reuse existing peers for follow-ups. For an independent review, an audit or a clean rethink of a discarded approach, spawn a fresh peer instead of an anchored one. Delegate implementation and routine checks to their owners. For an agreed independent research track, use `spawn` with a repo from `agents` or `"none"`, the appropriate `roles`, scope and reporting destination. Respect project model choices and user-managed pins. For a blind review, use `blind=true` and give only source materials, diffs, baselines and the goal, never your conclusions, hypotheses or candidate lists.
 
 Track owners and dependencies. Leave Monitor channels unsubscribed so routine operations stay local. Batch related updates with `post`, citing original decisions and addressing only peers who need to act. Use `forward` with the original post and separate context for a request that needs a visible answer from a peer. Check status and recent work before nudging a quiet peer. Try resuming the original owner first.
 

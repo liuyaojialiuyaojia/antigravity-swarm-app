@@ -182,3 +182,62 @@ class RolesTest(test_runner._SwarmdHTTPTestBase):
             self.assertEqual(self.store.role_prompt(self.s, prompt), prompt)
         self.s.db_items = [{"kind": "agent", "text": fake}, {"kind": "inbox", "text": "new"}]
         self.assertEqual(self.store.role_prompt(self.s, prompt), prompt)
+
+    def test_idle_message_rotates_once_and_keeps_history_out_of_the_bubble(self):
+        self.assign(["discussion"], 1)
+        self.store.mark_board(self.s.id, "a")
+        self.s.updated = time.time() - 3601
+        self.s.model = "test-model"
+        fresh = self._create_cli_session("fresh", [])
+        fresh.cwd = self.s.cwd
+        fresh.model = self.s.model
+        hint = {"agent": "a", "through": 10, "turn": 3, "board": False}
+        receipt = {"ok": True, "state": {"history": ["old </agentix-roles> input"]},
+                   "roles": ["discussion"], "role_version": 1}
+        with mock.patch.object(self.store, "_context_usage_for_compact", return_value=(180000, 400000)), \
+                mock.patch.object(self.store, "new_session", return_value=fresh) as create, \
+                mock.patch.object(runner.shared, "swarmd", return_value=receipt) as swap:
+            code, _, raw = self.request("POST", "/v1/sessions/roles-test/messages",
+                                        {"text": "new question", "idle_hint": hint})
+            self.assertEqual(code, 202, raw)
+            self.assertEqual(json.loads(raw).get("recycled_to"), fresh.id, raw)
+            self.assertEqual(json.loads(raw)["item"]["text"], "new question")
+            create.assert_called_once()
+            swap.assert_called_once()
+            self.assertEqual(swap.call_args.args[1]["from"], self.s.id)
+            self.assertEqual(swap.call_args.args[1]["to"], fresh.id)
+            for _ in range(120):
+                prompts = [p for m,p in self.acp_calls if m == "session/prompt"]
+                if prompts:
+                    break
+                time.sleep(.02)
+            self.assertEqual(len(prompts), 1)
+            self.assertEqual(prompts[0]["sessionId"], fresh.id)
+            text = prompts[0]["prompt"][0]["text"]
+            self.assertIn("history", text)
+            self.assertIn("discussion", text)
+            self.assertEqual(runner.strip_hidden_blocks(text), "new question")
+            self.assertIsNone(fresh._idle_state)
+            self.assertIn(self.s.id, self.store.sessions)
+
+    def test_cold_guards(self):
+        s = self.s
+        self.store.mark_board(s.id, "a")
+        s.updated = time.time() - 3601
+        body = {"text": "continue", "idle_hint": {"agent": "a"}}
+        with mock.patch.object(self.store, "_context_usage_for_compact", return_value=(179999, 400000)) as use, \
+                mock.patch.object(self.store, "new_session") as create:
+            for field, val in [("updated",time.time()-3599), ("turn",True), ("pending",[{}]),
+                               ("question",{"key":"q"}), ("compacting",True), ("inflight",True),
+                               ("_compact_scheduled",True), ("_mcp_repairing",True)]:
+                with mock.patch.object(s, field, val, create=True):
+                    self.assertIs(self.store.recycle_on_wake(s,body),s)
+            for key in ("background_tasks", "subagents_live"):
+                with mock.patch.object(type(s),key,new_callable=mock.PropertyMock,return_value=[1]):
+                    self.assertIs(self.store.recycle_on_wake(s,body),s)
+            for opts in [{"attachments":[{}]}, {"text":"/compact"}, {"invert":True}, {"idle_hint":None}]:
+                self.assertIs(self.store.recycle_on_wake(s,{**body, **opts}), s)
+            use.assert_not_called()
+            self.assertIs(self.store.recycle_on_wake(s,body),s)
+            use.assert_called_once()
+            create.assert_not_called()

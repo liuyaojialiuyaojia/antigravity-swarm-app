@@ -1181,3 +1181,31 @@ describe("runner health heartbeat", () => {
     expect(sockets.length).toBe(0);
   });
 });
+
+describe("idle handoff protocol", () => {
+  it("negotiates app support, checks ownership, follows a single swap and rejects a stale send", async () => {
+    const {hub, connectRunner, requests} = makeHub();
+    const board = (hub as any).board;
+    connectRunner("mac", {always_on:true, default:true}, () => ({status:202, body:{ok:true}}));
+    const agent = board.adopt("mac", {session_id:"OLD",engine:"codex",model:"test"}).name;
+    board.step(agent,"user",null,"original",null);
+    (hub as any).ctx.storage.sql.exec("UPDATE steps SET ts = ? WHERE agent = ?", Date.now()-3700000, agent);
+    const post = (path:string, body:object) => hub.fetch(new Request("https://hub.test"+path, {
+      method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body),
+    }));
+    const path = "/v1/sessions/OLD/messages";
+    await post(path,{text:"old client",idle_hint:{agent:"forged"}});
+    expect(JSON.parse(requests.at(-1)!.body).idle_hint).toBeUndefined();
+    await post(path,{text:"continue",idle_recycle:true});
+    const hint = JSON.parse(requests.at(-1)!.body).idle_hint;
+    expect(hint).toMatchObject({agent,board:false});
+    const claim = {...hint,from:"OLD",to:"NEW"};
+    const swap = () => post("/sync/recycle?machine=mac",claim);
+    expect(await (await post("/sync/recycle?machine=elsewhere",claim)).json()).toMatchObject({ok:false});
+    expect(await (await swap()).json()).toMatchObject({ok:true,state:{agent}});
+    expect(await (await swap()).json()).toMatchObject({ok:true});
+    expect((await post(path,{text:"stale"})).status).toEqual(409);
+    expect(board.bySession("NEW").name).toBe(agent);
+    expect(requests.filter(m=>m.path===path)).toHaveLength(2);
+  });
+});

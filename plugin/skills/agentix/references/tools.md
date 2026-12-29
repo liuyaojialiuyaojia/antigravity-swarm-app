@@ -73,6 +73,7 @@ Parameters:
 - `name` (`string`, required): Short display name in the user's language (Parser, Login Debug).
 - `brief_title` (`string`, required): One line on what it is doing, in the user's language (Find the login timeout root cause).
 - `channel` (`string`, required): Where the brief is posted and the work discussed: a new name for new work (login-timeout; lowercase letters, digits, hyphens), or the channel of work under way. An existing channel you have never read is refused once so you read it first.
+- `blind` (`boolean`, optional): Independent review in an unused channel. No forwarding or automatic subscriptions. Give only the goal, raw material, baseline and diff. Leave conclusions, hypotheses and shortlists out of the brief and title.
 - `forward` (`string`, optional): Only when handing off the user's request for a visible reply. Pass their words or channel#seq, with brief as separate context.
 - `brief` (`string`, required): The assignment: what it owns, what it must not touch, what done looks like, and who to report to. Keep it concise; put long specs in a repo doc and cite the path.
 - `repo` (`string`, required): `"none"`: it works in your own folder, beside you. A repository from `environment.repos` (listed by `agents`): it gets an isolated worktree at `~/worktrees/<id>/<repo>` on its own branch instead, for a peer that edits the same repository while you or another peer do. Either way it runs on your machine. Always pass explicitly.

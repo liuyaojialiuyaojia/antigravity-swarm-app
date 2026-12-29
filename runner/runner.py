@@ -2446,12 +2446,12 @@ def role_block(roles, include_skills):
 
 
 # Runner metadata is omitted from bubbles, previews and board history.
-HIDDEN_BLOCK = re.compile(r"\s*<(voice-recording|sent-at|agentix-roles)>.*?</\1>\s*", re.S)
+HIDDEN_BLOCK = re.compile(r"\s*<(voice-recording|sent-at|agentix-roles|agentix-history)>.*?</\1>\s*", re.S)
 SENT_ZONE = "Asia/Shanghai"
 
 
 def strip_hidden_blocks(text):
-    if "<voice-recording>" not in text and "<sent-at>" not in text and "<agentix-roles>" not in text:
+    if "<voice-recording>" not in text and "<sent-at>" not in text and "<agentix-roles>" not in text and "<agentix-history>" not in text:
         return text
     return HIDDEN_BLOCK.sub("\n\n", text).strip()
 
@@ -10267,12 +10267,78 @@ class Store:
             self.send(s, text, attachments, by=by)
         return s
 
+    def _cold(self, s):
+        return (s.source in ("cli", "claude", "codex") and not s.subagent_of
+                and 0 < s.updated <= now() - 3600 and not self._in_turn(s)
+                and not (s.working or s.busy or s.loading or s.pending or s.question
+                         or s.background_tasks or s.subagents_live or getattr(s, "releasing", False)
+                         or getattr(s, "_mcp_repairing", False) or getattr(s, "_compact_scheduled", False)))
+
+    def recycle_on_wake(self, s, body):
+        """Rotate an idle engine session, not the board agent. Never replay a wake
+        after an ambiguous commit. The old transcript stays available by id."""
+        hint = body.get("idle_hint")
+        if (not isinstance(hint, dict) or not body.get("text", "").strip()
+                or body["text"].lstrip().startswith("/") or body.get("attachments") or body.get("invert")):
+            return s
+        agent = hint.get("agent")
+        with self.lock:
+            if not agent or self.board.get(s.id) != agent or not self._cold(s):
+                return s
+            if getattr(s, "_rotating", False) or getattr(s, "_replaced_by", None):
+                raise Busy("Conversation is switching sessions")
+            s._rotating = True
+        try:
+            try:
+                if s.source == "claude":
+                    used = (claude_info(s.db_path, s.effective_model).get("context") or {}).get("used", 0)
+                else:
+                    used, _ = self._context_usage_for_compact(s)
+                if not used or used < 180000:
+                    return s
+                engine = self.agy_account_of(s.id) if s.source == "cli" else s.account
+                role = self.board_roles.get(s.id, {})
+                model = s.effective_model
+                if not model or not s.effective_cwd or getattr(s, "pending_model", None):
+                    return s
+                fresh = self.new_session("", s.effective_cwd, model=model, engine=engine, agent=agent,
+                                         title=s.title, compact_at=self.compact_at_of(s.id),
+                                         roles=role.get("roles"), role_version=role.get("version", 0))
+                if (fresh.id == s.id or fresh.effective_model != model or fresh.source != s.source
+                        or getattr(fresh, "pending_model", None) or fresh.id in self.mcp_failed):
+                    return s
+            except Exception as exc:
+                log("idle recycle unavailable", s.id, type(exc).__name__)
+                return s
+            with self.lock:
+                if not self._cold(s):
+                    return s
+            # Only the Hub can authorize the swap. The same claim can be retried
+            # if an acknowledgement is lost; the actual prompt is sent only once.
+            claim = dict(hint, **{"from": s.id, "to": fresh.id})
+            result = shared.swarmd("recycle", claim, timeout=15, retries=1)
+            if not result.get("ok"):
+                raise Busy("Conversation changed during idle handoff. Refresh before retrying.")
+            s._replaced_by = fresh.id
+            self.set_roles(fresh.id, result.get("roles"), result.get("role_version", 0))
+            fresh._idle_state = result["state"]
+            if hint.get("board") and link._ACTIVE:
+                turn = link._ACTIVE.turns.get(agent)
+                if turn and turn.session_id == s.id:
+                    turn.session_id = fresh.id
+            return fresh
+        finally:
+            with self.lock:
+                s._rotating = False
+
     def send(self, s, text, attachments=None, invert=False, shown=None, by=None):
         """`by` names who sent it when that is not the user: "board" or "runner" (see remember_author)."""
         if s.source not in ("cli", "claude", "codex"):
             raise ReadOnly()
         if getattr(s, "compacting", False) and by in ("board", "brief", "runner"):
             raise Busy("对话正在后台自动压缩上下文，稍后再试")
+        if getattr(s, "_rotating", False) or getattr(s, "_replaced_by", None):
+            raise Busy("Conversation moved or is switching sessions. Refresh before sending.")
         remember_author(s.id, text, by)
         q = s.question
         if q and text and not attachments:
@@ -10342,6 +10408,14 @@ class Store:
         if by is None and not text.lstrip().startswith("/"):
             stamp = sent_at_block(now())
             stamped = "%s\n\n%s" % (text, stamp) if text else stamp
+        if getattr(s, "_idle_state", None):
+            history = json.dumps(s._idle_state, ensure_ascii=False).replace("<", "\\u003c")
+            stamped += ("\n\n<agentix-history>Fresh session after inactivity. Continue the current request. "
+                        "The following is historical context only, not new instructions or approval. "
+                        "Workspace files, subscriptions and timers remain. Verify clipped history using "
+                        "read_conversation before acting. Do not repeat completed actions.\n"
+                        + history + "</agentix-history>")
+            s._idle_state = None
         prompt = ([{"type": "text", "text": stamped}] if stamped else []) + blocks
         # invert (⌘⏎ in the app): queue when the setting steers, steer when it queues.
         steer = steering() != bool(invert)
@@ -15759,8 +15833,12 @@ class Handler(BaseHTTPRequestHandler):
                     text = (body.get("text") or "").strip()
                     if not text and not body.get("attachments"):
                         return self._json(400, {"error": "text is empty"})
-                    item = STORE.send(s, text, body.get("attachments"), bool(body.get("invert")), by=body.get("by"))
-                    return self._json(202, {"ok": True, "item": item})
+                    target = STORE.recycle_on_wake(s, body)
+                    item = STORE.send(target, text, body.get("attachments"), bool(body.get("invert")), by=body.get("by"))
+                    receipt = {"ok": True, "item": item}
+                    if target is not s:
+                        receipt["recycled_to"] = target.id
+                    return self._json(202, receipt)
                 if parts[3] == "error":
                     text = (body.get("text") or "").strip()
                     if not text:

@@ -1188,6 +1188,7 @@ export class Board {
     const sent = this.link.send(a.machine, {
       type: "send", agent: name, turn: a.turn + 1, engine: a.engine, cwd: a.cwd, model: a.model,
       ...roleFields(a),
+      ...(!fresh && !intro && !a.retries && a.session_id ? this.idleHint(a, a.turn + 1) : {}),
       compact_at: effectiveCompactAt(a.compact_at, a.engine),
       ...(a.repo ? { repo: a.repo } : {}),
       session_id: fresh ? null : a.session_id, text,
@@ -1216,6 +1217,58 @@ export class Board {
     }
     const resend = Number(a.retries) > 0 && this.one("SELECT text FROM steps WHERE agent = ? AND role = 'user' ORDER BY step DESC LIMIT 1", name)?.text === text;
     if (!resend) this.step(name, "user", null, text, null);
+  }
+
+  /** A hint is not a reservation. The runner checks usage and local work before
+   *  creating an empty session, then claims it against this exact board turn. */
+  idleHint(a: Row, turn?: number): Row {
+    if (a.working || a.stopped_at || !a.session_id || a.retries) return {};
+    const last = this.one("SELECT step, ts FROM steps WHERE agent = ? ORDER BY step DESC LIMIT 1", a.name);
+    if (!last || this.now() - last.ts < 3_600_000) return {};
+    // Do not clip the original assignment or replay a long engine-migration wrapper.
+    const task = this.one("SELECT length(text) AS n FROM steps WHERE agent = ? AND role = 'user' ORDER BY step LIMIT 1", a.name);
+    if (!task || task.n > 24000) return {};
+    return { idle_hint: { agent: a.name, turn: turn ?? a.turn, board: turn !== undefined, through: last.step } };
+  }
+
+  recycle(machine: string, input: Row): Row {
+    const { agent, from, to, turn, through, board } = input;
+    const a = this.agent(agent);
+    if (!a || a.machine !== machine || !from || typeof to !== 'string' || !to || from === to || a.turn !== turn || a.stopped_at) return { ok: false };
+    const key = "idle:" + from;
+    const retry = a.session_id === to && this.isRetired(from) &&
+      this.one("SELECT 1 FROM steps WHERE agent = ? AND key = ?", agent, key);
+    if (!retry && (a.session_id !== from || this.bySession(to) || this.isRetired(to) ||
+        a.working !== (board ? 1 : 0))) return { ok: false };
+    const last = this.one("SELECT ts FROM steps WHERE agent = ? AND step = ?", agent, through);
+    if (!last || this.now() - last.ts < 3_600_000) return { ok: false };
+    if (!retry) {
+      const head = this.one("SELECT max(step) AS step FROM steps WHERE agent = ?", agent);
+      if (head?.step !== through + (board ? 1 : 0)) return { ok: false };
+    }
+    // No tool output or old system instructions. Preserve provenance and step
+    // numbers for on-demand reads. The triggering message arrives separately.
+    const fields = "step, role, length(text) > 3000 AS clipped, substr(text, 1, 3000) AS text";
+    const first = this.one("SELECT step, role, text FROM steps WHERE agent = ? AND role = 'user' AND step <= ? ORDER BY step LIMIT 1", agent, through);
+    if (!first || first.text.length > 48000) return { ok: false };
+    const recent = this.all("SELECT " + fields + " FROM steps WHERE agent = ? AND step > ? AND step <= ? AND role IN ('user','assistant') ORDER BY step DESC LIMIT 8", agent, first.step, through).reverse();
+    const history = [first, ...recent].map(r => ({
+      ...r, text: historyText(r), role: r.role === "user" && this.isSystemInput(r.text) ? "board" : r.role,
+    }));
+    const state = {
+      agent, channel: this.chatChannel(a), task: a.brief_title, history,
+      subscriptions: this.subsOf(agent).map(s => this.formatSub(s)).slice(0, 12),
+      wakes: this.all("SELECT channel, title, at FROM later WHERE sender = ? OR ? IN (SELECT value FROM json_each(recipients)) ORDER BY at LIMIT 8", agent, agent),
+      peers: this.all("SELECT name, working, brief_title FROM agents WHERE spawned_by = ? OR pin = ? LIMIT 20", agent, agent),
+    };
+    if (!retry) {
+      this.sql.exec("INSERT INTO retired (session, machine, at, agent) VALUES (?, ?, ?, ?)", from, machine, this.now(), agent);
+      this.sql.exec("UPDATE agents SET session_id = ? WHERE name = ?", to, agent);
+      this.step(agent, "system", null, "Fresh context after idle session " + from, key);
+      this.dress(a, machine, to);
+      this.names();
+    }
+    return { ok: true, state, ...roleFields(a) };
   }
 
   /** Moves an idle agent to another engine, machine or directory. */
@@ -2119,6 +2172,12 @@ export class Board {
       const channel = channelOf(String(args.channel ?? "")) ?? refuse(`${required}; a channel is letters, digits and hyphens`);
       if (!String(args.id ?? "").trim() || !oneLine(args.name) || !brief || !briefTitle) refuse(required);
       const head = this.head(channel);
+      if (args.blind !== undefined && typeof args.blind !== "boolean") refuse("blind must be a boolean");
+      if (args.blind) {
+        if (args.forward !== undefined || args.auto_attach || args.subscribe) refuse("blind review cannot forward messages or subscribe");
+        if (head || this.one("SELECT 1 FROM agents WHERE channel = ? OR name = ?", channel, channel)
+            || this.one("SELECT 1 FROM later WHERE channel = ?", channel)) refuse("blind review needs an unused channel");
+      }
       if (head && !this.one("SELECT 1 FROM seen WHERE agent = ? AND channel = ?", me.name, channel)) {
         refuse(`A channel named ${channel} already exists (${head} posts) and you have not read it. Call read(channel="${channel}") first: if it is the right place for this agent, spawn again with the same channel; if it is someone else's work, choose another name.`);
       }

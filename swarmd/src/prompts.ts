@@ -79,6 +79,7 @@ export function tools() {
       name: str(`Short display name in ${P}'s language (Parser, ${say("登录排查", "Login check")}).`),
       brief_title: str(`One line on what it is doing, in ${P}'s language (${say("排查登录超时的根因", "Finding why logins time out")}).`),
       channel: str("Where the brief is posted and the work discussed: a new name for new work (login-timeout; lowercase letters, digits, hyphens), or the channel of work under way. An existing channel you have never read is refused once so you read it first."),
+      blind: { type: "boolean", description: "Independent review in an unused channel. No forwarding or automatic subscriptions. Give only the goal, raw material, baseline and diff. Leave conclusions, hypotheses and shortlists out of the brief and title." },
       forward: str(`Only when handing off ${P}'s request for a visible reply. Pass ${his} words or channel#seq, with brief as separate context.`),
       brief: str("The assignment: what it owns, what it must not touch, what done looks like, and who to report to. Keep it concise; put long specs in a repo doc and cite the path."),
       repo: str("`\"none\"`: it works in your own folder, beside you. A repository from `environment.repos` (listed by `agents`): it gets an isolated worktree at `~/worktrees/<id>/<repo>` on its own branch instead, for a peer that edits the same repository while you or another peer do. Either way it runs on your machine. Always pass explicitly."),

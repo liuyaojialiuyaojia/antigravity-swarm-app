@@ -318,13 +318,14 @@ struct API {
 
     /// Returns the message as the runner holds it: queued behind the running turn, or handed to the agent.
     /// `invert`: the other of steer and queue than the Message While Working setting (⌘⏎).
-    func send(_ id: String, text: String, attachments: [Attachment], invert: Bool = false) async throws -> Item? {
-        struct R: Decodable, Sendable { var item: Item? }
-        var body: [String: Any] = ["text": text]
+    struct SendReceipt: Decodable, Sendable { var item: Item?; var recycledTo: String? }
+
+    func send(_ id: String, text: String, attachments: [Attachment], invert: Bool = false) async throws -> SendReceipt {
+        var body: [String: Any] = ["text": text, "idle_recycle": true]
         if invert { body["invert"] = true }
         if !attachments.isEmpty { body["attachments"] = Self.encode(attachments) }
         let data = try await post("/v1/sessions/\(id)/messages", body, timeout: 300)
-        return try? await Self.decode(R.self, from: data).item
+        return try await Self.decode(SendReceipt.self, from: data)
     }
 
     struct KillCleared: Decodable, Sendable {
