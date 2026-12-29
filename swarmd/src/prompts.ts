@@ -100,7 +100,7 @@ export function tools() {
   ),
   tool(
     "update",
-    "Change an agent's name, model, pin, mark or lifecycle (`stop`/`kill`): yours by default, or any agent's. Returns what changed.",
+    "Change an agent's name, model, pin, mark or lifecycle (`stop`/`kill`/`archived`/`recycle`): yours by default, or any agent's. Returns what changed.",
     {
       agent: str("The agent to change: its id, name or conversation id. Default: yourself."),
       name: str("New display name."),
@@ -111,7 +111,9 @@ export function tools() {
       pin: str("`\"none\"` (unpin, silent), `\"toplevel\"`, or `\"<host>\"` (under a `toplevel` agent)."),
       pin_folded: { type: "boolean", description: "Fold a `toplevel` host's children; folded children do not notify, the host still does." },
       stop: { type: "boolean", description: "`true` interrupts only the running turn; subscriptions, scheduled wakes, pin and history stay." },
+      archived: { type: "boolean", description: "Archive a closed goal (stop, unpin, clear subscriptions, scheduled wakes, queued inputs and pending recycle, and hide from default listings) or reopen it with `false`. History stays searchable; direct messages and addressed posts reopen automatically." },
       kill: { type: "boolean", description: "`true` stops the agent fully: interrupts its turn and removes its subscriptions, scheduled wakes and queued deliveries; pin and history stay." },
+      recycle: { type: "boolean", description: "`true` arms an immediate recycle for an idle agent so its very next message or board wake starts in a fresh lean engine session (bypasses the 1 h idle and 180k context minimums; keeps id, channel, pins, subscriptions and history). `false` clears a pending recycle." },
       shape: str("Mark shape: round, pebble, squircle, capsule, hexagon, drop, cloud or triangle; an empty string goes back to automatic."),
       face: str("Mark face: neutral, attentive, happy, curious, proud, shy, excited, surprised or bored; an empty string goes back to automatic."),
       color: str("Mark color: red, orange, yellow, green, teal, blue, indigo, purple, pink, brown, lime, navy, magenta, gray, or a hex color like #0099D4; an empty string goes back to automatic."),

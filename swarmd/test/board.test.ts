@@ -2255,4 +2255,115 @@ describe("review isolation and idle handoff", () => {
     expect(board.agent(name)?.working).toBe(0);
     expect(sent.filter(m=>m.type === "send")).toHaveLength(1);
   });
+
+  it("archives and reopens agents cleanly, promoting children, clearing wakes, and auto-reopening on direct activity", () => {
+    const { board, call, sql, sent } = setup();
+    const lead = board.adopt("mac", { session_id: "S-LEAD", engine: "claude-code", model: "opus", pin: "toplevel" }).name;
+    const old = board.adopt("mac", { session_id: "S-OLD", engine: "claude-code", model: "opus", pin: "toplevel" }).name;
+    const child = board.adopt("mac", { session_id: "S-CHILD", engine: "claude-code", model: "opus", pin: old }).name;
+    board.post(lead, "work", "init", "open channel", []);
+    board.post(old, old, "init", "open own channel", []);
+    board.step(old, "user", null, "keep searchable history", null);
+    expect(call(old, "subscribe", { channel: "work" }).isError).toBe(false);
+    expect(call(old, "post", { channel: old, to: [old], title: "self-wake", text: "ping", at: new Date(1_800_010_000_000).toISOString() }).isError).toBe(false);
+    expect(call(lead, "post", { channel: "work", to: [old, child], title: "shared-wake", text: "ping", at: new Date(1_800_020_000_000).toISOString() }).isError).toBe(false);
+
+    // Invalid combinations refused
+    expect(call(lead, "update", { agent: old, archived: "maybe" }).isError).toBe(true);
+    expect(call(lead, "update", { agent: old, archived: true, kill: true }).isError).toBe(true);
+    expect(call(lead, "update", { agent: old, archived: true, pin: "toplevel" }).isError).toBe(true);
+    expect(call(lead, "update", { agent: old, archived: true, recycle: true }).isError).toBe(true);
+
+    // Archive promotes child, unpins old, clears subs/wakes, strips old from others' later recipients, hides from default agents list
+    const res = call(lead, "update", { agent: old, archived: true });
+    expect(res.isError).toBe(false);
+    expect(res.text).toContain("archived");
+    expect(res.text).toContain(`promoted @${child}`);
+    expect(board.agent(old)?.pin).toBe("none");
+    expect(Number(board.agent(old)?.archived_at)).toBeGreaterThan(0);
+    expect(board.agent(child)?.pin).toBe("toplevel");
+    expect(sql.exec("SELECT * FROM subscriptions WHERE agent = ?", old).toArray()).toHaveLength(0);
+    expect(sql.exec("SELECT * FROM later WHERE sender = ?", old).toArray()).toHaveLength(0);
+    const sharedWake = sql.exec("SELECT recipients FROM later WHERE sender = ?", lead).toArray()[0];
+    expect(JSON.parse(String(sharedWake.recipients))).toEqual([child]);
+
+    const defaultList = call(lead, "agents", {}).text;
+    expect(defaultList).not.toContain(`@${old}`);
+    const fullList = call(lead, "agents", { all: true }).text;
+    expect(fullList).toContain(`@${old}`);
+    expect(fullList).toContain("archived");
+    expect(call(lead, "read_conversation", { agent: old }).text).toContain("keep searchable history");
+
+    // Refuses engine move and recycle while archived
+    expect(call(lead, "update", { agent: old, model: "codex" }).isError).toBe(true);
+    expect(call(lead, "update", { agent: old, recycle: true }).isError).toBe(true);
+
+    // Explicit reopen works and is idempotent
+    expect(call(lead, "update", { agent: old, archived: false }).text).toContain("unarchived");
+    expect(Number(board.agent(old)?.archived_at)).toBe(0);
+    expect(call(lead, "update", { agent: old, archived: false }).text).toContain("already active");
+
+    // Direct post auto-reopens an archived agent and wakes it
+    expect(call(lead, "update", { agent: old, archived: true }).isError).toBe(false);
+    const beforePost = sent.length;
+    expect(call(lead, "post", { channel: old, title: "reopen", text: "back", to: [old] }).isError).toBe(false);
+    expect(Number(board.agent(old)?.archived_at)).toBe(0);
+    expect(sent.slice(beforePost).some((m) => m.type === "send" && m.agent === old)).toBe(true);
+
+    // App direct message (clearStopped) and re-pinning also auto-reopen
+    expect(call(lead, "update", { agent: old, archived: true }).isError).toBe(false);
+    board.clearStopped("S-OLD");
+    expect(Number(board.agent(old)?.archived_at)).toBe(0);
+    expect(call(lead, "update", { agent: old, archived: true }).isError).toBe(false);
+    board.setPin(old, "toplevel");
+    expect(Number(board.agent(old)?.archived_at)).toBe(0);
+  });
+
+  it("arms immediate manual recycle via update(recycle=true) without waiting 1 h and rejects forged force claims", () => {
+    const { board, call, sent, end } = setup();
+    const lead = board.adopt("mac", { session_id: "S-LEAD", engine: "claude-code", model: "opus" }).name;
+    const target = board.adopt("mac", { session_id: "S-OLD", engine: "claude-code", model: "opus", roles: ["discussion"], pin: "toplevel" }).name;
+    board.post(target, target, "init", "open target channel", []);
+    // Large first user step (>24k) that automatic idle recycle skips, to verify manual recycle clips safely instead of failing
+    board.step(target, "user", null, "X".repeat(30_000), null);
+    board.step(target, "assistant", null, "latest reply", null);
+
+    // Validation guards
+    expect(call(lead, "update", { agent: target, recycle: "yes" }).isError).toBe(true);
+    expect(call(lead, "update", { agent: target, recycle: true, kill: true }).isError).toBe(true);
+    expect(call(target, "update", { recycle: true }).isError).toBe(true); // cannot recycle self mid-turn
+
+    // Without recycle_pending, idleHint is empty (0ms elapsed) and forged force claim is rejected
+    expect(board.idleHint(board.agent(target)!)).toEqual({});
+    expect(board.recycle("mac", { agent: target, from: "S-OLD", to: "S-FORGED", turn: 0, through: 2, board: false, force: true }).ok).toBe(false);
+
+    // Arm and disarm
+    const armed = call(lead, "update", { agent: target, recycle: true });
+    expect(armed.isError).toBe(false);
+    expect(armed.text).toContain("recycle armed");
+    expect(Number(board.agent(target)?.recycle_pending)).toBe(1);
+    expect(call(lead, "update", { agent: target, recycle: false }).text).toContain("pending recycle cleared");
+    expect(Number(board.agent(target)?.recycle_pending)).toBe(0);
+
+    // Re-arm and immediately wake via board post (0ms elapsed!)
+    expect(call(lead, "update", { agent: target, recycle: true }).isError).toBe(false);
+    const beforeWake = sent.length;
+    expect(call(lead, "post", { channel: target, title: "fresh start", text: "go clean", to: [target] }).isError).toBe(false);
+    const wake = sent.slice(beforeWake).find((m) => m.type === "send" && m.agent === target);
+    expect(wake?.idle_hint).toMatchObject({ agent: target, board: true, force: true });
+
+    const claim = { ...wake.idle_hint, from: "S-OLD", to: "S-NEW" };
+    const swap = board.recycle("mac", claim);
+    expect(swap.ok).toBe(true);
+    expect(swap.state.manual).toBe(true);
+    expect(swap.roles).toEqual(["discussion"]);
+    expect(swap.state.history[0].clipped).toBe(1);
+    expect(swap.state.history[0].text.length).toBe(12_000);
+    expect(swap.state.history.at(-1).text).toBe("latest reply");
+    expect(board.bySession("S-NEW")?.name).toBe(target);
+    expect(board.isRetired("S-OLD")).toBe(true);
+    expect(Number(board.agent(target)?.recycle_pending)).toBe(0);
+    expect(board.agent(target)?.pin).toBe("toplevel");
+    end(target);
+  });
 });

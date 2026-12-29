@@ -241,3 +241,46 @@ class RolesTest(test_runner._SwarmdHTTPTestBase):
             self.assertIs(self.store.recycle_on_wake(s,body),s)
             use.assert_called_once()
             create.assert_not_called()
+
+    def test_manual_recycle_bypasses_idle_and_token_minimums_but_keeps_busy_guards(self):
+        self.assign(["discussion"], 1)
+        self.store.mark_board(self.s.id, "a")
+        self.s.updated = time.time() - 5  # only 5 seconds ago (< 1h)
+        self.s.model = "test-model"
+        fresh = self._create_cli_session("fresh-manual", [])
+        fresh.cwd = self.s.cwd
+        fresh.model = self.s.model
+        hint = {"agent": "a", "through": 4, "turn": 1, "board": False, "force": True}
+        body = {"text": "fresh question", "idle_hint": hint}
+        receipt = {"ok": True, "state": {"manual": True, "history": ["old"]},
+                   "roles": ["discussion"], "role_version": 1}
+
+        # Busy guards still refuse even with force=True
+        with mock.patch.object(self.store, "new_session") as create:
+            for field, val in [("turn", True), ("question", {"key": "q"}), ("compacting", True)]:
+                with mock.patch.object(self.s, field, val, create=True):
+                    self.assertIs(self.store.recycle_on_wake(self.s, body), self.s)
+            for key in ("background_tasks", "subagents_live"):
+                with mock.patch.object(type(self.s), key, new_callable=mock.PropertyMock, return_value=[1]):
+                    self.assertIs(self.store.recycle_on_wake(self.s, body), self.s)
+            create.assert_not_called()
+
+        # When idle, force=True bypasses both 1h wait and 180k context minimum
+        with mock.patch.object(self.store, "_context_usage_for_compact", return_value=(1000, 400000)) as use, \
+                mock.patch.object(self.store, "new_session", return_value=fresh) as create, \
+                mock.patch.object(runner.shared, "swarmd", return_value=receipt) as swap:
+            code, _, raw = self.request("POST", "/v1/sessions/roles-test/messages", body)
+            self.assertEqual(code, 202, raw)
+            self.assertEqual(json.loads(raw).get("recycled_to"), fresh.id, raw)
+            use.assert_not_called()
+            create.assert_called_once()
+            self.assertTrue(swap.call_args.args[1].get("force"))
+            for _ in range(120):
+                prompts = [p for m, p in self.acp_calls if m == "session/prompt"]
+                if prompts:
+                    break
+                time.sleep(.02)
+            self.assertEqual(len(prompts), 1)
+            self.assertEqual(prompts[0]["sessionId"], fresh.id)
+            self.assertIn("Fresh session after manual recycle.", prompts[0]["prompt"][0]["text"])
+            self.assertEqual(runner.strip_hidden_blocks(prompts[0]["prompt"][0]["text"]), "fresh question")

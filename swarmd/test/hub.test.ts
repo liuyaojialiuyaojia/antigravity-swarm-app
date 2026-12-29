@@ -1208,4 +1208,32 @@ describe("idle handoff protocol", () => {
     expect(board.bySession("NEW").name).toBe(agent);
     expect(requests.filter(m=>m.path===path)).toHaveLength(2);
   });
+
+  it("executes armed manual recycle immediately on the next app message and auto-reopens archived agents on direct message", async () => {
+    const { hub, connectRunner, requests } = makeHub();
+    const board = (hub as any).board;
+    connectRunner("mac", { always_on: true, default: true }, () => ({ status: 202, body: { ok: true } }));
+    const lead = board.adopt("mac", { session_id: "S-LEAD", engine: "codex", model: "test" }).name;
+    const agent = board.adopt("mac", { session_id: "OLD-M", engine: "codex", model: "test" }).name;
+    board.step(agent, "user", null, "recent prompt", null);
+    // 0ms idle -> update(recycle=true) arms force hint immediately on next App message
+    expect(board.call(board.agent(lead)!, "update", { agent, recycle: true }).isError).toBe(false);
+    const post = (path: string, body: object) => hub.fetch(new Request("https://hub.test" + path, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+    }));
+    await post("/v1/sessions/OLD-M/messages", { text: "start clean", idle_recycle: true });
+    const hint = JSON.parse(requests.at(-1)!.body).idle_hint;
+    expect(hint).toMatchObject({ agent, board: false, force: true });
+    const swap = await (await post("/sync/recycle?machine=mac", { ...hint, from: "OLD-M", to: "NEW-M" })).json();
+    expect(swap).toMatchObject({ ok: true, state: { agent, manual: true } });
+    expect(board.bySession("NEW-M").name).toBe(agent);
+    expect((await post("/v1/sessions/OLD-M/messages", { text: "stale" })).status).toBe(409);
+
+    // Archiving then sending a direct App message reopens automatically without attaching idle_hint
+    expect(board.call(board.agent(lead)!, "update", { agent, archived: true }).isError).toBe(false);
+    expect(Number(board.agent(agent).archived_at)).toBeGreaterThan(0);
+    await post("/v1/sessions/NEW-M/messages", { text: "hello again", idle_recycle: true });
+    expect(JSON.parse(requests.at(-1)!.body).idle_hint).toBeUndefined();
+    expect(Number(board.agent(agent).archived_at)).toBe(0);
+  });
 });

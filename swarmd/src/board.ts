@@ -103,7 +103,9 @@ CREATE TABLE IF NOT EXISTS agents (
   pin TEXT NOT NULL DEFAULT 'none',
   pin_order REAL NOT NULL DEFAULT 0,
   pin_folded INTEGER NOT NULL DEFAULT 0,
-  turn_targets TEXT NOT NULL DEFAULT '[]');
+  turn_targets TEXT NOT NULL DEFAULT '[]',
+  archived_at INTEGER NOT NULL DEFAULT 0,
+  recycle_pending INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS agents_pin ON agents (pin, pin_order);
 CREATE TABLE IF NOT EXISTS app_state (key TEXT PRIMARY KEY, body TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS posts (seq INTEGER PRIMARY KEY AUTOINCREMENT, channel TEXT NOT NULL, n INTEGER NOT NULL DEFAULT 0, sender TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', text TEXT NOT NULL, cite TEXT NOT NULL DEFAULT '', cite_ref TEXT NOT NULL DEFAULT '', ts INTEGER NOT NULL);
@@ -222,6 +224,16 @@ export class Board {
       if (!/no such column: role_version/i.test(String(e))) throw e;
       sql.exec("ALTER TABLE agents ADD COLUMN role_version INTEGER NOT NULL DEFAULT 0");
     }
+    try { sql.exec("SELECT archived_at FROM agents LIMIT 0"); }
+    catch (e) {
+      if (!/no such column: archived_at/i.test(String(e))) throw e;
+      sql.exec("ALTER TABLE agents ADD COLUMN archived_at INTEGER NOT NULL DEFAULT 0");
+    }
+    try { sql.exec("SELECT recycle_pending FROM agents LIMIT 0"); }
+    catch (e) {
+      if (!/no such column: recycle_pending/i.test(String(e))) throw e;
+      sql.exec("ALTER TABLE agents ADD COLUMN recycle_pending INTEGER NOT NULL DEFAULT 0");
+    }
     // Older boards stored the default as 500k. Convert it once, so a later explicit
     // 500k choice survives both engine switches and subsequent Hub restarts.
     if (!this.one("SELECT 1 FROM app_state WHERE key = 'compact_auto_v1'")) {
@@ -323,7 +335,7 @@ export class Board {
         : (a.pin === resolved && Number(a.pin_order) > 0 ? Number(a.pin_order) : this.nextPinOrder(resolved));
       const pinFolded = resolved === "toplevel" ? Number(a.pin_folded) : 0;
       this.sql.exec(
-        "UPDATE agents SET pin = ?, pin_order = ?, pin_folded = ? WHERE name = ?",
+        "UPDATE agents SET pin = ?, pin_order = ?, pin_folded = ?, archived_at = 0 WHERE name = ?",
         resolved, pinOrder, pinFolded, a.name,
       );
     }
@@ -646,6 +658,8 @@ export class Board {
         : "";
     const state = [
       this.state(a),
+      Number(a.archived_at) > 0 ? "archived" : "",
+      Number(a.recycle_pending) > 0 ? "recycle pending" : "",
       pinText,
       subText,
       quiet >= 30 ? `quiet for ${quiet >= 120 ? `${Math.floor(quiet / 60)} h` : `${quiet} min`}` : "",
@@ -758,6 +772,10 @@ export class Board {
       const a = this.agent(name);
       states[name] = a ? this.state(a) : "unknown";
       if (!a) continue;
+      if (Number(a.archived_at) > 0) {
+        this.sql.exec("UPDATE agents SET archived_at = 0 WHERE name = ?", name);
+        this.names();
+      }
       this.sql.exec("INSERT OR IGNORE INTO mentions (name, seq) VALUES (?, ?)", name, seq);
       wake.push(name);
     }
@@ -870,13 +888,13 @@ export class Board {
     };
     const issues = this.all("SELECT * FROM runner_issues");
     if (!issues.length) return null;
-    const agents = this.all("SELECT name, machine, session_id, pin, spawned_by, roles, working FROM agents");
+    const agents = this.all("SELECT name, machine, session_id, pin, spawned_by, roles, working, archived_at FROM agents");
     const has = (a: Row, role: string) => roleFields(a).roles?.includes(role);
     const unavailable = (a: Row) => issues.some(i => !i.recovered && i.machine === a.machine && (!i.session || i.session === a.session_id));
-    const eligible = (a: Row) => !unavailable(a) && this.link.connected(a.machine);
+    const eligible = (a: Row) => !Number(a.archived_at) && !unavailable(a) && this.link.connected(a.machine);
     for (const i of issues) {
       const key = [i.machine, i.session];
-      const affected = agents.filter(a => a.machine === i.machine && a.session_id &&
+      const affected = agents.filter(a => !Number(a.archived_at) && a.machine === i.machine && a.session_id &&
         (i.session ? a.session_id === i.session : a.working || a.roles && roleFields(a).roles?.length));
       const sent: string[] = JSON.parse(i.notified);
       const who = affected.map(a => "@" + a.name).join(", ") || i.machine;
@@ -1066,7 +1084,7 @@ export class Board {
 
   pump(name: string, _retrying = false): void {
     const a = this.agent(name);
-    if (!a || a.working || !this.link.connected(a.machine)) return;
+    if (!a || a.working || Number(a.archived_at) > 0 || !this.link.connected(a.machine)) return;
     // Backing off after an undelivered turn: due() sends it again when the time comes.
     if (Number(a.retry_at) > this.now()) return;
     const direct = this.all("SELECT id, text FROM inbox WHERE agent = ? ORDER BY id", name);
@@ -1222,49 +1240,72 @@ export class Board {
   /** A hint is not a reservation. The runner checks usage and local work before
    *  creating an empty session, then claims it against this exact board turn. */
   idleHint(a: Row, turn?: number): Row {
-    if (a.working || a.stopped_at || !a.session_id || a.retries) return {};
+    const force = Boolean(a.recycle_pending);
+    if (a.working || (!force && a.stopped_at) || !a.session_id || a.retries || Number(a.archived_at) > 0) return {};
     const last = this.one("SELECT step, ts FROM steps WHERE agent = ? ORDER BY step DESC LIMIT 1", a.name);
-    if (!last || this.now() - last.ts < 3_600_000) return {};
-    // Do not clip the original assignment or replay a long engine-migration wrapper.
-    const task = this.one("SELECT length(text) AS n FROM steps WHERE agent = ? AND role = 'user' ORDER BY step LIMIT 1", a.name);
-    if (!task || task.n > 24000) return {};
-    return { idle_hint: { agent: a.name, turn: turn ?? a.turn, board: turn !== undefined, through: last.step } };
+    if (!force) {
+      if (!last || this.now() - last.ts < 3_600_000) return {};
+      // Do not clip the original assignment or replay a long engine-migration wrapper.
+      const task = this.one("SELECT length(text) AS n FROM steps WHERE agent = ? AND role = 'user' ORDER BY step LIMIT 1", a.name);
+      if (!task || task.n > 24000) return {};
+    }
+    return {
+      idle_hint: {
+        agent: a.name, turn: turn ?? a.turn, board: turn !== undefined,
+        through: last?.step ?? 0, ...(force ? { force: true } : {}),
+      },
+    };
   }
 
   recycle(machine: string, input: Row): Row {
     const { agent, from, to, turn, through, board } = input;
+    const force = Boolean(input.force);
     const a = this.agent(agent);
-    if (!a || a.machine !== machine || !from || typeof to !== 'string' || !to || from === to || a.turn !== turn || a.stopped_at) return { ok: false };
+    if (!a || a.machine !== machine || !from || typeof to !== 'string' || !to || from === to || a.turn !== turn
+        || Number(a.archived_at) > 0 || (!force && a.stopped_at)) return { ok: false };
     const key = "idle:" + from;
     const retry = a.session_id === to && this.isRetired(from) &&
       this.one("SELECT 1 FROM steps WHERE agent = ? AND key = ?", agent, key);
     if (!retry && (a.session_id !== from || this.bySession(to) || this.isRetired(to) ||
-        a.working !== (board ? 1 : 0))) return { ok: false };
-    const last = this.one("SELECT ts FROM steps WHERE agent = ? AND step = ?", agent, through);
-    if (!last || this.now() - last.ts < 3_600_000) return { ok: false };
+        a.working !== (board ? 1 : 0) || (force && !Number(a.recycle_pending)))) return { ok: false };
+    const throughStep = Number(through) || 0;
+    if (!force) {
+      const last = this.one("SELECT ts FROM steps WHERE agent = ? AND step = ?", agent, throughStep);
+      if (!last || this.now() - last.ts < 3_600_000) return { ok: false };
+    }
     if (!retry) {
       const head = this.one("SELECT max(step) AS step FROM steps WHERE agent = ?", agent);
-      if (head?.step !== through + (board ? 1 : 0)) return { ok: false };
+      if ((head?.step ?? 0) !== throughStep + (board ? 1 : 0)) return { ok: false };
     }
     // No tool output or old system instructions. Preserve provenance and step
     // numbers for on-demand reads. The triggering message arrives separately.
     const fields = "step, role, length(text) > 3000 AS clipped, substr(text, 1, 3000) AS text";
-    const first = this.one("SELECT step, role, text FROM steps WHERE agent = ? AND role = 'user' AND step <= ? ORDER BY step LIMIT 1", agent, through);
-    if (!first || first.text.length > 48000) return { ok: false };
-    const recent = this.all("SELECT " + fields + " FROM steps WHERE agent = ? AND step > ? AND step <= ? AND role IN ('user','assistant') ORDER BY step DESC LIMIT 8", agent, first.step, through).reverse();
-    const history = [first, ...recent].map(r => ({
+    const first = throughStep > 0
+      ? this.one("SELECT step, role, text FROM steps WHERE agent = ? AND role = 'user' AND step <= ? ORDER BY step LIMIT 1", agent, throughStep)
+      : undefined;
+    if (!force && (!first || first.text.length > 48000)) return { ok: false };
+    const firstEntry = first
+      ? (force && first.text.length > 12000
+        ? { step: first.step, role: first.role, clipped: 1, text: first.text.slice(0, 12000) }
+        : first)
+      : undefined;
+    const afterFirst = first ? first.step : 0;
+    const recent = throughStep > afterFirst
+      ? this.all("SELECT " + fields + " FROM steps WHERE agent = ? AND step > ? AND step <= ? AND role IN ('user','assistant') ORDER BY step DESC LIMIT 8", agent, afterFirst, throughStep).reverse()
+      : [];
+    const history = [...(firstEntry ? [firstEntry] : []), ...recent].map(r => ({
       ...r, text: historyText(r), role: r.role === "user" && this.isSystemInput(r.text) ? "board" : r.role,
     }));
     const state = {
-      agent, channel: this.chatChannel(a), task: a.brief_title, history,
+      agent, channel: this.chatChannel(a), task: a.brief_title, history, ...(force ? { manual: true } : {}),
       subscriptions: this.subsOf(agent).map(s => this.formatSub(s)).slice(0, 12),
       wakes: this.all("SELECT channel, title, at FROM later WHERE sender = ? OR ? IN (SELECT value FROM json_each(recipients)) ORDER BY at LIMIT 8", agent, agent),
       peers: this.all("SELECT name, working, brief_title FROM agents WHERE spawned_by = ? OR pin = ? LIMIT 20", agent, agent),
     };
     if (!retry) {
       this.sql.exec("INSERT INTO retired (session, machine, at, agent) VALUES (?, ?, ?, ?)", from, machine, this.now(), agent);
-      this.sql.exec("UPDATE agents SET session_id = ? WHERE name = ?", to, agent);
-      this.step(agent, "system", null, "Fresh context after idle session " + from, key);
+      this.sql.exec("UPDATE agents SET session_id = ?, recycle_pending = 0, stopped_at = 0 WHERE name = ?", to, agent);
+      this.step(agent, "system", null, (force ? "Fresh context after manual recycle of " : "Fresh context after idle session ") + from, key);
       this.dress(a, machine, to);
       this.names();
     }
@@ -1282,7 +1323,7 @@ export class Board {
       this.sql.exec("INSERT OR REPLACE INTO retired (session, machine, at, agent) VALUES (?, ?, ?, ?)", a.session_id, a.machine, this.now(), a.name);
     }
     this.sql.exec(
-      "UPDATE agents SET machine = ?, cwd = ?, engine = ?, model = ?, session_id = NULL WHERE name = ?",
+      "UPDATE agents SET machine = ?, cwd = ?, engine = ?, model = ?, session_id = NULL, recycle_pending = 0 WHERE name = ?",
       place.machine, place.path, model.engine, model.model, a.name,
     );
     this.step(a.name, "system", null, summary, `move:${this.now()}`);
@@ -1731,6 +1772,10 @@ export class Board {
 
   say(name: string, text: string): void {
     const a = this.agent(name);
+    if (a && Number(a.archived_at) > 0) {
+      this.sql.exec("UPDATE agents SET archived_at = 0 WHERE name = ?", name);
+      this.names();
+    }
     this.sql.exec("INSERT INTO inbox (agent, text, ts) VALUES (?, ?, ?)", name, text, this.now());
     if (a && !this.isSystemInput(text)) this.recordChat(person.id, this.chatChannel(a), text, [a.name], a.name);
     this.pump(name);
@@ -1808,12 +1853,55 @@ export class Board {
     this.sql.exec("DELETE FROM later WHERE sender = ?", current.name);
     this.sql.exec("DELETE FROM inbox WHERE agent = ?", current.name);
     this.sql.exec(
-      "UPDATE agents SET working = 0, retries = 0, retry_at = 0, taken = NULL, turn_targets = '[]', stopped_at = ?, delivered = ? WHERE name = ?",
+      "UPDATE agents SET working = 0, retries = 0, retry_at = 0, taken = NULL, turn_targets = '[]', recycle_pending = 0, stopped_at = ?, delivered = ? WHERE name = ?",
       this.now(), this.top(), current.name,
     );
     this.step(current.name, "system", null, "Agent killed (turn stopped; subscriptions, scheduled wakes, and queued inputs cleared).", null);
     this.names();
     return { ok: true, cleared: { subs, later, inbox } };
+  }
+
+  /** Archives a closed goal: stops active turn (unless self), clears subscriptions, watches/wakes, queued inputs
+   *  and pending recycle, unpins (promoting pinned children to top level), and hides it from default listings. */
+  archive(a: Row, self = false): { ok: true; cleared: { subs: number; later: number; inbox: number }; promoted: string[] } {
+    const current = this.existing(a.name);
+    if (current.working && !self) {
+      this.link.send(current.machine, { type: "cancel", agent: current.name, session_id: current.session_id });
+    }
+    const subs = Number(this.one("SELECT count(*) AS n FROM subscriptions WHERE agent = ?", current.name)?.n) || 0;
+    const later = Number(this.one("SELECT count(*) AS n FROM later WHERE sender = ?", current.name)?.n) || 0;
+    const inbox = Number(this.one("SELECT count(*) AS n FROM inbox WHERE agent = ?", current.name)?.n) || 0;
+    this.sql.exec("DELETE FROM subscriptions WHERE agent = ?", current.name);
+    this.sql.exec("DELETE FROM later WHERE sender = ?", current.name);
+    this.sql.exec("DELETE FROM inbox WHERE agent = ?", current.name);
+    // Keep other senders' scheduled posts and other recipients, but do not let a pre-archive timer wake this agent later.
+    for (const row of this.all("SELECT id, recipients FROM later")) {
+      let targets: string[] = [];
+      try { targets = JSON.parse(String(row.recipients || "[]")); } catch { continue; }
+      const kept = targets.filter((ref) => this.find(String(ref).replace(/^@/, "").trim())?.name !== current.name);
+      if (kept.length !== targets.length) {
+        this.sql.exec("UPDATE later SET recipients = ? WHERE id = ?", JSON.stringify(kept), row.id);
+      }
+    }
+    const now = this.now();
+    this.sql.exec(
+      "UPDATE agents SET working = 0, retries = 0, retry_at = 0, taken = NULL, turn_targets = '[]', recycle_pending = 0, stopped_at = ?, delivered = ?, archived_at = ? WHERE name = ?",
+      now, this.top(), now, current.name,
+    );
+    const { promoted } = this.setPin(String(current.name), "none");
+    this.step(current.name, "system", null, "Agent archived.", null);
+    this.names();
+    return { ok: true, cleared: { subs, later, inbox }, promoted };
+  }
+
+  /** Reopens an archived agent. History and id remain intact. */
+  reopen(a: Row): boolean {
+    const current = this.existing(a.name);
+    if (!Number(current.archived_at)) return false;
+    this.sql.exec("UPDATE agents SET archived_at = 0, stopped_at = 0 WHERE name = ?", current.name);
+    this.step(current.name, "system", null, "Agent unarchived.", null);
+    this.names();
+    return true;
   }
 
   /** The user pressed Stop on a conversation in the app: mark it stopped so a concurrent restart never auto-resumes it. */
@@ -1822,11 +1910,13 @@ export class Board {
     if (a) this.sql.exec("UPDATE agents SET stopped_at = ? WHERE name = ?", this.now(), a.name);
   }
 
-  /** The user sent a message to a conversation from the app: clear manual stop flag. */
+  /** The user sent a message to a conversation from the app: clear manual stop and archive flags. */
   clearStopped(session: string): void {
     const a = this.bySession(session);
-    if (a && a.stopped_at) {
-      this.sql.exec("UPDATE agents SET stopped_at = 0 WHERE name = ?", a.name);
+    if (a && (a.stopped_at || Number(a.archived_at) > 0)) {
+      const wasArchived = Number(a.archived_at) > 0;
+      this.sql.exec("UPDATE agents SET stopped_at = 0, archived_at = 0 WHERE name = ?", a.name);
+      if (wasArchived) this.names();
     }
   }
 
@@ -1880,6 +1970,9 @@ export class Board {
         has_subs: subs.has(name),
         next_wake: wakes.get(name)?.at ?? null,
         last_active: Math.round(lastActiveMs / 1000),
+        archived: Number(a.archived_at) > 0,
+        archived_at: Number(a.archived_at) || 0,
+        recycle_pending: Number(a.recycle_pending) > 0,
         state: this.state(a),
         retired: retired[name] ?? [],
       };
@@ -2270,7 +2363,7 @@ export class Board {
         const allRows = sortEnriched(this.all("SELECT * FROM agents").map(enrich));
         const filtered = showAll
           ? allRows
-          : allRows.filter((r) => r.a.name === me.name || r.active || r.pinned || (now - r.lastActive <= RECENT_ACTIVE_MS));
+          : allRows.filter((r) => !Number(r.a.archived_at) && (r.a.name === me.name || r.active || r.pinned || (now - r.lastActive <= RECENT_ACTIVE_MS)));
         const shown = showAll ? filtered : filtered.slice(0, AGENTS_DEFAULT_LIMIT);
         const activeOrPinned = shown.filter((r) => r.a.name === me.name || r.active || r.pinned);
         const recentIdle = shown.filter((r) => r.a.name !== me.name && !r.active && !r.pinned);
@@ -2283,7 +2376,7 @@ export class Board {
         }
         const omitted = allRows.length - shown.length;
         if (omitted > 0) {
-          sections.push(`${omitted} older idle unpinned agent${omitted === 1 ? "" : "s"} omitted (pass all=true to list all; any tool still finds them by id, name or conversation id).`);
+          sections.push(`${omitted} older idle, archived or unpinned agent${omitted === 1 ? "" : "s"} omitted (pass all=true to list all; any tool still finds them by id, name or conversation id).`);
         }
       }
       const machines = this.machines();
@@ -2315,7 +2408,32 @@ export class Board {
       const engineChanged = targetModel.engine !== a.engine;
       const machEngines = this.machines()[String(a.machine)]?.engines;
       const moving = engineChanged && !sameEngineFamily(a.engine, targetModel.engine, machEngines);
+      if (moving && Number(a.archived_at) > 0) refuse("unarchive before moving this agent");
       if (moving && a.working) refuse(`${a.name} is in a turn; stop it first, then move it`);
+
+      let archivedArg: boolean | undefined;
+      if (args.archived !== undefined) {
+        if (![true, false, "true", "false"].includes(args.archived)) refuse("archived must be boolean");
+        archivedArg = args.archived === true || args.archived === "true";
+        if (args.kill || args.stop || args.pin !== undefined || args.pin_folded !== undefined || args.recycle !== undefined || moving) {
+          refuse("change archive state separately from stop, kill, pin, recycle or engine moves");
+        }
+      }
+
+      let recycleArg: boolean | undefined;
+      if (args.recycle !== undefined) {
+        if (![true, false, "true", "false"].includes(args.recycle)) refuse("recycle must be boolean");
+        recycleArg = args.recycle === true || args.recycle === "true";
+        if (args.kill || args.stop || moving) {
+          refuse("change recycle state separately from stop, kill or engine moves");
+        }
+        if (recycleArg) {
+          if (Number(a.archived_at) > 0) refuse("unarchive before recycling");
+          if (!a.session_id) refuse(`${a.name} has no conversation yet to recycle`);
+          if (a.name === me.name) refuse(`cannot recycle yourself (${a.name}) mid-turn; ask another agent once you are idle`);
+          if (a.working) refuse(`${a.name} is in a turn; wait for it to finish or stop it before recycling`);
+        }
+      }
 
       // Validate pin target before writing anything.
       let pinTarget: string | undefined;
@@ -2366,17 +2484,37 @@ export class Board {
 
       const killed = args.kill === true || args.kill === "true";
       const stopped = args.stop === true || args.stop === "true";
-      if (roles && !killed && roleFields(a).roles?.some(r => !roles.includes(r))) {
+      if (roles && !killed && archivedArg !== true && roleFields(a).roles?.some(r => !roles.includes(r))) {
         const wakes = this.one("SELECT count(*) AS n FROM later WHERE sender = ?", a.name)?.n;
         if (Number(wakes) || this.subsOf(a.name).length)
           changed.push("review existing wakes and subscriptions for work that still needs coverage");
       }
-      if (killed) {
+      if (archivedArg === true) {
+        const res = this.archive(a, a.name === me.name);
+        const promo = res.promoted.length ? `; promoted ${res.promoted.map((p) => `@${p}`).join(", ")} to top level` : "";
+        changed.push(`archived (unpinned; cleared ${res.cleared.subs} sub(s), ${res.cleared.later} scheduled wake(s), ${res.cleared.inbox} queued inbox item(s)${promo})`);
+      } else if (archivedArg === false) {
+        changed.push(this.reopen(a) ? "unarchived" : "already active (not archived)");
+      } else if (killed) {
         const res = this.kill(a);
         changed.push(`killed (cleared ${res.cleared.subs} sub(s), ${res.cleared.later} scheduled wake(s), ${res.cleared.inbox} queued inbox item(s))`);
       } else if (stopped) {
         this.stop(a);
         changed.push(a.working ? "its turn stopped (subscriptions and scheduled wakes kept)" : "stop: it was not in a turn");
+      }
+
+      if (recycleArg === true) {
+        this.sql.exec("UPDATE agents SET recycle_pending = 1, stopped_at = 0 WHERE name = ?", a.name);
+        this.step(a.name, "system", null, "Manual recycle armed; next message or wake starts in a fresh session.", null);
+        this.names();
+        changed.push("recycle armed (next message or wake starts in a fresh lean session, bypassing the 1 h / 180k wait)");
+      } else if (recycleArg === false) {
+        const wasPending = Number(a.recycle_pending) > 0;
+        if (wasPending) {
+          this.sql.exec("UPDATE agents SET recycle_pending = 0 WHERE name = ?", a.name);
+          this.names();
+        }
+        changed.push(wasPending ? "pending recycle cleared" : "recycle was not pending");
       }
 
       if (pinTarget !== undefined) {
